@@ -1,0 +1,32 @@
+---
+import { resolveUmamiConfig } from '../../lib/csp';
+
+// Production builds only, and only when both UMAMI_SCRIPT_URL and
+// UMAMI_WEBSITE_ID are set (read at runtime). The middleware adds the script's
+// origin to script-src/connect-src under the same condition (lib/csp.ts).
+const umami = import.meta.env.PROD ? resolveUmamiConfig() : null;
+---
+
+{
+  umami && (
+    <script
+      is:inline
+      defer
+      id="breeze-umami"
+      src={umami.scriptUrl}
+      data-website-id={umami.websiteId}
+      data-auto-track="false"
+      data-do-not-track="true"
+      data-exclude-search="true"
+      data-exclude-hash="true"
+    />
+  )
+}
+{
+  umami && (
+    <script>
+      import { installUmamiTracking } from '../../lib/umamiTracking';
+      installUmamiTracking();
+    </script>
+  )
+}

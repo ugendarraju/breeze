@@ -1,5 +1,10 @@
 import { defineMiddleware } from 'astro:middleware';
-import { resolveConnectSrcDirective, resolveFrameSrcDirective, resolveUnsafeInlineCspOptions } from './lib/csp';
+import {
+  resolveConnectSrcDirective,
+  resolveFrameSrcDirective,
+  resolveScriptSrcDirective,
+  resolveUnsafeInlineCspOptions
+} from './lib/csp';
 import { LOCALE_COOKIE_NAME } from './lib/appearance';
 import { resolveLocaleFromCookie, resolveServerLocale } from './lib/i18n/serverLocale';
 
@@ -23,8 +28,8 @@ export function buildFallbackCspDirectives(options: {
     "frame-ancestors 'self'",
     "object-src 'none'",
     options.allowInlineScript
-      ? "script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com"
-      : "script-src 'self' https://static.cloudflareinsights.com",
+      ? resolveScriptSrcDirective({}).replace(/^script-src 'self'/, "script-src 'self' 'unsafe-inline'")
+      : resolveScriptSrcDirective({}),
     options.allowInlineStyle
       ? "style-src 'self' 'unsafe-inline'"
       : "style-src 'self'",
@@ -160,19 +165,34 @@ export function tightenCspConnectSrc(csp: string, connectSrcDirective: string): 
  * replace: build-time sources (a baked PUBLIC_DOCS_URL) must survive.
  */
 export function widenCspFrameSrc(csp: string, frameSrcDirective: string): string {
+  return widenCspDirective(csp, frameSrcDirective);
+}
+
+/**
+ * Optional Umami analytics: its script origin is runtime-only (UMAMI_SCRIPT_URL),
+ * so add the env-resolved script-src sources (lib/csp.ts) to the build-time
+ * directive, keeping Astro's inline-script hashes.
+ */
+export function widenCspScriptSrc(csp: string, scriptSrcDirective: string): string {
+  return widenCspDirective(csp, scriptSrcDirective);
+}
+
+/** Add each source of `directive` that the same-named directive in `csp` lacks. */
+function widenCspDirective(csp: string, directive: string): string {
+  const name = directive.trim().split(/\s+/)[0]!.toLowerCase();
   const directives = csp
     .split(';')
     .map((entry) => entry.trim())
     .filter(Boolean);
 
-  const index = directives.findIndex((directive) => /^frame-src(\s|$)/i.test(directive));
+  const index = directives.findIndex((entry) => entry.split(/\s+/)[0]!.toLowerCase() === name);
   if (index === -1) {
-    directives.push(frameSrcDirective);
+    directives.push(directive);
     return directives.join('; ');
   }
 
   const sources = directives[index]!.split(/\s+/);
-  for (const source of frameSrcDirective.trim().split(/\s+/).slice(1)) {
+  for (const source of directive.trim().split(/\s+/).slice(1)) {
     if (!sources.includes(source)) sources.push(source);
   }
   directives[index] = sources.join(' ');
@@ -251,15 +271,18 @@ export const onRequest = defineMiddleware(async (context, next) => {
     if (existingCsp) {
       headers.set(
         'Content-Security-Policy',
-        widenCspFrameSrc(
-          tightenCspConnectSrc(
-            relaxExistingCsp(existingCsp, {
-              allowInlineScript: allowUnsafeInlineScript,
-              allowInlineStyle: allowUnsafeInlineStyle
-            }),
-            resolveConnectSrcDirective({ isDev: import.meta.env.DEV })
+        widenCspScriptSrc(
+          widenCspFrameSrc(
+            tightenCspConnectSrc(
+              relaxExistingCsp(existingCsp, {
+                allowInlineScript: allowUnsafeInlineScript,
+                allowInlineStyle: allowUnsafeInlineStyle
+              }),
+              resolveConnectSrcDirective({ isDev: import.meta.env.DEV })
+            ),
+            resolveFrameSrcDirective({})
           ),
-          resolveFrameSrcDirective({})
+          resolveScriptSrcDirective({})
         )
       );
     } else {
@@ -306,6 +329,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
     }
     patchedCsp = tightenCspConnectSrc(patchedCsp, resolveConnectSrcDirective({ isDev: import.meta.env.DEV }));
     patchedCsp = widenCspFrameSrc(patchedCsp, resolveFrameSrcDirective({}));
+    patchedCsp = widenCspScriptSrc(patchedCsp, resolveScriptSrcDirective({}));
     headers.set('Content-Security-Policy', patchedCsp);
   }
   setDefaultReferrerPolicy(headers);

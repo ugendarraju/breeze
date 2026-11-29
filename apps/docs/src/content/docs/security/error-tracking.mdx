@@ -26,14 +26,9 @@ Breeze RMM ships with **optional** Sentry integration on the API and web app. Bo
 ### Web (`PUBLIC_SENTRY_DSN_WEB`)
 
 - Unhandled exceptions in React islands and SSR
-- **Session replays only on error** — `replaysOnErrorSampleRate: 0.5`, `replaysSessionSampleRate: 0`. The SDK buffers ~60s of activity in the browser and only uploads it when an error fires.
-- Replay defaults: `maskAllText: true`, `maskAllInputs: true`, `blockAllMedia: true`. Tenant data (hostnames, IPs, usernames, customer org names) rendered as text or in inputs is masked in the recording.
+- **Errors only** — no performance tracing (`tracesSampleRate: 0`) and no session replay (`replaysSessionSampleRate: 0`, `replaysOnErrorSampleRate: 0`, no replay integration loaded).
 - URLs are reduced to path-only (origin dropped to avoid leaking tenant subdomains) and have UUIDs and long hex IDs replaced with `:id` / `:hash` before send.
-- Cookies, request headers, query strings, request bodies, user emails/usernames/IPs are stripped in `beforeSend`. The scrub functions are wrapped in `try/catch` so a future shape change can't silently drop every event.
-
-<Aside type="note" title="Replay residual exposure">
-  Sentry Replay records the DOM. Text and inputs are masked, but DOM **attributes** (`data-*`, `aria-label`, `title`, `alt`) and CSS class/id selectors are not. If you encode tenant identifiers there, treat the replay store as sensitive even with masking.
-</Aside>
+- Cookies, request headers, query strings, request bodies and the whole `user` object (id, email, username, IP) are stripped in `beforeSend`. The scrub functions are wrapped in `try/catch` so a future shape change can't silently drop every event.
 - See `apps/web/sentry.client.config.ts` and `apps/web/sentry.server.config.ts`
 
 ## Enabling
@@ -49,7 +44,8 @@ SENTRY_DSN=https://<key>@<org>.ingest.sentry.io/<project>
 # an error to a region.
 SENTRY_ENVIRONMENT=production
 SENTRY_RELEASE=0.62.23
-SENTRY_TRACES_SAMPLE_RATE=0.1
+# 0 = errors only (the default). Raise only if you want performance traces.
+SENTRY_TRACES_SAMPLE_RATE=0
 
 # Web (separate Sentry project recommended)
 PUBLIC_SENTRY_DSN_WEB=https://<key>@<org>.ingest.sentry.io/<project>

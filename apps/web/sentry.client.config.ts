@@ -11,23 +11,11 @@ if (dsn) {
     // PUBLIC_RELEASE_VERSION is an optional override for CI release tagging.
     release:
       import.meta.env.PUBLIC_RELEASE_VERSION ?? import.meta.env.PUBLIC_APP_VERSION ?? undefined,
-    // Conservative trace sampling — 10% of page loads. Plenty of signal without
-    // blowing up the Sentry quota on a multi-tenant SaaS surface.
-    tracesSampleRate: 0.1,
-    // Replays are expensive. Capture 0% of sessions; 50% of error sessions.
+    // Errors only: no performance tracing and no session replay. Both stay off
+    // unless someone deliberately changes this file.
+    tracesSampleRate: 0,
     replaysSessionSampleRate: 0,
-    replaysOnErrorSampleRate: 0.5,
-    integrations: [
-      Sentry.replayIntegration({
-        maskAllText: true,
-        maskAllInputs: true,
-        blockAllMedia: true,
-        // Never capture network payloads — they contain auth tokens, PII, and
-        // tenant data. Replay's value here is the visual reproduction, not
-        // network forensics.
-        networkDetailAllowUrls: []
-      })
-    ],
+    replaysOnErrorSampleRate: 0,
     sendDefaultPii: false,
     // Filter noise that's not actionable.
     ignoreErrors: [
@@ -69,11 +57,8 @@ function safeBeforeSend(event: Sentry.ErrorEvent): Sentry.ErrorEvent | null {
       delete event.request.query_string;
       delete event.request.data;
     }
-    if (event.user) {
-      delete event.user.email;
-      delete event.user.ip_address;
-      delete event.user.username;
-    }
+    // No user identity or IP address leaves the browser.
+    delete event.user;
     return event;
   } catch {
     // Never let a scrub bug silently drop every event.
