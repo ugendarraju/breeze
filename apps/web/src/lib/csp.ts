@@ -44,6 +44,49 @@ function addSentryOrigin(sources: Set<string>, rawDsn: string | undefined): void
   }
 }
 
+export interface UmamiConfig {
+  scriptUrl: string;
+  /** Origin of the script; the script also sends its beacons here. */
+  origin: string;
+  websiteId: string;
+}
+
+const UMAMI_WEBSITE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Optional Umami analytics. Returns null unless BOTH `UMAMI_SCRIPT_URL` (an
+ * https URL) and `UMAMI_WEBSITE_ID` (a UUID) are set and valid, so neither the
+ * script tag nor its CSP allowance exists on a deployment that did not opt in.
+ * Read at runtime: the web image is built once for every deployment.
+ */
+export function resolveUmamiConfig(env: EnvMap = process.env): UmamiConfig | null {
+  const rawUrl = env.UMAMI_SCRIPT_URL?.trim();
+  const websiteId = env.UMAMI_WEBSITE_ID?.trim();
+  if (!rawUrl || !websiteId || !UMAMI_WEBSITE_ID_RE.test(websiteId)) return null;
+
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return null;
+    return { scriptUrl: parsed.href, origin: parsed.origin, websiteId };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Runtime script-src sources. The build-time Astro script-src carries the
+ * inline-script hashes; the middleware widens it with these.
+ */
+export function resolveScriptSrcDirective(options: { env?: EnvMap }): string {
+  const env = options.env ?? process.env;
+  const sources = new Set<string>(["'self'", 'https://static.cloudflareinsights.com']);
+
+  const umami = resolveUmamiConfig(env);
+  if (umami) sources.add(umami.origin);
+
+  return `script-src ${Array.from(sources).join(' ')}`;
+}
+
 /** Canonical hosted documentation origin embedded by the in-app help panel. */
 const DOCS_FRAME_ORIGIN = 'https://docs.breezermm.com';
 
@@ -141,6 +184,10 @@ export function resolveConnectSrcDirective(options: {
   // static.cloudflareinsights.com) POSTs its RUM payload here. Without this
   // the runtime-tightened connect-src (SOC 2 header hardening) blocks it.
   sources.add('https://cloudflareinsights.com');
+
+  // Umami posts its page views to the script's own origin.
+  const umami = resolveUmamiConfig(env);
+  if (umami) sources.add(umami.origin);
 
   if (options.isDev) {
     sources.add('http://localhost:3001');

@@ -3,7 +3,7 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { buildFallbackCspDirectives, relaxExistingCsp, resolveLocaleFromCookie, onRequest, tightenCspConnectSrc, widenCspFrameSrc } from './middleware';
+import { buildFallbackCspDirectives, relaxExistingCsp, resolveLocaleFromCookie, onRequest, tightenCspConnectSrc, widenCspFrameSrc, widenCspScriptSrc } from './middleware';
 import { LOCALE_COOKIE_NAME } from './lib/appearance';
 
 type MockLocals = { locale?: string };
@@ -329,5 +329,68 @@ describe('runtime frame-src widening for the Network Proxy tunnel origin (#11300
 
       expect(await frameSrcOf()).toBe("frame-src 'self' blob: https://docs.breezermm.com");
     });
+  });
+});
+
+describe('runtime script-src widening for optional Umami analytics', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const directiveOf = async (name: string): Promise<string | undefined> => {
+    const result = await onRequest(makeContext(undefined) as any, async () =>
+      new Response('<html></html>', {
+        headers: {
+          'Content-Type': 'text/html',
+          'Content-Security-Policy':
+            "default-src 'self'; script-src 'self' 'sha256-abc' https://static.cloudflareinsights.com",
+        },
+      }),
+    );
+    if (!(result instanceof Response)) throw new Error('middleware returned no Response');
+    return result.headers
+      .get('Content-Security-Policy')
+      ?.split(';')
+      .map((directive) => directive.trim())
+      .find((directive) => directive.startsWith(`${name} `));
+  };
+
+  it('adds the Umami origin to script-src and connect-src, keeping the build-time hashes', async () => {
+    vi.stubEnv('DEV', false);
+    vi.stubEnv('UMAMI_SCRIPT_URL', 'https://analytics.example.com/script.js');
+    vi.stubEnv('UMAMI_WEBSITE_ID', '00000000-0000-0000-0000-000000000000');
+
+    expect(await directiveOf('script-src')).toBe(
+      "script-src 'self' 'sha256-abc' https://static.cloudflareinsights.com https://analytics.example.com",
+    );
+    expect((await directiveOf('connect-src'))?.split(' ')).toContain('https://analytics.example.com');
+  });
+
+  it('leaves script-src as built when Umami is not fully configured', async () => {
+    vi.stubEnv('DEV', false);
+    vi.stubEnv('UMAMI_SCRIPT_URL', 'https://analytics.example.com/script.js');
+    vi.stubEnv('UMAMI_WEBSITE_ID', '');
+
+    expect(await directiveOf('script-src')).toBe(
+      "script-src 'self' 'sha256-abc' https://static.cloudflareinsights.com",
+    );
+    expect(await directiveOf('connect-src')).not.toContain('analytics.example.com');
+  });
+
+  it('widenCspScriptSrc adds script-src when the policy has none', () => {
+    expect(widenCspScriptSrc("default-src 'self'", "script-src 'self' https://a.example.com")).toBe(
+      "default-src 'self'; script-src 'self' https://a.example.com",
+    );
+  });
+
+  it('the fallback policy carries the Umami origin only when configured', () => {
+    expect(buildFallbackCspDirectives({ allowInlineScript: false, allowInlineStyle: false, isDev: false })).toContain(
+      "script-src 'self' https://static.cloudflareinsights.com;",
+    );
+    vi.stubEnv('UMAMI_SCRIPT_URL', 'https://analytics.example.com/script.js');
+    vi.stubEnv('UMAMI_WEBSITE_ID', '00000000-0000-0000-0000-000000000000');
+    expect(buildFallbackCspDirectives({ allowInlineScript: true, allowInlineStyle: false, isDev: false })).toContain(
+      "script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com https://analytics.example.com;",
+    );
   });
 });

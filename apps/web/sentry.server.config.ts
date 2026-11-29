@@ -13,8 +13,8 @@ if (dsn) {
     dsn,
     environment: process.env.SENTRY_ENVIRONMENT ?? process.env.NODE_ENV ?? 'production',
     release: process.env.SENTRY_RELEASE ?? process.env.PUBLIC_RELEASE_VERSION,
-    // 10% trace sampling on SSR requests — matches the client config.
-    tracesSampleRate: 0.1,
+    // Errors only: no performance tracing — matches the client config.
+    tracesSampleRate: 0,
     sendDefaultPii: false,
     beforeSend(event) {
       try {
@@ -39,11 +39,8 @@ if (dsn) {
             );
           }
         }
-        if (event.user) {
-          delete event.user.email;
-          delete event.user.ip_address;
-          delete event.user.username;
-        }
+        // No user identity or IP address is sent.
+        delete event.user;
         return event;
       } catch {
         delete event.request;

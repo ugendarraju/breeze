@@ -5,6 +5,8 @@ import { describe, expect, it } from 'vitest';
 import {
   resolveConnectSrcDirective,
   resolveFrameSrcDirective,
+  resolveScriptSrcDirective,
+  resolveUmamiConfig,
   resolveUnsafeInlineCspOptions,
 } from './csp';
 
@@ -143,6 +145,58 @@ describe('compose passes the tunnel origin template to the web service', () => {
   it.each(['docker-compose.yml', 'deploy/docker-compose.prod.yml'])('%s', (composePath) => {
     expect(webServiceBlock(composePath)).toMatch(
       /^ {6}TUNNEL_ORIGIN_TEMPLATE: \$\{TUNNEL_ORIGIN_TEMPLATE:-\}$/m,
+    );
+  });
+
+  it.each(['docker-compose.yml', 'deploy/docker-compose.prod.yml'])('%s passes the Umami settings', (composePath) => {
+    const block = webServiceBlock(composePath);
+    expect(block).toMatch(/^ {6}UMAMI_SCRIPT_URL: \$\{UMAMI_SCRIPT_URL:-\}$/m);
+    expect(block).toMatch(/^ {6}UMAMI_WEBSITE_ID: \$\{UMAMI_WEBSITE_ID:-\}$/m);
+  });
+});
+
+describe('optional Umami analytics', () => {
+  const UMAMI_ENV = {
+    UMAMI_SCRIPT_URL: 'https://analytics.example.com/script.js',
+    UMAMI_WEBSITE_ID: '00000000-0000-0000-0000-000000000000',
+  };
+
+  it('is off when neither, or only one, setting is present', () => {
+    expect(resolveUmamiConfig({})).toBeNull();
+    expect(resolveUmamiConfig({ UMAMI_SCRIPT_URL: UMAMI_ENV.UMAMI_SCRIPT_URL })).toBeNull();
+    expect(resolveUmamiConfig({ UMAMI_WEBSITE_ID: UMAMI_ENV.UMAMI_WEBSITE_ID })).toBeNull();
+    expect(resolveUmamiConfig({ UMAMI_SCRIPT_URL: ' ', UMAMI_WEBSITE_ID: ' ' })).toBeNull();
+  });
+
+  it('rejects a non-https script URL, credentials in the URL, or a malformed website id', () => {
+    expect(resolveUmamiConfig({ ...UMAMI_ENV, UMAMI_SCRIPT_URL: 'http://analytics.example.com/script.js' })).toBeNull();
+    expect(resolveUmamiConfig({ ...UMAMI_ENV, UMAMI_SCRIPT_URL: 'https://u:p@analytics.example.com/script.js' })).toBeNull();
+    expect(resolveUmamiConfig({ ...UMAMI_ENV, UMAMI_SCRIPT_URL: 'not a url' })).toBeNull();
+    expect(resolveUmamiConfig({ ...UMAMI_ENV, UMAMI_WEBSITE_ID: 'abc" onload="x' })).toBeNull();
+  });
+
+  it('resolves the script URL, origin and website id when both are set', () => {
+    expect(resolveUmamiConfig(UMAMI_ENV)).toEqual({
+      scriptUrl: 'https://analytics.example.com/script.js',
+      origin: 'https://analytics.example.com',
+      websiteId: '00000000-0000-0000-0000-000000000000',
+    });
+  });
+
+  it('keeps the Umami host out of script-src and connect-src when not configured', () => {
+    expect(resolveScriptSrcDirective({ env: {} })).toBe("script-src 'self' https://static.cloudflareinsights.com");
+    expect(resolveConnectSrcDirective({ isDev: false, env: {} })).not.toContain('analytics.example.com');
+    expect(
+      resolveScriptSrcDirective({ env: { UMAMI_SCRIPT_URL: UMAMI_ENV.UMAMI_SCRIPT_URL } }),
+    ).not.toContain('analytics.example.com');
+  });
+
+  it('allows only the Umami origin in script-src and connect-src when configured', () => {
+    expect(resolveScriptSrcDirective({ env: UMAMI_ENV })).toBe(
+      "script-src 'self' https://static.cloudflareinsights.com https://analytics.example.com",
+    );
+    expect(resolveConnectSrcDirective({ isDev: false, env: UMAMI_ENV }).split(' ')).toContain(
+      'https://analytics.example.com',
     );
   });
 });

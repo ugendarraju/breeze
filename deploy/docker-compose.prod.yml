@@ -1050,6 +1050,9 @@ services:
       # Network Proxy host mode (#11300): the dashboard CSP frame-src must allow
       # the tunnel origin, and the image is built without it.
       TUNNEL_ORIGIN_TEMPLATE: ${TUNNEL_ORIGIN_TEMPLATE:-}
+      # Optional Umami analytics: loaded (and allowed by the CSP) only when both are set.
+      UMAMI_SCRIPT_URL: ${UMAMI_SCRIPT_URL:-}
+      UMAMI_WEBSITE_ID: ${UMAMI_WEBSITE_ID:-}
     depends_on:
       api:
         condition: service_healthy
