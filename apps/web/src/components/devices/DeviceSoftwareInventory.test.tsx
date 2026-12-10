@@ -114,15 +114,16 @@ describe('DeviceSoftwareInventory action buttons', () => {
   });
 
   it('queues an update via POST /devices/:id/software/update and shows success toast', async () => {
-    fetchWithAuthMock
-      .mockResolvedValueOnce(makeJsonResponse(SOFTWARE_FIXTURE))
-      .mockResolvedValueOnce(makeJsonResponse({
+    mockApi({
+      ok: true,
+      body: {
         success: true,
         delivery: 'script',
         packages: [{ name: 'Google Chrome', packageId: 'Google.Chrome', programs: [] }],
         skipped: [],
         notified: false,
-      }));
+      },
+    });
 
     render(<DeviceSoftwareInventory deviceId={deviceId} osType="windows" />);
 
