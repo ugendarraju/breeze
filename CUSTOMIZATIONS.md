@@ -124,6 +124,12 @@ The person at a managed computer opens a per-device link (`/help#<token>`, usual
 | `apps/api/src/services/deviceHelp/helperPortalOverlay.ts` (+ `.test.ts`) | added | Breeze Assist tray "Open Breeze Portal" opens the device Get help form (per-device `portalUrl`) |
 | `apps/api/src/services/helperSettings.ts` | modified | Helper settings leave through `withDeviceHelpPortal` (3 return sites); Breeze Assist defaults ON with no Request Support when no policy/org setting decides (`getOrgHelperSettings` unset -> true) |
 | `apps/api/src/services/deviceHelp/helpTicketAssignee.ts` (+ `.test.ts`) | added | Get help ticket -> routing rule, else partner default assignee, else oldest active partner staff |
+| `apps/api/src/services/deviceHelp/assistSettingsAccess.ts` (+ `.test.ts`) | added | "Breeze Assist Settings Access (Windows)" system script + per-partner automation (every 2 h, Windows): gives each signed-in user read access to its own `C:\ProgramData\Breeze\sessions\<id>` (the agent leaves it SYSTEM/Admins-only, so the tray used defaults) |
+| `apps/api/src/services/batteryHealthScript.ts` | modified (fork file) | `FORK_SYSTEM_LIBRARY_SCRIPTS` also includes `ASSIST_SETTINGS_ACCESS_SCRIPT` |
+| `apps/api/src/index.ts` | modified | `startAssistSettingsAccessProvisioning()` after the battery provisioning call |
+| `apps/helper/src-tauri/src/lib.rs` | modified | Tray: "Open Support Ticket" (was "Open Breeze Portal") listed first; "Open Breeze Assist" only on Linux or when the menu would be empty; test updated |
+| `apps/helper/src/components/shell/AppShell.tsx` | modified | Device Info shows `osVersion` alone (was "windows Microsoft Windows 11 ...") |
+| `.github/workflows/fork-build-helper.yml` | added | Manual build of the unsigned Windows Breeze Assist MSI at a chosen version (artifact only) |
 | `apps/api/src/__tests__/integration/agentPolicyResolversPartnerWide.integration.test.ts` | modified | No-policy helper path now expects `enabled: true` (fork default) |
 | `apps/api/src/routes/deviceHelpPublic.ts` (+ `.test.ts`) | added | Public check/submit |
 | `apps/api/src/routes/deviceHelp.ts` (+ `.test.ts`) | added | Technician GET / rotate / disable (`devices.read` / `devices.write`, org + site access, audited) |

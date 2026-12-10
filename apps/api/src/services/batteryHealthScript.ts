@@ -6,6 +6,7 @@
 import type { SystemLibraryScriptDefinition } from './systemScriptLibrary';
 import { HELP_SHORTCUT_SCRIPTS } from './deviceHelp/helpShortcutScripts';
 import { DRIVER_SCRIPTS } from './driverScripts';
+import { ASSIST_SETTINGS_ACCESS_SCRIPT } from './deviceHelp/assistSettingsAccess';
 
 export const BATTERY_HEALTH_SCRIPT_NAME = 'Battery Health (Windows)';
 
@@ -165,4 +166,5 @@ export const FORK_SYSTEM_LIBRARY_SCRIPTS: SystemLibraryScriptDefinition[] = [
   ...BATTERY_HEALTH_SCRIPTS_BY_OS.map((s) => s.script),
   ...HELP_SHORTCUT_SCRIPTS, // fork: services/deviceHelp/helpShortcutScripts.ts
   ...DRIVER_SCRIPTS,
+  ASSIST_SETTINGS_ACCESS_SCRIPT, // fork: services/deviceHelp/assistSettingsAccess.ts
 ];

@@ -1,0 +1,91 @@
+# fork: build only the Windows Breeze Assist (helper) MSI at a chosen version,
+# without the full release pipeline. Same steps as release.yml's build-helper
+# job (Windows leg). The MSI is unsigned; it is uploaded as a workflow artifact.
+name: Fork - Build Breeze Assist (Windows)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to stamp (major.minor.patch, higher than the installed helper)'
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  PNPM_VERSION: '10.34.5'
+
+jobs:
+  build-helper-windows:
+    name: Build Helper (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check version
+        shell: bash
+        env:
+          BUILD_VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$BUILD_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version must be major.minor.patch"; exit 1; }
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .node-version
+          cache: 'pnpm'
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/helper/src-tauri -> target
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Inject version into helper config
+        shell: bash
+        working-directory: apps/helper
+        env:
+          MSI_VERSION: ${{ inputs.version }}
+        run: |
+          sed -i.bak 's/"version": "[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*"/"version": "'"$MSI_VERSION"'"/' src-tauri/tauri.conf.json && rm src-tauri/tauri.conf.json.bak
+          sed -i.bak 's/^version = "[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*"/version = "'"$MSI_VERSION"'"/' src-tauri/Cargo.toml && rm src-tauri/Cargo.toml.bak
+          sed -i.bak 's/"version": "[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*"/"version": "'"$MSI_VERSION"'"/' package.json && rm package.json.bak
+          sed -i.bak 's/"assistVersion": "[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*"/"assistVersion": "'"$MSI_VERSION"'"/' src-tauri/assist-requirements.json && rm src-tauri/assist-requirements.json.bak
+          grep -q '"assistVersion": "'"$MSI_VERSION"'"' src-tauri/assist-requirements.json || { echo "::error::assistVersion not stamped"; exit 1; }
+
+      - name: Build Tauri app
+        working-directory: apps/helper
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ''
+        run: pnpm tauri build --target x86_64-pc-windows-msvc
+
+      - name: Find and rename artifact
+        shell: bash
+        working-directory: apps/helper
+        run: |
+          asset=$(ls src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi 2>/dev/null | head -1)
+          [ -n "$asset" ] || { echo "::error::no MSI built"; ls -R src-tauri/target/*/release/bundle/ || true; exit 1; }
+          cp "$asset" breeze-helper-windows.msi
+          sha256sum breeze-helper-windows.msi
+
+      - name: Upload Helper artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: breeze-helper-windows-${{ inputs.version }}
+          path: apps/helper/breeze-helper-windows.msi
+          retention-days: 30
