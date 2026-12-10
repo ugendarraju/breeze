@@ -10,8 +10,10 @@
  * and headings (#10398).
  */
 
+import { isFeatureKey } from '@breeze/shared';
 import docsIndex from '../data/docsIndex.json';
 import type { AiTool, AiToolTier } from './aiTools';
+import { isFeatureVisible } from './featureMaturity';
 
 type DocsSection =
   | 'getting-started'
@@ -37,6 +39,11 @@ export interface DocsIndexEntry {
   headings: string[];
   section: DocsSection | (string & {});
   sections: DocsIndexSection[];
+  /**
+   * Feature maturity registry key of a feature hidden by default that this whole
+   * page documents (apps/docs/maturity-map.json `hidden`). Absent on every other page.
+   */
+  feature?: string;
 }
 
 const DOCS_BASE_URL = 'https://docs.breezermm.com';
@@ -59,6 +66,15 @@ const typedDocsIndex = docsIndex as DocsIndexEntry[];
 
 if (!Array.isArray(typedDocsIndex) || typedDocsIndex.length === 0) {
   console.error('[AI Docs] docsIndex.json is empty or invalid — search_documentation will not return results');
+}
+
+/**
+ * False only for a page whose feature is hidden by default and not previewed. A key
+ * outside the registry is visible, as isFeatureVisible treats any non-registry key.
+ */
+function isPageVisible(page: DocsIndexEntry): boolean {
+  if (page.feature === undefined || !isFeatureKey(page.feature)) return true;
+  return isFeatureVisible(page.feature);
 }
 
 /** Lowercased query terms with filler words dropped and a trailing plural `s` trimmed (substring match covers both forms). */
@@ -190,13 +206,14 @@ function keyTopics(page: DocsIndexEntry): string {
  * the best-matching sections (MAX_EXCERPTS overall) inline under their page.
  * Exported for tests; the tool handler wraps it.
  */
-export function searchDocsIndex(index: DocsIndexEntry[], rawQuery: string, sectionFilter?: string): string {
+export function searchDocsIndex(index: DocsIndexEntry[], rawQuery: string, sectionFilter?: string, maxPages: number = MAX_PAGES): string {
   const keywords = toKeywords(rawQuery);
   if (keywords.length === 0) {
     return 'Please provide search terms to find relevant documentation.';
   }
 
-  const candidates = sectionFilter ? index.filter((entry) => entry.section === sectionFilter) : index;
+  const visible = index.filter(isPageVisible);
+  const candidates = sectionFilter ? visible.filter((entry) => entry.section === sectionFilter) : visible;
   const hits = scoreSections(candidates, keywords);
 
   if (hits.length === 0) {
@@ -208,7 +225,7 @@ export function searchDocsIndex(index: DocsIndexEntry[], rawQuery: string, secti
   const pages: DocsIndexEntry[] = [];
   for (const hit of hits) {
     if (!pages.includes(hit.page)) pages.push(hit.page);
-    if (pages.length === MAX_PAGES) break;
+    if (pages.length >= maxPages) break;
   }
 
   const headers = new Map(pages.map((page) => [page, [
@@ -271,7 +288,8 @@ export function registerDocsTools(aiTools: Map<string, AiTool>): void {
             type: 'string',
             enum: ['getting-started', 'deploy', 'agents', 'security', 'features', 'monitoring', 'reference'],
             description: 'Optional: filter results to a specific documentation section'
-          }
+          },
+          limit: { type: 'number', description: `Max pages (default ${MAX_PAGES}, max ${MAX_PAGES})` }
         },
         required: ['query']
       }
@@ -279,7 +297,12 @@ export function registerDocsTools(aiTools: Map<string, AiTool>): void {
     handler: async (input, _auth) => {
       const rawQuery = typeof input.query === 'string' ? input.query : '';
       const sectionFilter = typeof input.section === 'string' ? (input.section as DocsSection) : undefined;
-      return searchDocsIndex(typedDocsIndex, rawQuery, sectionFilter);
+      // The whole result is char-capped (DOCS_SEARCH_MAX_CHARS) regardless; `limit`
+      // only narrows the page count. The Zod surfaces reject out-of-range values;
+      // on the registry path they clamp to [1, MAX_PAGES] here.
+      const requested = Math.trunc(Number(input.limit));
+      const maxPages = Number.isFinite(requested) && requested > 0 ? Math.min(requested, MAX_PAGES) : MAX_PAGES;
+      return searchDocsIndex(typedDocsIndex, rawQuery, sectionFilter, maxPages);
     }
   });
 }

@@ -62,7 +62,7 @@ describe('fetchWispTimeline', () => {
     const good = msg('m-1', '2026-10-26T08:00:00.000Z');
     fetchMock.mockResolvedValue(ok({
       data: {
-        items: [good, { source: 'post', id: 'p-x', kind: 'mystery', title: 't', createdAt: '2026-10-26T08:00:00.000Z' }, { source: 'other', id: 'z' }],
+        items: [good, { source: 'post', id: 'p-x', kind: 'nudge', createdAt: '2026-10-26T08:00:00.000Z' }, { source: 'other', id: 'z' }],
         nextCursor: null,
       },
     }));
@@ -100,6 +100,15 @@ describe('fetchWispTimeline', () => {
     const page = await fetchWispTimeline('th-1', {});
     expect(page.items[0]).toEqual(couldntLook);
     expect(page.items[1]).not.toHaveProperty('variant');
+  });
+
+  it("#11673: keeps a run report's markdown bodyFormat, and drops one it does not know", async () => {
+    const report = post('p-sr', '2026-10-26T09:00:00.000Z', { kind: 'specialist_result', bodyFormat: 'markdown' });
+    const unknown = post('p-sx', '2026-10-26T08:00:00.000Z', { kind: 'specialist_result', bodyFormat: 'html' as never });
+    fetchMock.mockResolvedValue(ok({ data: { items: [report, unknown], nextCursor: null } }));
+    const page = await fetchWispTimeline('th-1', {});
+    expect(page.items[0]).toEqual(report);
+    expect(page.items[1]).not.toHaveProperty('bodyFormat');
   });
 
   it('logs which kinds of rows were dropped, never their content', async () => {

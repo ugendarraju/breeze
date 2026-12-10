@@ -1,7 +1,7 @@
 import '@/lib/i18n';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { MemoryBlockDto } from '@breeze/shared';
+import { memoryBlockSubjectText, type MemoryBlockDto } from '@breeze/shared';
 import { fetchWithAuth, useAuthStore } from '../../stores/auth';
 import { useOrgStore } from '../../stores/orgStore';
 import { useAiStore } from '../../stores/aiStore';
@@ -12,6 +12,7 @@ import { navigateTo } from '@/lib/navigation';
 import { formatDateTime } from '@/lib/dateTimeFormat';
 import { asList } from '@/lib/asList';
 import { useHashState } from '@/lib/useHashState';
+import { useWispServerState } from '@/lib/wispVisibility';
 
 type TabId = 'mine' | 'org' | 'partner' | 'users';
 type UserOption = { id: string; name?: string; email?: string };
@@ -36,6 +37,10 @@ const parseHashTab = (hash: string): TabId | undefined => {
  */
 export default function WispMemoryPage() {
   const { t } = useTranslation('settings');
+  const { t: tCommon } = useTranslation('common');
+  // Wisp routes answer 404 where Wisp is off: say so instead of "Failed to load".
+  // `error` (no usable answer) falls through to the normal read, which reports its own failure.
+  const wispState = useWispServerState();
   const canManagePartnerWide = useAuthStore((s) => s.user?.canManagePartnerWide) === true;
   const organizations = useOrgStore((s) => s.organizations);
   // UX only; the API re-checks. Undecodable token ⇒ treat as partner (server decides).
@@ -98,6 +103,10 @@ export default function WispMemoryPage() {
   }, [activeTab, orgId, userId]);
 
   const load = useCallback(async () => {
+    if (wispState === 'loading' || wispState === 'off') {
+      if (wispState === 'off') setLoading(false);
+      return;
+    }
     if (!listUrl) {
       setBlocks([]);
       setLoading(false);
@@ -120,7 +129,7 @@ export default function WispMemoryPage() {
     } finally {
       setLoading(false);
     }
-  }, [listUrl]);
+  }, [listUrl, wispState]);
 
   useEffect(() => {
     void load();
@@ -160,6 +169,21 @@ export default function WispMemoryPage() {
     }
     useAiStore.getState().open();
   };
+
+  // No flash of the tabs and a spinner before an `off` answer replaces them.
+  if (wispState === 'loading') return null;
+  if (wispState === 'off') {
+    return (
+      <div className="space-y-6">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight">{t('wispMemory.title')}</h1>
+        </div>
+        <p data-testid="wisp-memory-unavailable" className="rounded-lg border p-6 text-sm text-muted-foreground">
+          {tCommon('nav.wispLockedServer')}
+        </p>
+      </div>
+    );
+  }
 
   const selectClass = 'h-9 rounded-md border bg-background px-3 text-sm';
 
@@ -275,7 +299,9 @@ export default function WispMemoryPage() {
                     className={block.status === 'retracted' ? 'opacity-50' : 'transition hover:bg-muted/40'}
                   >
                     <td className="px-4 py-3 align-top text-sm">
-                      <div className="font-medium">{block.subjectKey}</div>
+                      <div className="font-medium">
+                        {memoryBlockSubjectText(block) ?? t('wispMemory.subjectFallback')}
+                      </div>
                       <button
                         type="button"
                         data-testid={`wisp-memory-toggle-${block.id}`}
@@ -284,6 +310,14 @@ export default function WispMemoryPage() {
                       >
                         {expanded[block.id] ? t('wispMemory.hideContent') : t('wispMemory.showContent')}
                       </button>
+                      {expanded[block.id] && (
+                        <div
+                          data-testid={`wisp-memory-key-${block.id}`}
+                          className="mt-2 max-w-md break-all font-mono text-xs text-muted-foreground"
+                        >
+                          {block.subjectKey}
+                        </div>
+                      )}
                       {expanded[block.id] && (
                         <pre
                           data-testid={`wisp-memory-content-${block.id}`}
@@ -301,6 +335,14 @@ export default function WispMemoryPage() {
                       >
                         {t(/* i18n-dynamic */ `wispMemory.statusValue.${block.status}`)}
                       </span>
+                      {block.expired && (
+                        <span
+                          data-testid={`wisp-memory-expired-${block.id}`}
+                          className="ml-1 inline-flex rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground"
+                        >
+                          {t('wispMemory.expired')}
+                        </span>
+                      )}
                     </td>
                     <td className="px-4 py-3 align-top text-sm text-muted-foreground">
                       {t(/* i18n-dynamic */ `wispMemory.confidenceValue.${block.confidence}`)}

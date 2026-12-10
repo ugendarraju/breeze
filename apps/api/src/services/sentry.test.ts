@@ -92,6 +92,19 @@ describe('sentry service', () => {
     expect(setExtrasMock).not.toHaveBeenCalled();
   });
 
+  it('captureMessage groups under a fixed fingerprint when one is given, and sets none otherwise', async () => {
+    process.env.SENTRY_DSN = 'https://abc@o1.ingest.us.sentry.io/2';
+    const { initSentry, captureMessage } = await import('./sentry');
+    initSentry();
+
+    captureMessage('portal directory run held', { eventCode: 'portal_directory_held', fingerprint: ['portal_directory_held'] });
+    expect(setFingerprintMock).toHaveBeenCalledWith(['portal_directory_held']);
+    setFingerprintMock.mockClear();
+
+    captureMessage('held a pooled connection', { eventCode: 'db_context_held_too_long' });
+    expect(setFingerprintMock).not.toHaveBeenCalled();
+  });
+
   it('captureMessage retains only bounded allowlisted tags', async () => {
     process.env.SENTRY_DSN = 'https://abc@o1.ingest.us.sentry.io/2';
     const { initSentry, captureMessage } = await import('./sentry');
@@ -164,6 +177,22 @@ describe('sentry service', () => {
     });
 
     expect(setTagMock).toHaveBeenCalledWith('backup_dispatch_issue', 'redelivery-refused');
+  });
+
+  it('preserves the Assist revision phase and device UUID through capture and scrubbing', async () => {
+    process.env.SENTRY_DSN = 'https://abc@o1.ingest.us.sentry.io/2';
+    const { initSentry, captureException, scrubEvent } = await import('./sentry');
+    initSentry();
+
+    const tags = { phase: 'assist_revisions', deviceId: '22222222-2222-4222-8222-222222222222' };
+    const context = { ...tags, ownerKey: 'win:personal', revision: 'private-revision' };
+    captureException(new Error('Assist revisions lookup failed'), undefined, context);
+    expect(setTagMock).toHaveBeenCalledWith('phase', tags.phase);
+    expect(setTagMock).toHaveBeenCalledWith('deviceId', tags.deviceId);
+    expect(setTagMock).not.toHaveBeenCalledWith('ownerKey', context.ownerKey);
+    expect(setTagMock).not.toHaveBeenCalledWith('revision', context.revision);
+    expect(scrubEvent({ tags: context }).tags).toEqual(tags);
+    expect(scrubEvent({ tags: { ...context, deviceId: context.ownerKey } }).tags).toEqual({ phase: tags.phase });
   });
 
   // AI chargeback (#7608): a failed or expired monthly close is only

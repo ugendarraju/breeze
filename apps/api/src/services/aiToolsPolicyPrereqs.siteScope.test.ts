@@ -8,6 +8,8 @@ const { insertMock, updateMock, selectMock, resolvePolicyDeviceIdsMock, schedule
   schedulePolicyDevicesMock: vi.fn().mockResolvedValue(['job-1']),
 }));
 
+// The Breeze-managed org refusal is classified elsewhere (protectedOrg.test.ts); an ordinary org here.
+vi.mock('./unassignedPool/protectedOrg', () => ({ managedOrgRefusal: vi.fn(async () => null) }));
 vi.mock('../jobs/peripheralJobs', () => ({
   resolvePeripheralPolicyDeviceIds: resolvePolicyDeviceIdsMock,
   schedulePeripheralPolicyDevices: schedulePolicyDevicesMock,
@@ -15,6 +17,9 @@ vi.mock('../jobs/peripheralJobs', () => ({
 
 vi.mock('../db', () => ({ db: { insert: insertMock, update: updateMock, select: selectMock }, hasDbAccessContext: () => false }));
 
+// Cut middleware/auth's transitive pull on the full schema barrel (via the
+// MFA gate). The gate itself is covered by aiToolMfaGate.routeParity.contract.test.ts.
+vi.mock('../middleware/auth', () => ({ hasSatisfiedMfa: () => true }));
 vi.mock('../db/schema/patches', () => ({
   patchPolicies: {
     id: 'patchPolicies.id', partnerId: 'patchPolicies.partnerId', kind: 'patchPolicies.kind',

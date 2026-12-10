@@ -13,13 +13,17 @@ import { aiToolUsageAdminRoutes } from './aiToolUsage';
 import { aiBillingAdminRoutes } from './aiBilling';
 import { trustAdminRoutes } from './trust';
 import { trustActionAdminRoutes } from './trustAct';
+import { trustFraudFlagAdminRoutes } from './trustFraudFlags';
 import { adminMonitorConversionRoutes } from './monitorConversion';
 import { adminSendingDomainsRoutes } from './sendingDomains';
 import { deprecationsAdminRoutes } from './deprecations';
 import { systemConnectionsAdminRoutes } from './systemConnections';
 import { systemConnectionHealthAdminRoutes } from './systemConnectionHealth';
+import { systemHealthAdminRoutes } from './systemHealth';
 import { adminAutopayRolloutRoutes } from './autopayRollout';
 import { entitlementsAdminRoutes } from './entitlements';
+import { previewFeaturesAdminRoutes } from './previewFeatures';
+import { partnersAdminRoutes } from './partners';
 import { wispAdminRoutes } from './wisp';
 import { partnerSignupInviteAdminRoutes } from './partnerSignupInvites'; // fork: technician invites
 
@@ -31,6 +35,7 @@ adminRoutes.route('/partner-invites', partnerSignupInviteAdminRoutes); // fork: 
 adminRoutes.route('/', abuseRoutes);
 adminRoutes.route('/', trustAdminRoutes);
 adminRoutes.route('/', trustActionAdminRoutes);
+adminRoutes.route('/', trustFraudFlagAdminRoutes);
 // Task 30 — GDPR org-wide erasure + export.
 // Mounted UNDER the platformAdminMiddleware above; tenantErasureRoutes
 // adds its own requireMfa() middleware on top.
@@ -79,6 +84,7 @@ adminRoutes.route('/deprecations', deprecationsAdminRoutes);
 adminRoutes.route('/system', systemConnectionsAdminRoutes);
 // Connection health W4: reconciler / digest liveness (Redis only, GET only).
 adminRoutes.route('/system', systemConnectionHealthAdminRoutes);
+adminRoutes.route('/system', systemHealthAdminRoutes);
 
 // Hosted conversion sweep: platform-admin gate here, MFA on POSTs in the router.
 adminRoutes.route('/monitor-conversion', adminMonitorConversionRoutes);
@@ -87,6 +93,11 @@ adminRoutes.route('/monitor-conversion', adminMonitorConversionRoutes);
 // fact, so a partner can never self-grant — platform-admin only (gate above),
 // with requireMfa() on the mutating verbs inside the router.
 adminRoutes.route('/', entitlementsAdminRoutes);
+// Preview features per partner (#13604): only a platform administrator switches a
+// preview on or off for a partner (platform-admin check above, requireMfa() on writes).
+adminRoutes.route('/', previewFeaturesAdminRoutes);
+// Partner search for admin pickers (#13604): read-only, platform-admin check above.
+adminRoutes.route('/', partnersAdminRoutes);
 
 // Wisp W07 Task 9 (#10141): read-only cross-partner Wisp overview (grants per
 // partner, today's assessments / specialists / spend, paused reasons).

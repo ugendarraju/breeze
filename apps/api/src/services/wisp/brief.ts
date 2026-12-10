@@ -13,16 +13,16 @@
  * Wisp's (a ticket, quote or alert title) never reaches the body.
  */
 import { and, eq, gt, inArray, or, sql } from 'drizzle-orm';
-import { CONCERN_SEVERITIES, resolveBriefTimezone, resolveWispNudgePrefs } from '@breeze/shared';
+import { CONCERN_SEVERITIES, WISP_UNATTENDED_AUTHORIZED, foldedUnderRollup, resolveBriefTimezone, resolveWispNudgePrefs } from '@breeze/shared';
 import type { BriefSection, Concern, ConcernSeverity, ConcernSubjectKind, WispEntityKind } from '@breeze/shared';
 import { wispEnabled } from '../../config/env';
 import { db } from '../../db';
+import { actionIntents } from '../../db/schema/actionIntents';
 import { aiAgentRuns } from '../../db/schema/aiAgents';
 import { wispGrants } from '../../db/schema/wisp';
 import { captureException } from '../sentry';
 import { listActivity } from './activity';
 import { spendSummary } from './budget';
-import { isConcernRollup } from './concernRollup';
 import { listConcernsForCeiling } from './concerns';
 import { createEntityResolver, isResolveFailure } from './entityRefs';
 import { GrantInactiveError, inSystemContext, resolveGrantCeiling, type GrantCeiling } from './grantAuthority';
@@ -97,6 +97,18 @@ function localParts(d: Date, tz: string): { date: string; minutes: number } {
   const parts: Record<string, string> = {};
   for (const p of formatterFor(tz).formatToParts(d)) parts[p.type] = p.value;
   return { date: `${parts.year}-${parts.month}-${parts.day}`, minutes: Number(parts.hour) * 60 + Number(parts.minute) };
+}
+
+/**
+ * #11678 §8: the brief's greeting for the hour at `now` in `tz` (an unknown
+ * zone reads as UTC). The brief time is the user's choice, so it is not always
+ * morning: 05:00-11:59 morning, 12:00-17:59 afternoon, otherwise evening.
+ */
+export function briefGreeting(now: Date, tz: string | null | undefined): string {
+  const hour = Math.floor(localParts(now, safeTimeZone(tz)).minutes / 60);
+  if (hour >= 5 && hour < 12) return 'Good morning';
+  if (hour >= 12 && hour < 18) return 'Good afternoon';
+  return 'Good evening';
 }
 
 /** A brief time is `HH:MM` (24 h); anything else means no brief. */
@@ -207,20 +219,6 @@ function isOpenConcern(c: Concern): boolean {
 }
 
 /**
- * #11426: the children of an OPEN same-org rollup parent in the list. The
- * parent stands for them in the counts and the body ("3 devices: …"); they
- * stay listed under it everywhere else. A snoozed parent folds nothing: it
- * counts nowhere, so its children must count on their own.
- */
-function foldedUnderRollup(live: Concern[]): Set<string> {
-  const folded = new Set<string>();
-  for (const c of live) {
-    if (c.status === 'open' && isConcernRollup(c)) for (const id of c.childConcernIds) folded.add(id);
-  }
-  return folded;
-}
-
-/**
  * Subjects whose own name may lead a body item: identifiers, never free text
  * (a ticket subject stays off the lock screen, as in ticket push D11).
  */
@@ -270,7 +268,7 @@ function readableOrgIds(ceiling: GrantCeiling): string[] {
 /**
  * The grant's assessment runs since `since`, split into those that ran and
  * those #11423 skipped because nothing had changed. Counted in SQL, so the
- * Overnight line is not capped by the activity feed's page.
+ * "Since your last brief" line is not capped by the activity feed's page.
  */
 async function assessmentCounts(ceiling: GrantCeiling, since: Date): Promise<{ ran: number; skipped: number }> {
   const readable = readableOrgIds(ceiling);
@@ -293,14 +291,56 @@ async function assessmentCounts(ceiling: GrantCeiling, since: Date): Promise<{ r
 }
 
 /**
+ * W03b (#12956, plan D12, B26): how many restarts Wisp ran without asking in
+ * the window, on this grant's runs in the orgs the ceiling may read. Only a
+ * CONFIRMED dispatch counts: a policy-authorised attempt whose bound command
+ * carried an accepted device result (`wisp_dispatch = 'dispatched'`, written
+ * by the release's terminal tail with `completed` or `failed`). A withdrawn
+ * attempt, one never delivered, or one Wisp could not confirm never ran as
+ * far as anyone knows, and is not counted. Counted by OUTCOME time (the
+ * terminal transition's database-stamped `status_changed_at`) in the
+ * half-open window `[since, until)`: consecutive briefs pass the previous
+ * brief's `until` as the next `since`, so an attempt is counted in exactly one
+ * of them. Counted in SQL; the brief says only the number, the thread carries
+ * what each one was.
+ */
+async function unattendedAttemptCount(ceiling: GrantCeiling, since: Date, until: Date): Promise<number> {
+  const readable = readableOrgIds(ceiling);
+  if (readable.length === 0) return 0;
+  const [row] = await inSystemContext(() => db
+    .select({ n: sql<number>`count(*)::int` })
+    .from(actionIntents)
+    .innerJoin(aiAgentRuns, and(eq(aiAgentRuns.id, actionIntents.requestingAgentRunId), eq(aiAgentRuns.orgId, actionIntents.orgId)))
+    .where(and(
+      eq(aiAgentRuns.grantId, ceiling.grantId),
+      inArray(actionIntents.orgId, readable),
+      eq(actionIntents.triggerKind, 'wisp_assessment'),
+      eq(actionIntents.decidedVia, 'policy'),
+      eq(actionIntents.wispUnattendedReason, WISP_UNATTENDED_AUTHORIZED),
+      eq(actionIntents.wispDispatch, 'dispatched'),
+      inArray(actionIntents.status, ['completed', 'failed']),
+      sql`COALESCE(${actionIntents.statusChangedAt}, ${actionIntents.createdAt}) >= ${since.toISOString()}::timestamptz`,
+      sql`COALESCE(${actionIntents.statusChangedAt}, ${actionIntents.createdAt}) < ${until.toISOString()}::timestamptz`,
+    )));
+  return Number(row?.n ?? 0);
+}
+
+/** The brief's safe summary of the unattended attempts: a count only, no names or ids. */
+function unattendedLine(n: number): string[] {
+  if (n <= 0) return [];
+  return [`Wisp acted ${n === 1 ? 'once' : `${n} times`} without asking; see the thread.`];
+}
+
+/**
  * Build the brief under the grant's LIVE ceiling. `opts.since` is the previous
- * brief's time (the "Overnight" window); default the last 24 h. Throws
+ * brief's time (the "Since your last brief" window); default the last 24 h.
+ * `opts.timeZone` is the brief's zone, for the greeting (default UTC). Throws
  * `GrantInactiveError` when the grant cannot be used.
  */
 export async function buildBrief(
   grantId: string,
   now: Date,
-  opts: { since?: Date | null } = {},
+  opts: { since?: Date | null; timeZone?: string | null; until?: Date } = {},
 ): Promise<{ title: string; body: string; sections: BriefSection[] }> {
   const grant = await inSystemContext(async () => {
     const [row] = await db
@@ -315,13 +355,14 @@ export async function buildBrief(
   const ceiling = await resolveGrantCeiling(grantId, grant.currentRevisionId);
   const since = opts.since ?? new Date(now.getTime() - DEFAULT_LOOKBACK_MS);
 
-  const [live, resolved, activity, spend, watches, runs] = await Promise.all([
+  const [live, resolved, activity, spend, watches, runs, unattended] = await Promise.all([
     listConcernsForCeiling(ceiling, { status: ['open', 'snoozed'] }),
     listConcernsForCeiling(ceiling, { status: ['resolved'] }),
     listActivity(ceiling, { limit: ACTIVITY_LIMIT }),
     spendSummary(grantId, now),
     listWatches(ceiling),
     assessmentCounts(ceiling, since),
+    unattendedAttemptCount(ceiling, since, opts.until ?? now),
   ]);
 
   const sorted = [...live].sort(byUrgency);
@@ -330,9 +371,10 @@ export async function buildBrief(
   const needing = sorted.filter((c) => needsYou(c) && (!folded.has(c.id) || Boolean(c.approvalIntentId)));
   const open = sorted.filter((c) => isOpenConcern(c) && !folded.has(c.id));
 
+  const greeting = briefGreeting(now, opts.timeZone);
   const title = needing.length === 0 && open.length === 0
-    ? 'Good morning — nothing needs you'
-    : `Good morning — ${needing.length} need you, ${open.length} open`;
+    ? `${greeting} — nothing needs you`
+    : `${greeting} — ${needing.length} need you, ${open.length} open`;
   const items = open.slice(0, BODY_ITEMS);
   const names = await subjectNames(ceiling, items);
   const bodyItems = items.map((c) => bodyItem(c, names.get(c.id)));
@@ -355,11 +397,13 @@ export async function buildBrief(
   const recent = activity.items.filter((i) => new Date(i.at).getTime() >= since.getTime());
   const specialists = recent.filter((i) => i.kind === 'specialist').length;
   const resolvedCount = resolved.filter((c) => c.resolvedAt && new Date(c.resolvedAt).getTime() >= since.getTime()).length;
-  push('Overnight', [
+  // #11678 §8: the window runs from the last brief, at whatever hour that was.
+  push(opts.since ? 'Since your last brief' : 'Last 24 hours', [
     ...(runs.ran > 0 ? [plural(runs.ran, 'assessment run', 'assessments run')] : []),
     ...(runs.skipped > 0 ? [`${plural(runs.skipped, 'assessment skipped', 'assessments skipped')} — nothing had changed`] : []),
     ...(specialists > 0 ? [plural(specialists, 'specialist launched', 'specialists launched')] : []),
     ...(resolvedCount > 0 ? [plural(resolvedCount, 'concern resolved', 'concerns resolved')] : []),
+    ...unattendedLine(unattended),
   ]);
 
   // Dollars, the same figures as the web spend meter (which orders them differently); AI spend is USD.
@@ -414,6 +458,13 @@ export async function briefScheduleFor(
   return { timeLocal, timezone: safeTimeZone(timezone) };
 }
 
+/** The database's clock (`clock_timestamp()`), for a brief's watermark. */
+async function databaseNow(): Promise<Date> {
+  const rows = await inSystemContext(() => db.execute(sql`SELECT clock_timestamp() AS at`));
+  const at = (Array.from(rows as unknown as Iterable<{ at: Date | string }>)[0])?.at;
+  return at instanceof Date ? at : new Date(String(at));
+}
+
 export async function runMorningBriefs(now: Date = new Date()): Promise<{ due: number; sent: number; suppressed: number }> {
   const result = { due: 0, sent: 0, suppressed: 0 };
   // Dark by default: checked every run so the flag can flip without a restart.
@@ -464,8 +515,11 @@ export async function runMorningBriefs(now: Date = new Date()): Promise<{ due: n
       result.due += 1;
 
       const thread = await getOrCreateThread(grant.id);
+      // This brief's watermark, on the database clock: the end of its window
+      // and, once stamped, the start of the next one (W03b, D12).
+      const watermark = await databaseNow();
       const content = grant.status === 'active'
-        ? await buildBrief(grant.id, now, { since: lastBriefAt })
+        ? await buildBrief(grant.id, now, { since: lastBriefAt, timeZone: zone, until: watermark })
         : {
           title: 'Wisp is paused',
           body: PAUSE_REASON_COPY[grant.pausedReason as SystemPauseReason],
@@ -489,7 +543,7 @@ export async function runMorningBriefs(now: Date = new Date()): Promise<{ due: n
       // Stamp the day whenever notifyUser returned: delivered, already
       // delivered (dedupe hit after a failed stamp) or withheld by the user's
       // channels — otherwise every sweep would rebuild it until midnight.
-      await markBriefSent(grant.grantorUserId, grant.partnerId, now);
+      await markBriefSent(grant.grantorUserId, grant.partnerId, watermark);
       if (delivered.inApp || delivered.pushed > 0) result.sent += 1;
       else result.suppressed += 1;
     } catch (error) {

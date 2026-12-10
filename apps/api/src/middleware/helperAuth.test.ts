@@ -52,11 +52,18 @@ vi.mock('../services/helperSettings', () => ({
   buildHelperConfigUpdate: vi.fn(),
 }));
 
+vi.mock('../services/credentialLookupSourceLimit', () => ({
+  HELPER_SOURCE_LIMIT: { limit: 6000, windowSeconds: 60 },
+  enforceCredentialLookupSourceLimit: vi.fn(async () => null),
+}));
+
 import { helperAuth, helperDbAccessContext } from './helperAuth';
 import { buildHelperConfigUpdate } from '../services/helperSettings';
 import { db, withDbAccessContext } from '../db';
+import { getRequestStatementBudgetMs } from '../db/requestStatementBudget';
 import { matchAgentTokenHash } from './agentAuth';
 import { getAgentTenantState } from '../services/tenantStatus';
+import { enforceCredentialLookupSourceLimit } from '../services/credentialLookupSourceLimit';
 
 function mockDeviceRow(overrides: Record<string, unknown> = {}) {
   vi.mocked(db.select).mockReturnValueOnce({
@@ -108,6 +115,28 @@ describe('helperAuth middleware', () => {
     vi.mocked(matchAgentTokenHash).mockReturnValue(true as never);
     vi.mocked(getAgentTenantState).mockResolvedValue('active');
     vi.mocked(buildHelperConfigUpdate).mockResolvedValue({ enabled: true } as never);
+  });
+
+  it('meters the source before looking the token up, and a refused source never reaches the device table', async () => {
+    vi.mocked(enforceCredentialLookupSourceLimit).mockImplementationOnce(async (c) =>
+      c.json({ error: 'Too many requests from this address; retry later' }, 429));
+
+    const res = await app.request('/probe', { headers: { Authorization: 'Bearer brz_' + 'a'.repeat(64) } });
+
+    expect(res.status).toBe(429);
+    expect(db.select).not.toHaveBeenCalled();
+    expect(enforceCredentialLookupSourceLimit).toHaveBeenCalledWith(
+      expect.anything(),
+      'helper-auth',
+      { limit: 6000, windowSeconds: 60 },
+    );
+  });
+
+  it('charges the source budget for a valid helper token too, then authenticates it', async () => {
+    mockDeviceRow();
+    const res = await app.request('/probe', { headers: { Authorization: 'Bearer brz_' + 'a'.repeat(64) } });
+    expect(res.status).toBe(200);
+    expect(enforceCredentialLookupSourceLimit).toHaveBeenCalledTimes(1);
   });
 
   it('rejects a missing bearer token', async () => {
@@ -278,6 +307,32 @@ describe('helperAuth middleware', () => {
       expect(withDbAccessContext).toHaveBeenCalledTimes(1);
     });
 
+    it.each([
+      ['the request-long wrap', 'GET'],
+      ['the self-managed message send', 'POST'],
+    ])('never enters the request statement budget (device client): %s', async (_label, method) => {
+      const original = process.env.DB_REQUEST_STATEMENT_TIMEOUT_MS;
+      process.env.DB_REQUEST_STATEMENT_TIMEOUT_MS = '4321';
+      try {
+        mockDeviceRow();
+        const budgetApp = new Hono();
+        budgetApp.use('*', helperAuth);
+        budgetApp.on(method, '/api/v1/helper/chat/sessions/:id/messages', (c) =>
+          c.json({ budget: getRequestStatementBudgetMs() ?? null }));
+
+        const res = await budgetApp.request(`/api/v1/helper/chat/sessions/${SID}/messages`, {
+          method,
+          headers: { Authorization: 'Bearer brz_' + 'a'.repeat(64) },
+        });
+
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual({ budget: null });
+      } finally {
+        if (original === undefined) delete process.env.DB_REQUEST_STATEMENT_TIMEOUT_MS;
+        else process.env.DB_REQUEST_STATEMENT_TIMEOUT_MS = original;
+      }
+    });
+
     it('helperDbAccessContext is exactly the context the middleware opens', async () => {
       mockDeviceRow();
 
@@ -299,10 +354,15 @@ describe('helperAuth middleware', () => {
       vi.mocked(buildHelperConfigUpdate).mockResolvedValue({ enabled: false } as never);
     });
 
-    it('resolves the effective setting for the authenticated device and org', async () => {
-      mockDeviceRow();
-      await disabledApp.request('/api/v1/helper/chat/sessions', { headers: TOKEN });
-      expect(buildHelperConfigUpdate).toHaveBeenCalledWith('dev-1', 'org-1');
+    it('resolves a disabled device credential without credential writes when rollout is off', async () => {
+      vi.stubEnv('ASSIST_IDENTITY_ROLLOUT', 'off');
+      try {
+        mockDeviceRow();
+        expect((await disabledApp.request('/api/v1/helper/chat/sessions', { headers: TOKEN })).status).toBe(403);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+      expect(buildHelperConfigUpdate).toHaveBeenCalledWith('dev-1', 'org-1', { revokeOnDisable: false });
     });
 
     it('refuses an ordinary helper route with 403 helper_disabled', async () => {

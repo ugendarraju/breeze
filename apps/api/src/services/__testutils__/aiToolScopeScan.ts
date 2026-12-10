@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync, statSync } from 'fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'fs';
 import { join } from 'path';
 
 /**
@@ -177,6 +177,23 @@ export function delegatesToGuardedHelper(window: string, helpers: readonly strin
   return helpers.some((h) => new RegExp(`\\b${h}\\s*\\(`).test(window));
 }
 
+/**
+ * Same-file function declarations that reach the axis: their body names it
+ * (`guardedLocalHelpers`), or calls a same-file function that reaches it,
+ * followed to a fixed point. Used only to verify a shared access module's
+ * predicate (e.g. `incidentAccessConditions` → `incidentDeviceReachCondition`
+ * → `deviceInReach` → `siteScopeCondition`): the predicate stops counting the
+ * moment the module's chain no longer ends in the axis.
+ */
+export function axisReachingFunctions(src: string, namesAxis: (body: string) => boolean): string[] {
+  let reached = guardedLocalHelpers(src, namesAxis);
+  for (;;) {
+    const next = guardedLocalHelpers(src, (body) => namesAxis(body) || delegatesToGuardedHelper(body, reached));
+    if (next.length === reached.length) return next;
+    reached = next;
+  }
+}
+
 /** Split a conditional test on TOP-LEVEL `||`. */
 export function splitOr(test: string): string[] {
   const parts: string[] = [];
@@ -331,11 +348,24 @@ export function walkTs(dir: string): string[] {
   return out;
 }
 
-/** Every `aiTools*.ts` source file in `services/`, sorted. */
+/**
+ * Every `aiTools*.ts` source file in `services/`, sorted, followed by the
+ * `export_dataset` adapter files in `services/aiToolsExportDatasets/` (as
+ * `aiToolsExportDatasets/<file>`), so a table an adapter reads is scanned like
+ * one a tool file reads.
+ */
 export function aiToolsSources(): string[] {
-  return readdirSync(SERVICES_DIR)
+  const top = readdirSync(SERVICES_DIR)
     .filter((f) => /^aiTools.*\.ts$/.test(f) && !f.includes('.test.'))
     .sort();
+  const adapterDir = join(SERVICES_DIR, 'aiToolsExportDatasets');
+  const adapters = existsSync(adapterDir)
+    ? readdirSync(adapterDir)
+      .filter((f) => f.endsWith('.ts') && !f.includes('.test.'))
+      .sort()
+      .map((f) => `aiToolsExportDatasets/${f}`)
+    : [];
+  return [...top, ...adapters];
 }
 
 /**

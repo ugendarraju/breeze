@@ -7,9 +7,11 @@ import { Steps, Aside, Tabs, TabItem } from '@astrojs/starlight/components';
 
 Automations let you define rules that execute automatically when something happens across your managed environment. A trigger — a scheduled time, a platform event, an inbound webhook from an external system, or an explicit manual request — causes the automation to run one or more actions against a set of target devices or platform services.
 
-Automations appear in the left nav as **Jobs**. Older `/automations` links redirect.
+Automations appear in the left nav as one **Automations** entry. It opens `/flows` when Flows is enabled, and `/jobs` otherwise.
 
-You manage automations from the **Jobs** page in the Breeze dashboard. From there you can create new automations, enable or disable existing ones, run them on demand, and review their execution history.
+The `/flows` and `/jobs` pages show a tab strip: **Flows** (tagged Preview) and **Jobs** (with the count of Jobs not yet moved). The Flows tab appears only when Flows is enabled. Older links redirect: `/automations` goes to `/flows` (or `/jobs` when Flows is off), `/automations/new` goes to `/jobs/new`, and `/automations/<id>` goes to `/jobs/<id>`.
+
+You manage Jobs from the **Jobs** tab in the Breeze dashboard. From there you can create new automations, enable or disable existing ones, run them on demand, and review their execution history.
 
 An automation normally belongs to a single organization, but a partner-scoped user with access to every organization can instead create one **partner-wide** ("Partner-wide") -- see [Partner-wide Automations](#partner-wide-automations-all-organizations) below.
 
@@ -19,7 +21,7 @@ An automation normally belongs to a single organization, but a partner-scoped us
 
 ## Moving Jobs to Flows
 
-Jobs are moving to [Flows](/features/flows/). While Flows are on (the default), **New job** opens Flows and new Jobs can't be created; your existing Jobs keep running, unchanged, until you move them. On a deployment that sets `FLOWS_ENABLED=false`, Jobs work as before and nothing on this section applies.
+Jobs are moving to [Flows](/features/flows/), which is in preview. You can still create and edit Jobs, and your existing Jobs keep running, unchanged, until you move them. On a deployment that sets `FLOWS_ENABLED=false`, Jobs work as before and nothing on this section applies.
 
 The **Move to Flows** column on the **Jobs** page shows how each Job would move:
 
@@ -49,7 +51,7 @@ The **Move to Flows** column on the **Jobs** page shows how each Job would move:
 
 <Steps>
 
-1. **Open the Jobs page.** Navigate to **Jobs** in the sidebar. Click **New Automation** in the top-right corner. (With Flows on, this opens Flows instead; see [Moving Jobs to Flows](#moving-jobs-to-flows).)
+1. **Open the Jobs page.** Click **Automations** in the sidebar, then the **Jobs** tab if Flows opens first. Click **New Automation** in the top-right corner. This opens the Job form even while Flows is enabled.
 
 2. **Enter a name and description.** Give the automation a descriptive name (e.g., "Daily maintenance check") and an optional description explaining its purpose.
 
@@ -57,11 +59,11 @@ The **Move to Flows** column on the **Jobs** page shows how each Job would move:
 
 4. **Choose a trigger type.** Select one of the four trigger cards:
    - **Schedule** -- runs on a recurring cron schedule. Use the cron expression field or click a quick preset (Every 15 min, Every hour, Daily 9 AM, Weekdays 9 AM, Weekly Sunday). A plain-language description of the schedule appears below the field.
-   - **Event** -- runs when a platform event occurs. Select the event type from the dropdown (Device Online, Device Offline, Alert Triggered, Alert Resolved, Script Completed, Script Failed, Policy Violation).
+   - **Event** -- runs when a platform event occurs. Select the event type from the dropdown (Device Online, Device Offline, Device enrolled, Alert Triggered, Alert Resolved, Script Completed, Script Failed, Policy Violation).
    - **Webhook** -- runs when an external system sends an HTTP POST to the automation's generated URL. After saving, the webhook URL appears and can be copied with one click. Optionally set a webhook secret for authentication.
    - **Manual** -- runs only when you trigger it from the UI or API.
 
-5. **Configure device targeting (optional).** Expand the **Device Targeting** section to filter which devices the automation applies to. Use **Simple** mode to add conditions (Site is, Group is not, OS contains, Tag is) or switch to **Advanced** mode for the full filter builder with live device preview.
+5. **Configure device targeting (optional).** Expand the **Device Targeting** section to filter which devices the automation applies to. Use **Simple** mode to add conditions (Site is, Group is not, OS contains, Tag is) or switch to **Advanced** mode for the full filter builder with live device preview. The target applies to every trigger type; for event triggers, see [Event triggers and device targeting](#event-triggers-and-device-targeting).
 
 6. **Add actions.** Under **Actions**, click **Add Action** and choose the action type:
    - **Run Script** -- select a script from the library.
@@ -70,7 +72,7 @@ The **Move to Flows** column on the **Jobs** page shows how each Job would move:
    - **Execute Command** -- enter a raw shell command.
    - **Deploy Software** -- select a software item from the catalog. Devices already on the latest version or on an unsupported OS are skipped automatically.
 
-   Actions execute in order. Add multiple actions by clicking **Add Action** again. Each action is numbered and can be removed individually.
+   Actions are dispatched in order, but an action does not wait for the previous one to finish. A script that is queued, delivered or still running does not hold back the next action, so a later action can start before an earlier script has completed. Add multiple actions by clicking **Add Action** again. Each action is numbered and can be removed individually.
 
 7. **Set the failure policy.** Choose what happens if an action fails:
    - **Stop Execution** -- abort immediately.
@@ -94,13 +96,27 @@ Instead of recreating the same automation in every customer organization, a part
 
 ---
 
+## Event triggers and device targeting
+
+An event-triggered automation whose event names a device (for example **Device Offline** or **Alert Triggered** on a device) runs on that one device, and only when the device is in the automation's device target at the time of the event, the same devices a scheduled run of the automation would resolve then.
+
+- **No target, or All Devices:** every device in the automation's scope can trigger it.
+- **A device outside the target:** no run is created and nothing is queued. The worker logs `event_device_outside_automation_target`.
+- **A group target that cannot be resolved** (a target group, or a group named in the target conditions, that was deleted, belongs to another organization, or is refused as an execution target): no run is created for any device. The worker logs `event_automation_target_unresolvable` with the reason.
+- **A refused filter** (an advanced filter that matches on a field the device reports about itself, or that references a refused or missing group): the device is outside the target. The worker logs `event_device_outside_automation_target` with the reason the filter was refused.
+- **Skipped targets in the audit log:** a skipped group or filter target is recorded at most once per target, cause and action every 6 hours per API process, for every kind of run (event, scheduled and manual) and for saves, so a target that stays skipped is not recorded again on every event. An edit that changes the cause is recorded as a new entry. See [Dynamic groups as execution targets](/features/device-groups/#dynamic-groups-as-execution-targets).
+- Target warnings, such as a group that was excluded from the target, appear in the run log of each run that is created.
+- Policy workflows follow the same rule. As created they have no target, so any device the policy applies to triggers them; a target added to one is respected.
+
+---
+
 ## Targeting Device Groups
 
-An automation can target saved [device groups](/features/device-groups/). In **Device Targeting**, choose **Device Groups** and select one or more groups from the automation's organization. The stored target is `{ "type": "groups", "groupIds": [...] }`.
+An automation can target saved [device groups](/features/device-groups/). In **Device Targeting**, choose **Device Groups** and select one or more groups from the automation's organization. For a partner-wide automation (created for **All organizations**), the list shows your partner's [partner-wide groups](/features/device-groups/#partner-wide-groups-as-automation-targets) instead. The stored target is `{ "type": "groups", "groupIds": [...] }`.
 
-- **Validation on save.** Targets are checked when you create or update an automation. An unknown target type, an empty group or device list, or an id that does not exist or belongs to another organization is rejected with `400` and code `INVALID_TARGET`.
-- **Partner-wide automations cannot use `groups` or `devices` targets.** A group or device belongs to a single organization. Use **All Devices** or an **Advanced Filter**, which fan out per organization. If a partner-wide automation somehow holds a groups target, its runs fail with the reason in the run log rather than doing nothing.
-- **Groups are resolved when the run starts**, not when you save. Dynamic groups use their stored membership as of the last evaluation. Groups whose rules match on fields a device reports about itself are refused as execution targets.
+- **Validation on save.** Targets are checked when you create or update an automation. An unknown target type, an empty group or device list, or an id that does not exist or belongs to another organization is rejected with `400` and code `INVALID_TARGET`. A groups target needs at least one group: with **Device Groups** chosen and no group selected, the form blocks saving and says why.
+- **Partner-wide automations target partner-wide groups only.** Unreleased: a partner-wide automation can target its own partner's partner-wide groups, but not an organization's groups or specific devices, which each belong to a single organization. The form lists only your partner's groups, and changing the automation's owner on create clears the selected groups. Once the group list has loaded, the form marks a stored organization group as not available and blocks saving until you remove it. The server refuses such a target on save in any case, and the form shows its reason. A `devices` target still blocks saving, and so does a groups target with no group selected (for example, right after the owner changes). **Save as group** on the **Advanced Filter** tab creates a partner-wide group, and is offered only to users who can create one. **All Devices** and an **Advanced Filter** still fan out per organization.
+- **Groups are resolved when the run starts**, not when you save. For an event-triggered automation, the event's device is checked against the groups when the event arrives (see [Event triggers and device targeting](#event-triggers-and-device-targeting)). Dynamic groups use their stored membership as of the last evaluation. Groups whose rules match on fields a device reports about itself are refused as execution targets.
 - **Failed and empty targets.** If a group has been deleted, is no longer accessible, or every group was refused, the run fails and the run log states why. A valid group that currently has no members completes with a warning instead of failing, so a quiet scheduled run does not raise an alert.
 - **Site-restricted users** cannot create or edit an automation that targets a dynamic group, or a group outside their allowed sites.
 
@@ -443,6 +459,8 @@ The only field you configure is which catalog item to deploy:
 
 Deployment uses the same built-in or uploaded package that the **Software → Deployment** catalog provides. To use this action with Huntress or SentinelOne, the relevant EDR integration must first be configured (see [EDR Integrations](/features/edr-integrations/)).
 
+The install runs as the person who created the automation. Saving an automation that has a `deploy_software` action, including renaming it or changing its targets, and turning one on need the `devices:execute` permission and MFA, as starting a software deployment directly does. This holds in the web app, the API, the AI assistant and the MCP `manage_automations` tool. Turning one off (a save whose only change is `enabled: false`, or the tool's `disable`) and deleting one need only the automation write permission, because they stop installs and start none; turning it off together with any other change counts as an edit. A save that removes the action needs neither permission. When the install reaches a device, Breeze checks again that the creator still holds `devices:execute` for that device, its organization and its site. If not, the install is cancelled, the run's deployment result says why, and the cancel is recorded in the audit log.
+
 ---
 
 ## Viewing Runs via API
@@ -520,7 +538,9 @@ curl -X POST https://your-breeze-host/automations/webhooks/:id \
   -d "$BODY"
 ```
 
-The signature is verified within a 5-minute window and protected against replay by the event-id nonce. If the signature is missing, malformed, stale, or replayed, the request is rejected with `401 Unauthorized` and no run is created.
+The signature is verified within a 5-minute window and protected against replay by the event-id nonce. No run is created for a delivery that does not verify.
+
+Every delivery that does not verify gets the same response: `401` with the body `{"error":"Unauthorized"}`. That includes an unknown or disabled automation, an automation that is not a webhook Job or has no secret, and a signature that is missing, malformed, stale or wrong. The response never says which. The API log line `[automation-webhook] delivery refused before verification` names the automation and the reason, so check the API logs when a sender gets a `401`. A delivery that verifies and repeats one already accepted gets `409`.
 
 #### Legacy shared-secret header (deprecated)
 
@@ -577,7 +597,7 @@ Verify the cron expression is valid and the timezone is a recognized IANA timezo
 The `eventType` field is case-sensitive — `alert.triggered` and `Alert.Triggered` are different values. Confirm the automation is enabled and that its policy assignment covers the device generating the event. Use `POST /automations/:id/trigger` to verify the action configuration is valid separately from the event matching.
 
 **Webhook not received.**
-Verify the URL is `/automations/webhooks/:id` where `:id` is the automation's UUID. If a secret is configured, ensure it is passed as the `x-automation-secret` header with the exact value.
+Verify the URL is `/automations/webhooks/:id` where `:id` is the automation's UUID, and that the automation is enabled. A `401` does not say why the delivery was refused: the API log line `[automation-webhook] delivery refused before verification` gives the reason (for example `not_found`, `disabled`, `stale_timestamp` or `bad_signature`). Check that the sender signs `<timestamp>.<raw-body>` with the automation's secret and that its clock is within five minutes of the server's.
 
 **Run status is `partial`.**
 Retrieve the full run detail via `GET /automations/runs/:runId` and examine the `logs` array for entries with `level: "error"`. If `onFailure` was `continue` or `notify`, later actions may have still executed on devices that had earlier failures — review logs per `actionIndex` separately.

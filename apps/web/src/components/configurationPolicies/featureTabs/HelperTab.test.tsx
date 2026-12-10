@@ -80,12 +80,12 @@ describe('HelperTab', () => {
   it('shows a "Saved (not deployed)" badge when a link exists but deploy is off', () => {
     render(<HelperTab {...baseProps} existingLink={helperLink(false)} />);
     expect(screen.getByText('Saved (not deployed)')).toBeTruthy();
-    expect(screen.queryByText('Configured')).toBeNull();
+    expect(screen.queryByText('Set here')).toBeNull();
   });
 
-  it('shows "Configured" and enables the toggles when deploy is on', () => {
+  it('shows "Set here" and enables the toggles when deploy is on', () => {
     render(<HelperTab {...baseProps} existingLink={helperLink(true)} />);
-    expect(screen.getByText('Configured')).toBeTruthy();
+    expect(screen.getByText('Set here')).toBeTruthy();
     expect(screen.queryByText('Saved (not deployed)')).toBeNull();
     const checkboxes = screen.getAllByRole('checkbox') as HTMLInputElement[];
     expect(checkboxes.every((c) => !c.disabled)).toBe(true);
@@ -228,5 +228,243 @@ describe('HelperTab', () => {
     await vi.waitFor(() => expect(saveMock).toHaveBeenCalled());
     const call = saveMock.mock.calls[0] as unknown as [unknown, { featurePolicyId: string | null }];
     expect(call[1].featurePolicyId).toBeNull();
+  });
+  describe('branding', () => {
+    const lastPayload = () => {
+      const call = saveMock.mock.calls[0] as unknown as [unknown, { inlineSettings: Record<string, unknown> }];
+      return call[1].inlineSettings;
+    };
+    const type = (field: string, value: string) =>
+      fireEvent.change(screen.getByTestId(`helper-branding-${field}`), { target: { value } });
+
+    it('renders text and colour fields and no asset, URL, CSS or HTML field', () => {
+      render(<HelperTab {...baseProps} existingLink={helperLink(true)} />);
+      const ids = Array.from(
+        screen.getByTestId('helper-branding').querySelectorAll('[data-testid^="helper-branding-"]'),
+      ).map((e) => e.getAttribute('data-testid'));
+      expect(ids).toEqual(
+        [
+          'displayName', 'companyName', 'welcomeTitle', 'welcomeMessage',
+          'supportLabel', 'portalLabel', 'primaryColor', 'accentColor',
+        ].map((f) => `helper-branding-${f}`),
+      );
+    });
+
+    it('omits branding from the payload when every field is blank', async () => {
+      saveMock.mockClear();
+      render(<HelperTab {...baseProps} existingLink={helperLink(true)} />);
+      type('displayName', 'x');
+      type('displayName', '');
+      fireEvent.click(screen.getByText('Save'));
+      await vi.waitFor(() => expect(saveMock).toHaveBeenCalled());
+      expect('branding' in lastPayload()).toBe(false);
+    });
+
+    it('saves only filled fields; blank fields are omitted (inherit)', async () => {
+      saveMock.mockClear();
+      render(<HelperTab {...baseProps} existingLink={helperLink(true)} />);
+      type('displayName', 'Example Assist');
+      type('primaryColor', '#1A3C8F');
+      fireEvent.click(screen.getByText('Save'));
+      await vi.waitFor(() => expect(saveMock).toHaveBeenCalled());
+      expect(lastPayload().branding).toEqual({ displayName: 'Example Assist', primaryColor: '#1A3C8F' });
+      expect(Object.keys(lastPayload())).not.toEqual(
+        expect.arrayContaining(['logoUrl', 'customCss', 'html']),
+      );
+    });
+
+    it('loads stored branding and drops unknown stored keys on the next save', async () => {
+      saveMock.mockClear();
+      render(
+        <HelperTab
+          {...baseProps}
+          existingLink={{
+            ...helperLink(true),
+            inlineSettings: { enabled: true, branding: { companyName: 'Contoso', logoUrl: 'https://x/y.png' } },
+          }}
+        />,
+      );
+      expect((screen.getByTestId('helper-branding-companyName') as HTMLInputElement).value).toBe('Contoso');
+      fireEvent.click(screen.getByText('Save'));
+      await vi.waitFor(() => expect(saveMock).toHaveBeenCalled());
+      expect(lastPayload().branding).toEqual({ companyName: 'Contoso' });
+    });
+
+    it('shows the inherited value and its source for a blank field on an own override', () => {
+      render(
+        <HelperTab
+          {...baseProps}
+          existingLink={helperLink(true)}
+          parentLink={{ ...helperLink(true), id: 'p', inlineSettings: { enabled: true, branding: { displayName: 'Parent Assist' } } }}
+        />,
+      );
+      expect(screen.getByText(/Inherited from parent policy: Parent Assist/)).toBeTruthy();
+    });
+
+    it('counts length by code points: 60 emoji pass, 61 fail and block save', async () => {
+      saveMock.mockClear();
+      render(<HelperTab {...baseProps} existingLink={helperLink(true)} />);
+      type('displayName', '😀'.repeat(60));
+      expect(screen.queryByTestId('helper-branding-displayName-error')).toBeNull();
+      type('displayName', '😀'.repeat(61));
+      expect(screen.getByTestId('helper-branding-displayName-error')).toBeTruthy();
+      fireEvent.click(screen.getByText('Save'));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(saveMock).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['red'],
+      ['#FFF'],
+      ['#12345G'],
+      ['#1A3C8F80'],
+      ['rgb(0,0,0)'],
+    ])('rejects non-strict colour %s', (value) => {
+      render(<HelperTab {...baseProps} existingLink={helperLink(true)} />);
+      type('accentColor', value);
+      expect(screen.getByTestId('helper-branding-accentColor-error')).toBeTruthy();
+    });
+
+    it('rejects an unreadable colour and control or bidi characters', () => {
+      render(<HelperTab {...baseProps} existingLink={helperLink(true)} />);
+      type('primaryColor', '#808080');
+      expect(screen.getByTestId('helper-branding-primaryColor-error')).toBeTruthy();
+      type('welcomeTitle', 'Hi\u202Ethere');
+      expect(screen.getByTestId('helper-branding-welcomeTitle-error')).toBeTruthy();
+      // welcomeMessage is a textarea, the only field that can carry a line break.
+      type('welcomeMessage', 'Hi\nthere');
+      expect(screen.getByTestId('helper-branding-welcomeMessage-error')).toBeTruthy();
+    });
+  });
+});
+
+// #13240 W02: the Assist side of the policy (assistant switch, first tab) and
+// the two existing switches named for what they now govern in Assist.
+describe('HelperTab — Assist', () => {
+  it('saves assistantEnabled and firstTab into inline settings', async () => {
+    saveMock.mockClear();
+    render(<HelperTab {...baseProps} existingLink={helperLink(true)} />);
+    const assistant = screen.getByRole('switch', { name: 'Assistant' });
+    expect(assistant.getAttribute('aria-checked')).toBe('true');
+    const firstTab = screen.getByRole('combobox', { name: 'Tab that opens first' }) as HTMLSelectElement;
+    expect(firstTab.value).toBe('home');
+    expect(Array.from(firstTab.options).map((o) => o.value)).toEqual(['home', 'assistant', 'requests', 'computer']);
+
+    fireEvent.click(assistant);
+    fireEvent.change(firstTab, { target: { value: 'computer' } });
+    expect(assistant.getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(screen.getByText('Save'));
+    await vi.waitFor(() => expect(saveMock).toHaveBeenCalled());
+    const call = saveMock.mock.calls[0] as unknown as [unknown, { inlineSettings: Record<string, unknown> }];
+    expect(call[1].inlineSettings.assistantEnabled).toBe(false);
+    expect(call[1].inlineSettings.firstTab).toBe('computer');
+  });
+
+  it('reads stored values, defaults an absent or unknown firstTab to home, and keeps assistant on when absent', () => {
+    const { unmount } = render(
+      <HelperTab
+        {...baseProps}
+        existingLink={{ ...helperLink(true), inlineSettings: { enabled: true, assistantEnabled: false, firstTab: 'requests' } }}
+      />,
+    );
+    expect(screen.getByRole('switch', { name: 'Assistant' }).getAttribute('aria-checked')).toBe('false');
+    expect((screen.getByRole('combobox', { name: 'Tab that opens first' }) as HTMLSelectElement).value).toBe('requests');
+    unmount();
+    render(
+      <HelperTab {...baseProps} existingLink={{ ...helperLink(true), inlineSettings: { enabled: true, firstTab: 'files' } }} />,
+    );
+    expect(screen.getByRole('switch', { name: 'Assistant' }).getAttribute('aria-checked')).toBe('true');
+    expect((screen.getByRole('combobox', { name: 'Tab that opens first' }) as HTMLSelectElement).value).toBe('home');
+  });
+
+  it('disables the Assist controls while deploy is off', () => {
+    render(<HelperTab {...baseProps} existingLink={helperLink(false)} />);
+    expect((screen.getByRole('switch', { name: 'Assistant' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('combobox', { name: 'Tab that opens first' }) as HTMLSelectElement).disabled).toBe(true);
+  });
+
+  it('relabels the two existing switches', () => {
+    render(<HelperTab {...baseProps} existingLink={helperLink(true)} />);
+    expect(screen.getByText('Requests in Assist')).toBeTruthy();
+    expect(screen.getByText('This computer tab')).toBeTruthy();
+    expect(screen.queryByText('Request Support')).toBeNull();
+    expect(screen.queryByText('Device Info')).toBeNull();
+  });
+
+  it('describes what the two switches do today', () => {
+    render(<HelperTab {...baseProps} existingLink={helperLink(true)} />);
+    // Requests drives the Send a request item in the Assist icon menu; the
+    // Requests tab does not exist yet.
+    const requests = screen.getByText(/Send a request/);
+    expect(requests.textContent).not.toMatch(/Requests tab/);
+    // The tray item opens the request form where requests are available
+    // (AppShell `show-send-request`), and the Assistant tab otherwise.
+    expect(requests.textContent).toMatch(/opens the request form/);
+    expect(requests.textContent).toMatch(/Assistant tab/);
+    // This computer hides the tab, not the contact card on Home.
+    const computer = screen.getByText(/This computer tab in Assist/);
+    expect(computer.textContent).not.toMatch(/contact/i);
+  });
+});
+
+// #13240 W03: custom tray links (#9849).
+describe('HelperTab — custom links', () => {
+  it('saves customLinks into inline settings, trimmed, and omits an empty list', async () => {
+    saveMock.mockClear();
+    render(<HelperTab {...baseProps} existingLink={helperLink(true)} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Add link' }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'Link 1 label' }), { target: { value: ' Status ' } });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Link 1 address' }), { target: { value: 'https://status.example.com' } });
+    fireEvent.click(screen.getByText('Save'));
+    await vi.waitFor(() => expect(saveMock).toHaveBeenCalled());
+    const call = saveMock.mock.calls[0] as unknown as [unknown, { inlineSettings: Record<string, unknown> }];
+    expect(call[1].inlineSettings.customLinks).toEqual([{ label: 'Status', url: 'https://status.example.com' }]);
+
+    saveMock.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove Status' }));
+    fireEvent.click(screen.getByText('Save'));
+    await vi.waitFor(() => expect(saveMock).toHaveBeenCalled());
+    const again = saveMock.mock.calls[0] as unknown as [unknown, { inlineSettings: Record<string, unknown> }];
+    expect('customLinks' in again[1].inlineSettings).toBe(false);
+  });
+
+  it('does not save while a link is invalid', async () => {
+    saveMock.mockClear();
+    render(
+      <HelperTab
+        {...baseProps}
+        existingLink={{ ...helperLink(true), inlineSettings: { enabled: true, customLinks: [{ label: 'Old', url: 'http://a.example' }] } }}
+      />,
+    );
+    expect((screen.getByRole('textbox', { name: 'Link 1 address' }) as HTMLInputElement).value).toBe('http://a.example');
+    fireEvent.click(screen.getByText('Save'));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(saveMock).not.toHaveBeenCalled();
+  });
+});
+
+// #13240 W03: the first-run notice, default off.
+describe('HelperTab — first-run notice', () => {
+  it('saves firstRunNotice into inline settings', async () => {
+    saveMock.mockClear();
+    render(<HelperTab {...baseProps} existingLink={helperLink(true)} />);
+    const notice = screen.getByRole('switch', { name: 'First-run notice' });
+    expect(notice.getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(notice);
+    expect(notice.getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(screen.getByText('Save'));
+    await vi.waitFor(() => expect(saveMock).toHaveBeenCalled());
+    const call = saveMock.mock.calls[0] as unknown as [unknown, { inlineSettings: Record<string, unknown> }];
+    expect(call[1].inlineSettings.firstRunNotice).toBe(true);
+  });
+
+  it('reads a stored firstRunNotice and is disabled while deploy is off', () => {
+    const { unmount } = render(
+      <HelperTab {...baseProps} existingLink={{ ...helperLink(true), inlineSettings: { enabled: true, firstRunNotice: true } }} />,
+    );
+    expect(screen.getByRole('switch', { name: 'First-run notice' }).getAttribute('aria-checked')).toBe('true');
+    unmount();
+    render(<HelperTab {...baseProps} existingLink={helperLink(false)} />);
+    expect((screen.getByRole('switch', { name: 'First-run notice' }) as HTMLButtonElement).disabled).toBe(true);
   });
 });

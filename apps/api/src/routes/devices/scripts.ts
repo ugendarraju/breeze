@@ -43,12 +43,17 @@ scriptsRoutes.get(
         exitCode: scriptExecutions.exitCode,
         stdout: scriptExecutions.stdout,
         stderr: scriptExecutions.stderr,
+        // #4342 W2 — set when the retention job removed stdout/stderr, so the
+        // tab says the output was removed instead of "no output".
+        outputPurgedAt: scriptExecutions.outputPurgedAt,
         errorMessage: scriptExecutions.errorMessage,
         // #5318 — the device Scripts tab now renders the same status labels as
         // the scripts pages, which qualify a terminal status with the cancel
         // outcome ("your stop request arrived too late" / "stop failed").
         // Already exposed at this permission level by GET /scripts/executions/:id.
         cancelState: scriptExecutions.cancelState,
+        // #13159 — pending/queued here + status cancelled = never reached the device.
+        cancelPrevStatus: scriptExecutions.cancelPrevStatus,
         // #4885 — the "Run again" action needs the runtime values the
         // execution was submitted with. Already exposed at the same
         // SCRIPTS_READ permission level by GET /scripts/:id/executions and

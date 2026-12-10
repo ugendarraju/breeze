@@ -24,6 +24,14 @@ vi.mock('../services/pamActuationResult', async (importOriginal) => {
   return { ...original, recordPamActuationResult: recordPamActuationResultMock };
 });
 
+const { requestStatusTransitionReevaluationMock } = vi.hoisted(() => ({
+  requestStatusTransitionReevaluationMock: vi.fn(),
+}));
+vi.mock('../jobs/deviceGroupJobs', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../jobs/deviceGroupJobs')>();
+  return { ...original, requestStatusTransitionReevaluation: requestStatusTransitionReevaluationMock };
+});
+
 vi.mock('../db', () => ({
   runOutsideDbContext: vi.fn((fn) => fn()),
   db: {
@@ -93,7 +101,7 @@ vi.mock('../services/desktopUserEnd', () => ({
 }));
 
 vi.mock('../db/schema', () => ({
-  snmpDevices: { id: 'snmpDevices.id', orgId: 'snmpDevices.orgId' },
+  snmpDevices: { id: 'snmpDevices.id', orgId: 'snmpDevices.orgId', pendingPollId: 'snmpDevices.pendingPollId' },
   // #4673 W02 — validateAgentToken innerJoins organizations to resolve the
   // owning MSP's partnerId; the query is fully mocked at each call site, but
   // the module still evaluates `organizations.partnerId` when building the
@@ -264,8 +272,22 @@ vi.mock('./tunnelWs', () => ({
   registerTunnelOwnership: vi.fn(),
 }));
 
+vi.mock('./tunnelRelayState', () => ({
+  releaseTunnelRelayState: vi.fn(() => true),
+  noteTunnelAgentDisconnected: vi.fn(),
+  noteTunnelAgentReconnected: vi.fn(),
+}));
+
 vi.mock('../jobs/discoveryWorker', () => ({
   enqueueDiscoveryResults: vi.fn()
+}));
+
+// Learned networks (#12369 W03a): discovery results are verified under the site lock. Lock a no-op; the verifier
+// accepts (an unrestricted result on a site that is not gated) unless a test says otherwise.
+vi.mock('../services/learnedNetworks/siteLock', () => ({ lockSitesForNetworkGate: vi.fn(async () => {}) }));
+vi.mock('../services/learnedNetworks/verify', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../services/learnedNetworks/verify')>()),
+  verifyDiscoveryResult: vi.fn(async () => ({ ok: true, networkId: null })),
 }));
 
 vi.mock('../jobs/snmpWorker', () => ({
@@ -381,9 +403,16 @@ vi.mock('../services/auditEvents', () => ({
   requestLikeFromSnapshot: vi.fn(() => ({ req: { header: () => undefined } })),
 }));
 
-vi.mock('../services/tenantStatus', () => ({
-  getAgentTenantState: vi.fn(async () => 'active'),
-}));
+vi.mock('../services/tenantStatus', async () => {
+  // The tenant rule itself is pure: the real functions, as plain functions so
+  // vi.resetAllMocks() in a describe's beforeEach cannot blank them.
+  const actual = await vi.importActual<typeof import('../services/tenantStatus')>('../services/tenantStatus');
+  return {
+    getAgentTenantState: vi.fn(async () => 'active'),
+    agentTenantStateFromRow: actual.agentTenantStateFromRow,
+    isTenantStateActive: actual.isTenantStateActive,
+  };
+});
 
 vi.mock('../services/commandDispatch', () => ({
   claimPendingCommandForDelivery: vi.fn(),
@@ -465,6 +494,7 @@ import {
   createAgentWsRoutes,
   validateAgentToken,
   disconnectAgent,
+  disconnectAgentConnection,
   isAgentConnected,
   sendCommandToAgent,
   handleTrustChanged,
@@ -483,6 +513,9 @@ import {
   AGENT_CREDENTIAL_SUBSCRIBE_TIMEOUT_MS,
   AGENT_IDENTITY_CHANGED_CLOSE_CODE,
   AGENT_IDENTITY_CHANGED_CLOSE_REASON,
+  MISSING_BEARER_WARN_MAX_TRACKED,
+  __missingBearerWarnStateSizeForTests,
+  __resetMissingBearerWarnStateForTests,
 } from './agentWs';
 import { metricsRegistry } from '../services/metricsRegistry';
 import { sendCommandToAgentAwaitResult } from '../services/agentCommandAwait';
@@ -495,6 +528,9 @@ import {
 } from '../services/softwareDeploymentResult';
 import { getRedis, isRedisAvailable } from '../services/redis';
 import { orphanedResultExpectationKey } from '../services/orphanedResultExpectations';
+import { openServerSealedGrant } from '../services/serverSealedGrant';
+import { MAX_AGENT_COMMAND_ID_LENGTH } from './agents/schemas';
+import { BACKUP_SNAPSHOT_ID_MAX_LENGTH } from '../db/schema/backupConstants';
 import { partnerTrustMode } from '../config/partnerTrustMode';
 import {
   evaluateCapability,
@@ -513,6 +549,9 @@ import { claimPendingCommandsForDevice } from '../services/commandDispatch';
 import { writeAuditEvent } from '../services/auditEvents';
 import { getAgentTenantState } from '../services/tenantStatus';
 import { enqueueDiscoveryResults } from '../jobs/discoveryWorker';
+import { verifyDiscoveryResult } from '../services/learnedNetworks/verify';
+import { lockSitesForNetworkGate } from '../services/learnedNetworks/siteLock';
+import { GATE_FAILURE_MESSAGES } from '../services/learnedNetworks/messages';
 import { enqueueSnmpPollResults } from '../jobs/snmpWorker';
 import { enqueueMonitorCheckResult } from '../jobs/monitorWorker';
 import {
@@ -525,6 +564,11 @@ import {
 import { consumeWsTicket } from '../services/remoteSessionAuth';
 import { createAuditLogAsync } from '../services/auditService';
 import { registerTunnelOwnership } from './tunnelWs';
+import {
+  noteTunnelAgentDisconnected,
+  noteTunnelAgentReconnected,
+  releaseTunnelRelayState,
+} from './tunnelRelayState';
 import { handleDesktopFrame, settleDesktopStreamStart, closeDesktopRelayForStop, isDesktopSessionOwnedByAgent } from './desktopWs';
 import { processBackupVerificationResult } from './backup/verificationService';
 import { updateRestoreJobFromResult } from '../services/restoreResultPersistence';
@@ -779,6 +823,7 @@ describe('agent credential revocation cluster signal', () => {
       pendingTokenHash: null,
       pendingWatchdogTokenHash: null,
       pendingTokenExpiresAt: null,
+      ...ACTIVE_TENANT_COLUMNS,
     };
     vi.mocked(db.select).mockReturnValue(selectAgentDevice([authorizedRow]) as any);
     vi.mocked(db.update).mockReturnValue(updateResult() as any);
@@ -857,6 +902,7 @@ describe('agent credential revocation cluster signal', () => {
       pendingTokenHash: null,
       pendingWatchdogTokenHash: null,
       pendingTokenExpiresAt: null,
+      ...ACTIVE_TENANT_COLUMNS,
     }]);
 
     expect(handleAgentCredentialRevocation({
@@ -908,6 +954,7 @@ describe('agent credential revocation cluster signal', () => {
         previousTokenHash: null, previousTokenExpiresAt: null, watchdogTokenHash: null,
         previousWatchdogTokenHash: null, previousWatchdogTokenExpiresAt: null,
         pendingTokenHash: null, pendingWatchdogTokenHash: null, pendingTokenExpiresAt: null,
+        ...ACTIVE_TENANT_COLUMNS,
       }]);
       return ws;
     };
@@ -954,6 +1001,7 @@ describe('agent credential revocation cluster signal', () => {
       previousTokenHash: null, previousTokenExpiresAt: null, watchdogTokenHash: null,
       previousWatchdogTokenHash: null, previousWatchdogTokenExpiresAt: null,
       pendingTokenHash: null, pendingWatchdogTokenHash: null, pendingTokenExpiresAt: null,
+      ...ACTIVE_TENANT_COLUMNS,
     }]);
 
     const newHandlers = createAgentWsHandlers('agent-revocation-race', {
@@ -969,6 +1017,7 @@ describe('agent credential revocation cluster signal', () => {
       previousTokenHash: null, previousTokenExpiresAt: null, watchdogTokenHash: null,
       previousWatchdogTokenHash: null, previousWatchdogTokenExpiresAt: null,
       pendingTokenHash: null, pendingWatchdogTokenHash: null, pendingTokenExpiresAt: null,
+      ...ACTIVE_TENANT_COLUMNS,
     }]);
     vi.mocked(newWs.close).mockClear();
 
@@ -1069,14 +1118,15 @@ describe('validateAgentToken — tenant-status gate', () => {
   // Pre-assignment — a device parked in its partner's
   // holding org gets credential rotation and nothing else, and a WS socket is a
   // fully-capable control channel. The upgrade is refused at authentication,
-  // with the same opaque refusal as a draining tenant.
+  // with its own reason (#8318 D-1a) so the route can answer the REST parked
+  // refusal instead of an opaque 401.
   it('refuses the upgrade for a device parked in a holding org', async () => {
     queueDeviceSelect({ ...deviceRow, organizationType: 'unassigned_pool' });
     const logSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
     const result = await validateAgentToken('agent-1', TOKEN);
 
-    expect(result).toEqual({ ok: false, reason: 'unauthorized' });
+    expect(result).toEqual({ ok: false, reason: 'pending_assignment' });
     expect(logSpy.mock.calls.some((call) => String(call[0]).includes('agent_ws_refused_pending_assignment'))).toBe(true);
     logSpy.mockRestore();
   });
@@ -1101,16 +1151,34 @@ describe('validateAgentToken — tenant-status gate', () => {
 
     const res = await app.request('/agent-1/ws', { headers: { Authorization: `Bearer ${TOKEN}` } });
 
-    expect(res.status).toBe(401);
+    // #8318 D-1a: the REST parked refusal, so the agent waits for assignment
+    // instead of redialing. An older agent treats any non-101 alike.
+    expect(res.status).toBe(403);
+    // The header is what survives a real upgrade (node-ws drops the body).
+    expect(res.headers.get('x-breeze-refusal')).toBe('device_pending_assignment');
+    expect(await res.json()).toEqual({ error: 'device_pending_assignment' });
     expect(upgradeHandler).not.toHaveBeenCalled();
     logSpy.mockRestore();
+  });
+
+  it('keeps the opaque 401 for a credential refusal (positive control for the parked 403)', async () => {
+    queueDeviceSelect({ ...deviceRow, status: 'quarantined' });
+    const upgradeHandler = vi.fn(async () => new Response('ws', { status: 101 }));
+    const app = createAgentWsRoutes((() => upgradeHandler) as any);
+
+    const res = await app.request('/agent-1/ws', { headers: { Authorization: `Bearer ${TOKEN}` } });
+
+    expect(res.status).toBe(401);
+    expect(res.headers.get('x-breeze-refusal')).toBeNull();
+    expect(await res.json()).toEqual({ error: 'Unauthorized' });
+    expect(upgradeHandler).not.toHaveBeenCalled();
   });
 
   function queueRecheckSelect(orgType: string) {
     vi.mocked(db.select).mockReturnValueOnce({
       from: vi.fn(() => ({
         where: vi.fn(() => ({
-          limit: vi.fn().mockResolvedValue([{ ...deviceRow, orgType }]),
+          limit: vi.fn().mockResolvedValue([{ ...deviceRow, ...ACTIVE_TENANT_COLUMNS, orgType }]),
         })),
       })),
     } as any);
@@ -1338,6 +1406,15 @@ function selectOwnedCommandResult(rows: unknown[]) {
     })
   };
 }
+
+// The tenant columns the lease re-check reads, for an active organization
+// under an active partner. A re-check row without them is refused.
+const ACTIVE_TENANT_COLUMNS = {
+  orgStatus: 'active',
+  orgDeletedAt: null,
+  partnerStatus: 'active',
+  partnerDeletedAt: null,
+} as const;
 
 function selectAgentDevice(rows: unknown[]) {
   return {
@@ -1569,14 +1646,14 @@ describe('validateAgentToken — negative cache for terminal rejections (#8050)'
     expect((await validateAgentToken('agent-1', TOKEN)).ok).toBe(true);
   });
 
-  const nonTerminalCases: Array<{ name: string; row: unknown; certRows?: unknown[]; setup?: () => void }> = [
+  const nonTerminalCases: Array<{ name: string; row: unknown; certRows?: unknown[]; setup?: () => void; reason?: string }> = [
     { name: 'quarantined', row: { ...deviceRow, status: 'quarantined' } },
     {
       name: 'draining (offboarding) tenant',
       row: deviceRow,
       setup: () => vi.mocked(getAgentTenantState).mockResolvedValue('draining'),
     },
-    { name: 'parked (holding org)', row: { ...deviceRow, organizationType: 'unassigned_pool' } },
+    { name: 'parked (holding org)', row: { ...deviceRow, organizationType: 'unassigned_pool' }, reason: 'pending_assignment' },
     {
       // enforce mode, an active certificate on file, and no assertion
       // presented: the binding check fails closed.
@@ -1595,9 +1672,10 @@ describe('validateAgentToken — negative cache for terminal rejections (#8050)'
       tc.setup?.();
       const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
-      expect(await validateAgentToken('agent-1', TOKEN)).toEqual({ ok: false, reason: 'unauthorized' });
+      const reason = tc.reason ?? 'unauthorized';
+      expect(await validateAgentToken('agent-1', TOKEN)).toEqual({ ok: false, reason });
       const firstSelects = vi.mocked(db.select).mock.calls.length;
-      expect(await validateAgentToken('agent-1', TOKEN)).toEqual({ ok: false, reason: 'unauthorized' });
+      expect(await validateAgentToken('agent-1', TOKEN)).toEqual({ ok: false, reason });
       expect(vi.mocked(db.select).mock.calls.length).toBe(firstSelects * 2);
       warnSpy.mockRestore();
     });
@@ -1778,6 +1856,7 @@ describe('WS lifecycle status writes — terminal-status guard (#2230)', () => {
     await handlers.onClose({}, ws as any);
 
     expect(transitionDeviceOfflineMock).toHaveBeenCalledWith('agent-123', ['online']);
+    expect(noteTunnelAgentDisconnected).toHaveBeenCalledWith('agent-123');
   });
 
   it('does not publish device.offline itself on disconnect — the offline-event effect owns it (#6566 double publish)', async () => {
@@ -1894,6 +1973,128 @@ describe('WS lifecycle status writes — terminal-status guard (#2230)', () => {
       and(OWN_ROW('device-123', 'agent-test'), TERMINAL_GUARD)
     );
     expect(ws.send).toHaveBeenCalledWith(expect.stringContaining('"heartbeat_ack"'));
+    // The guarded write matched no row, so no status changed.
+    expect(requestStatusTransitionReevaluationMock).not.toHaveBeenCalled();
+  });
+
+  it('a WS heartbeat requests a status re-evaluation with the status the same UPDATE replaced', async () => {
+    const preValidatedAgent = { deviceId: 'device-123', agentId: 'agent-test', siteId: 'site-test', installIncarnation: 1, orgId: 'org-123', partnerId: 'partner-123' };
+    const whereMock = vi.fn().mockReturnValue({
+      returning: vi.fn().mockResolvedValue([{ orgId: 'org-123', previousStatus: 'offline' }]),
+    });
+    vi.mocked(db.update).mockReturnValue({ set: vi.fn().mockReturnValue({ where: whereMock }) } as any);
+    vi.mocked(db.select).mockReturnValue(selectAgentDevice([]) as any);
+
+    const handlers = createAgentWsHandlers('agent-123', preValidatedAgent);
+    await handlers.onMessage({
+      data: JSON.stringify({ type: 'heartbeat', timestamp: 1234567890 }),
+    } as any, wsMock() as any);
+
+    expect(requestStatusTransitionReevaluationMock).toHaveBeenCalledWith({
+      deviceId: 'device-123', orgId: 'org-123', from: 'offline', to: 'online',
+    });
+  });
+
+  it('runs at most one heartbeat write per socket at a time and folds the frames that arrive meanwhile into one', async () => {
+    const preValidatedAgent = { deviceId: 'device-123', agentId: 'agent-test', siteId: 'site-test', installIncarnation: 1, orgId: 'org-123', partnerId: 'partner-123' };
+    rigStatusUpdateCapture();
+    vi.mocked(db.select).mockReturnValue(selectAgentDevice([]) as any);
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let heartbeatContexts = 0;
+    const releases: Array<() => void> = [];
+    vi.mocked(withDbAccessContext).mockImplementation((async (ctx: any, fn: any) => {
+      if (ctx?.label !== 'agentWs.heartbeat') return fn();
+      heartbeatContexts += 1;
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise<void>((resolve) => releases.push(resolve));
+      try {
+        return await fn();
+      } finally {
+        inFlight -= 1;
+      }
+    }) as any);
+
+    const handlers = createAgentWsHandlers('agent-123', preValidatedAgent);
+    const ws = wsMock();
+    const frame = { data: JSON.stringify({ type: 'heartbeat', timestamp: 1 }) } as any;
+
+    // The socket library does not await onMessage, so frames overlap.
+    const pending = Array.from({ length: 6 }, () => handlers.onMessage(frame, ws as any));
+    const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
+    await settle();
+    while (releases.length > 0) {
+      releases.shift()!();
+      await settle();
+    }
+    await Promise.all(pending);
+
+    expect(maxInFlight).toBe(1);
+    // The first frame runs; the five that arrived while it ran become one more.
+    expect(heartbeatContexts).toBe(2);
+    const acks = vi.mocked(ws.send).mock.calls.filter(([raw]) => String(raw).includes('"heartbeat_ack"'));
+    expect(acks).toHaveLength(2);
+  });
+
+  it('drops a heartbeat frame still waiting when its socket closes, so it cannot mark the device online again', async () => {
+    const preValidatedAgent = { deviceId: 'device-123', agentId: 'agent-test', siteId: 'site-test', installIncarnation: 1, orgId: 'org-123', partnerId: 'partner-123' };
+    rigStatusUpdateCapture();
+    vi.mocked(db.update).mockReturnValue({ set: vi.fn().mockReturnValue({ where: vi.fn().mockResolvedValue([]) }) } as any);
+    vi.mocked(db.select).mockReturnValue(selectAgentDevice([]) as any);
+
+    let heartbeatContexts = 0;
+    const releases: Array<() => void> = [];
+    vi.mocked(withDbAccessContext).mockImplementation((async (ctx: any, fn: any) => {
+      if (ctx?.label !== 'agentWs.heartbeat') return fn();
+      heartbeatContexts += 1;
+      await new Promise<void>((resolve) => releases.push(resolve));
+      return fn();
+    }) as any);
+
+    const handlers = createAgentWsHandlers('agent-123', preValidatedAgent);
+    const ws = wsMock();
+    const frame = { data: JSON.stringify({ type: 'heartbeat', timestamp: 1 }) } as any;
+    const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
+
+    const running = handlers.onMessage(frame, ws as any);
+    await settle();
+    const waiting = handlers.onMessage(frame, ws as any);
+    await settle();
+    expect(heartbeatContexts).toBe(1);
+
+    await handlers.onClose({}, ws as any);
+    while (releases.length > 0) {
+      releases.shift()!();
+      await settle();
+    }
+    await Promise.all([running, waiting]);
+
+    // Only the frame already running when the socket closed reached the DB.
+    expect(heartbeatContexts).toBe(1);
+  });
+
+  it('refuses a heartbeat whose ipHistoryUpdate.deviceId is longer than a device id, without logging it', async () => {
+    const preValidatedAgent = { deviceId: 'device-123', agentId: 'agent-test', siteId: 'site-test', installIncarnation: 1, orgId: 'org-123', partnerId: 'partner-123' };
+    rigStatusUpdateCapture();
+    vi.mocked(db.select).mockReturnValue(selectAgentDevice([]) as any);
+    const handlers = createAgentWsHandlers('agent-123', preValidatedAgent);
+    const ws = wsMock();
+    const logged: string[] = [];
+    const capture = (...args: unknown[]) => { logged.push(args.map(String).join(' ')); };
+    const warn = vi.spyOn(console, 'warn').mockImplementation(capture);
+    const error = vi.spyOn(console, 'error').mockImplementation(capture);
+    try {
+      await handlers.onMessage({
+        data: JSON.stringify({ type: 'heartbeat', timestamp: 123, ipHistoryUpdate: { deviceId: 'd'.repeat(1_000_000) } }),
+      } as any, ws as any);
+      expect(ws.send).toHaveBeenCalledWith(expect.stringContaining('INVALID_MESSAGE'));
+      expect(Math.max(0, ...logged.map((line) => line.length))).toBeLessThan(10_000);
+    } finally {
+      warn.mockRestore();
+      error.mockRestore();
+    }
   });
 
   it('excludes decommissioned/quarantined rows when update_status flips a device to updating', async () => {
@@ -2029,7 +2230,7 @@ describe('agent websocket command results', () => {
   describe('late caller_verify rejection (#6354 W02)', () => {
     const commandId = '44444444-4444-4444-8444-444444444444';
     const owned = { id: commandId, type: 'caller_verify', targetRole: 'agent', status: 'completed', deviceId: 'device-123', payload: {} };
-    const authorizedDevice = [{ status: 'online', agentTokenSuspendedAt: null, orgType: 'customer' }];
+    const authorizedDevice = [{ status: 'online', agentTokenSuspendedAt: null, orgType: 'customer', ...ACTIVE_TENANT_COLUMNS }];
     const notMe = { type: 'command_result', commandId, status: 'completed', result: { delivered: true, choice: 'not_me' } };
 
     it.each(['completed', 'failed', 'cancelled'])('honours a rejection after the command was %s', async (status) => {
@@ -2063,7 +2264,7 @@ describe('agent websocket command results', () => {
       vi.mocked(db.select)
         .mockReturnValueOnce(selectOwnedCommandResult([]) as any)
         .mockReturnValueOnce(selectWithInnerJoin([{ command: owned, deviceId: 'device-123' }]) as any)
-        .mockReturnValueOnce(selectAgentDevice([{ status: 'decommissioned', agentTokenSuspendedAt: null, orgType: 'customer' }]) as any);
+        .mockReturnValueOnce(selectAgentDevice([{ status: 'decommissioned', agentTokenSuspendedAt: null, orgType: 'customer', ...ACTIVE_TENANT_COLUMNS }]) as any);
       await handlers.onMessage({ data: JSON.stringify(notMe) } as any, ws as any);
       expect(callerReceiptMock).not.toHaveBeenCalled();
       expect(callerLateDecisionMock).not.toHaveBeenCalled();
@@ -2451,8 +2652,61 @@ describe('agent websocket command results', () => {
       })
     } as any, ws as any);
 
-    expect(registerTunnelOwnership).toHaveBeenCalledWith('44444444-4444-4444-8444-444444444444', 'agent-123');
+    expect(registerTunnelOwnership).toHaveBeenCalledWith('44444444-4444-4444-8444-444444444444', 'agent-123', 'device-123');
     expect(ws.send).toHaveBeenCalledWith(expect.stringContaining('"ack"'));
+  });
+
+  it('releases tunnel relay state when the agent reports the tunnel open failed', async () => {
+    const preValidatedAgent = { deviceId: 'device-123', agentId: 'agent-test', siteId: 'site-test', installIncarnation: 1, orgId: 'org-123', partnerId: 'partner-123' };
+    const { handlers, ws } = await connectedAgent('agent-123', preValidatedAgent);
+    vi.mocked(db.update).mockReturnValue(updateResult([
+      { id: '44444444-4444-4444-8444-444444444444', deviceId: 'device-123' }
+    ]) as any);
+
+    await handlers.onMessage({
+      data: JSON.stringify({
+        type: 'command_result',
+        commandId: 'tun-open-44444444-4444-4444-8444-444444444444',
+        status: 'failed',
+        error: 'connection refused',
+      })
+    } as any, ws as any);
+
+    expect(releaseTunnelRelayState).toHaveBeenCalledWith('44444444-4444-4444-8444-444444444444');
+  });
+
+  it('releases tunnel relay state when the agent reports the tunnel closed', async () => {
+    const preValidatedAgent = { deviceId: 'device-123', agentId: 'agent-test', siteId: 'site-test', installIncarnation: 1, orgId: 'org-123', partnerId: 'partner-123' };
+    const { handlers, ws } = await connectedAgent('agent-123', preValidatedAgent);
+    vi.mocked(db.update).mockReturnValue(updateResult([
+      { id: '44444444-4444-4444-8444-444444444444', deviceId: 'device-123' }
+    ]) as any);
+
+    await handlers.onMessage({
+      data: JSON.stringify({
+        type: 'command_result',
+        commandId: 'tun-closed-44444444-4444-4444-8444-444444444444',
+        status: 'completed',
+      })
+    } as any, ws as any);
+
+    expect(releaseTunnelRelayState).toHaveBeenCalledWith('44444444-4444-4444-8444-444444444444');
+  });
+
+  it('leaves tunnel relay state alone when a close report is not DB-bound to the authenticated device', async () => {
+    const preValidatedAgent = { deviceId: 'device-123', agentId: 'agent-test', siteId: 'site-test', installIncarnation: 1, orgId: 'org-123', partnerId: 'partner-123' };
+    const { handlers, ws } = await connectedAgent('agent-123', preValidatedAgent);
+    vi.mocked(db.update).mockReturnValue(updateResult([]) as any);
+
+    await handlers.onMessage({
+      data: JSON.stringify({
+        type: 'command_result',
+        commandId: 'tun-closed-44444444-4444-4444-8444-444444444444',
+        status: 'completed',
+      })
+    } as any, ws as any);
+
+    expect(releaseTunnelRelayState).not.toHaveBeenCalled();
   });
 
   it('rejects unexpected orphaned monitor results without a recorded dispatch', async () => {
@@ -3118,6 +3372,115 @@ describe('agent websocket command results', () => {
     expect(vi.mocked(enqueueDiscoveryResults)).not.toHaveBeenCalled();
   });
 
+  describe('learned networks: the direct discovery result branch (#12369 W03a)', () => {
+    const JOB_ID = '88888888-8888-4888-8888-888888888888';
+    const PROFILE_ID = '99999999-9999-4999-8999-999999999999';
+    const RECORD = { version: 1, mode: 'guarded', agentId: 'agent-123', deviceId: 'device-123',
+      allowedNetworkIds: ['6c1d2e3f-4a5b-4c6d-8e7f-001122334455'], allowedGatewayIds: ['7c1d2e3f-4a5b-4c6d-8e7f-001122334455'],
+      decidedAt: '2026-11-22T01:00:00.000Z' };
+    const VN = { networkId: '6c1d2e3f-4a5b-4c6d-8e7f-001122334455', gatewayId: '7c1d2e3f-4a5b-4c6d-8e7f-001122334455',
+      gatewayAddress: '192.168.1.1', gatewayMac: 'a4:2b:b0:11:22:9c', interfaceName: 'Ethernet' };
+    const UNVERIFIED = { code: 'network_unverified' as const, message: GATE_FAILURE_MESSAGES.network_unverified };
+    let sets: Array<Record<string, unknown>>;
+
+    async function runningDiscoveryJob() {
+      const preValidatedAgent = { deviceId: 'device-123', agentId: 'agent-test', siteId: 'site-test', installIncarnation: 1, orgId: 'org-123', partnerId: 'partner-123' };
+      const connected = await connectedAgent('agent-123', preValidatedAgent);
+      vi.mocked(db.select).mockImplementation((() => ({
+        from: (table: unknown) => {
+          const rows = table === discoveryJobs
+            ? [{ id: JOB_ID, orgId: 'org-123', siteId: 'site-1', agentId: 'agent-123', status: 'running', profileId: PROFILE_ID, networkDispatch: RECORD }]
+            : [];
+          const tail: any = {
+            where: () => tail, innerJoin: () => tail, leftJoin: () => tail, orderBy: () => tail,
+            limit: () => Promise.resolve(rows),
+            then: (res: (v: unknown) => unknown, rej?: (e: unknown) => unknown) => Promise.resolve(rows).then(res, rej),
+          };
+          return tail;
+        },
+      })) as any);
+      sets = [];
+      vi.mocked(db.update).mockReturnValue({
+        set: (v: Record<string, unknown>) => { sets.push(v); return { where: () => Promise.resolve([]), returning: () => Promise.resolve([]) }; },
+      } as any);
+      return connected;
+    }
+
+    it('stores a guarded refusal with its code', async () => {
+      const { handlers, ws } = await runningDiscoveryJob();
+      await handlers.onMessage({ data: JSON.stringify({
+        type: 'command_result', commandId: JOB_ID, status: 'failed', errorCode: 'network_mismatch', error: 'x',
+      }) } as any, ws as any);
+
+      expect(sets).toEqual([expect.objectContaining({
+        status: 'failed', errors: { code: 'network_mismatch', message: GATE_FAILURE_MESSAGES.network_mismatch },
+      })]);
+      expect(vi.mocked(verifyDiscoveryResult)).not.toHaveBeenCalled();
+      expect(vi.mocked(enqueueDiscoveryResults)).not.toHaveBeenCalled();
+    });
+
+    it('stores a network_changed refusal with its code', async () => {
+      const { handlers, ws } = await runningDiscoveryJob();
+      await handlers.onMessage({ data: JSON.stringify({
+        type: 'command_result', commandId: JOB_ID, status: 'failed', errorCode: 'network_changed', error: 'moved',
+      }) } as any, ws as any);
+
+      expect(sets).toEqual([expect.objectContaining({
+        errors: { code: 'network_changed', message: GATE_FAILURE_MESSAGES.network_changed },
+      })]);
+    });
+
+    it('discards an unverified result and enqueues nothing', async () => {
+      const { handlers, ws } = await runningDiscoveryJob();
+      vi.mocked(isRedisAvailable).mockReturnValue(true);
+      vi.mocked(verifyDiscoveryResult).mockResolvedValueOnce({ ok: false, error: UNVERIFIED });
+
+      await handlers.onMessage({ data: JSON.stringify({
+        type: 'command_result', commandId: JOB_ID, status: 'completed',
+        result: { jobId: JOB_ID, hosts: [{ ip: '192.168.1.20', assetType: 'printer', methods: ['ping'] }], verifiedNetwork: VN },
+      }) } as any, ws as any);
+
+      expect(vi.mocked(lockSitesForNetworkGate)).toHaveBeenCalledWith(['site-1'], 'shared');
+      expect(vi.mocked(verifyDiscoveryResult)).toHaveBeenCalledWith({
+        orgId: 'org-123', siteId: 'site-1', profileId: PROFILE_ID,
+        attempt: { mode: 'guarded', allowedGatewayIds: RECORD.allowedGatewayIds }, verifiedNetwork: VN,
+      });
+      expect(sets).toEqual([expect.objectContaining({ status: 'failed', errors: UNVERIFIED })]);
+      expect(vi.mocked(enqueueDiscoveryResults)).not.toHaveBeenCalled();
+      vi.mocked(isRedisAvailable).mockReturnValue(false);
+    });
+
+    it('enqueues a verified result with its verifiedNetwork', async () => {
+      const { handlers, ws } = await runningDiscoveryJob();
+      vi.mocked(isRedisAvailable).mockReturnValue(true);
+      vi.mocked(verifyDiscoveryResult).mockResolvedValueOnce({ ok: true, networkId: VN.networkId });
+
+      await handlers.onMessage({ data: JSON.stringify({
+        type: 'command_result', commandId: JOB_ID, status: 'completed',
+        result: { jobId: JOB_ID, hosts: [{ ip: '192.168.1.20', assetType: 'printer', methods: ['ping'] }], verifiedNetwork: VN },
+      }) } as any, ws as any);
+
+      expect(vi.mocked(enqueueDiscoveryResults)).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(enqueueDiscoveryResults).mock.calls[0]![9]).toEqual(VN);
+      expect(sets).toEqual([]);
+      vi.mocked(isRedisAvailable).mockReturnValue(false);
+    });
+
+    it('passes no verifiedNetwork to the queue for an unrestricted result', async () => {
+      const { handlers, ws } = await runningDiscoveryJob();
+      vi.mocked(isRedisAvailable).mockReturnValue(true);
+
+      await handlers.onMessage({ data: JSON.stringify({
+        type: 'command_result', commandId: JOB_ID, status: 'completed',
+        result: { jobId: JOB_ID, hosts: [{ ip: '192.168.1.20', assetType: 'printer', methods: ['ping'] }] },
+      }) } as any, ws as any);
+
+      expect(vi.mocked(enqueueDiscoveryResults)).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(enqueueDiscoveryResults).mock.calls[0]![9]).toBeUndefined();
+      vi.mocked(isRedisAvailable).mockReturnValue(false);
+    });
+  });
+
   it('skips downstream processing when the command row was already completed by another result', async () => {
     const preValidatedAgent = { deviceId: 'device-123', agentId: 'agent-test', siteId: 'site-test', installIncarnation: 1, orgId: 'org-123', partnerId: 'partner-123' };
     const { handlers, ws } = await connectedAgent('agent-123', preValidatedAgent);
@@ -3197,6 +3560,36 @@ describe('agent websocket command results', () => {
       result: expect.objectContaining({ status: 'failed' }),
     }));
     expect(ws.send).toHaveBeenCalledWith(expect.stringContaining('"ack"'));
+  });
+
+  // #11813: a verification the agent failed without starting it carries why
+  // in errorCode; the verification row persists it as its reasonCode.
+  it('hands a failed verification result its errorCode', async () => {
+    const preValidatedAgent = { deviceId: 'device-123', agentId: 'agent-test', siteId: 'site-test', installIncarnation: 1, orgId: 'org-123', partnerId: 'partner-123' };
+    const { handlers, ws } = await connectedAgent('agent-123', preValidatedAgent);
+
+    vi.mocked(db.select)
+      .mockReturnValueOnce(selectOwnedCommandResult([
+        { id: 'cmd-verify-queued', type: 'backup_verify', payload: {}, deviceId: 'device-123' },
+      ]) as any);
+    vi.mocked(db.update).mockReturnValue(updateResult([{ id: 'cmd-verify-queued' }]) as any);
+
+    await handlers.onMessage({
+      data: JSON.stringify({
+        type: 'command_result',
+        commandId: '77777777-7777-4777-8777-777777777777',
+        status: 'failed',
+        exitCode: 1,
+        error: 'verification was not started',
+        errorCode: 'verification_queue_expired',
+      })
+    } as any, ws as any);
+
+    expect(vi.mocked(processBackupVerificationResult)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(processBackupVerificationResult).mock.calls[0]![1]).toMatchObject({
+      status: 'failed',
+      errorCode: 'verification_queue_expired',
+    });
   });
 
   it('fails the backup_verifications record when verification stdout exceeds the size limit', async () => {
@@ -3713,15 +4106,147 @@ describe('agent websocket command results', () => {
     });
   });
 
+  function queueWsCredential(token: string) {
+    vi.mocked(getAgentTenantState).mockResolvedValue("active");
+    vi.mocked(db.select).mockReturnValueOnce({ from: () => ({ innerJoin: () => ({ where: () => ({ limit: async () => [{
+      id: 'ws-budget-device', orgId: 'ws-budget-org', partnerId: 'ws-budget-partner', status: 'online',
+      agentTokenHash: createHash('sha256').update(token).digest('hex'), previousTokenHash: null,
+      previousTokenExpiresAt: null, watchdogTokenHash: null, previousWatchdogTokenHash: null,
+      previousWatchdogTokenExpiresAt: null, agentTokenSuspendedAt: null,
+    }] }) }) }) } as any);
+  }
+
+  it('leaves device connection budget untouched for a credential-free request', async () => {
+    vi.mocked(rateLimiter).mockClear();
+    const app = createAgentWsRoutes((() => async () => new Response('ok')) as any);
+    expect((await app.request('/budget-unauthenticated/ws')).status).toBe(401);
+    expect(rateLimiter).not.toHaveBeenCalled();
+  });
+
+  describe('missing-Bearer warning state', () => {
+    afterEach(() => {
+      __resetMissingBearerWarnStateForTests();
+    });
+
+    it('keeps the warned-agent map at or below its cap over a long run of distinct ids', async () => {
+      __resetMissingBearerWarnStateForTests();
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const app = createAgentWsRoutes((() => async () => new Response('ok')) as any);
+      const total = MISSING_BEARER_WARN_MAX_TRACKED * 3;
+      for (let i = 0; i < total; i += 1) {
+        expect((await app.request(`/agent-distinct-${i}/ws`)).status).toBe(401);
+        expect(__missingBearerWarnStateSizeForTests()).toBeLessThanOrEqual(MISSING_BEARER_WARN_MAX_TRACKED);
+      }
+      warn.mockRestore();
+    });
+
+    it('does not write a long or unusual URL id into the log or the map key', async () => {
+      __resetMissingBearerWarnStateForTests();
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const app = createAgentWsRoutes((() => async () => new Response('ok')) as any);
+      const longId = 'a'.repeat(4000);
+      expect((await app.request(`/${longId}/ws`)).status).toBe(401);
+      expect((await app.request(`/bad%0Aline/ws`)).status).toBe(401);
+      const logged = warn.mock.calls.map((args) => args.join(' ')).join('\n');
+      expect(logged).not.toContain(longId);
+      expect(logged).not.toContain('bad\nline');
+      expect(__missingBearerWarnStateSizeForTests()).toBeLessThanOrEqual(1);
+      warn.mockRestore();
+    });
+
+    it('writes at most the tracked-id cap of missing-Bearer lines per period, however many distinct ids arrive', async () => {
+      __resetMissingBearerWarnStateForTests();
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const app = createAgentWsRoutes((() => async () => new Response('ok')) as any);
+      const total = MISSING_BEARER_WARN_MAX_TRACKED * 3;
+      for (let i = 0; i < total; i += 1) {
+        await app.request(`/agent-volume-${i}/ws`);
+      }
+      const lines = warn.mock.calls.filter((args) => String(args[0]).includes('without Authorization: Bearer'));
+      expect(lines.length).toBeLessThanOrEqual(MISSING_BEARER_WARN_MAX_TRACKED);
+      warn.mockRestore();
+    });
+
+    it('reports the number of suppressed missing-Bearer lines once the period ends', async () => {
+      __resetMissingBearerWarnStateForTests();
+      vi.useFakeTimers({ toFake: ['Date'] });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        vi.setSystemTime(new Date('2026-12-05T00:00:00Z'));
+        const app = createAgentWsRoutes((() => async () => new Response('ok')) as any);
+        const total = MISSING_BEARER_WARN_MAX_TRACKED + 40;
+        for (let i = 0; i < total; i += 1) {
+          await app.request(`/agent-suppressed-${i}/ws`);
+        }
+        vi.setSystemTime(new Date('2026-12-05T01:00:01Z'));
+        await app.request('/agent-after-period/ws');
+        const logged = warn.mock.calls.map((args) => args.join(' '));
+        expect(logged.some((line) => /suppressed 40 /.test(line))).toBe(true);
+        expect(logged.some((line) => line.includes('agent-after-period'))).toBe(true);
+      } finally {
+        warn.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
+    it('reports the suppressed count when the period ends even if no later warning arrives', async () => {
+      __resetMissingBearerWarnStateForTests();
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        vi.setSystemTime(new Date('2026-12-05T00:00:00Z'));
+        const app = createAgentWsRoutes((() => async () => new Response('ok')) as any);
+        for (let i = 0; i < MISSING_BEARER_WARN_MAX_TRACKED + 7; i += 1) {
+          await app.request(`/agent-quiet-after-${i}/ws`);
+        }
+        const countLines = () => warn.mock.calls.map((args) => args.join(' ')).filter((line) => /suppressed \d+ /.test(line));
+        expect(countLines()).toEqual([]);
+        vi.advanceTimersByTime(60 * 60 * 1000 + 1);
+        expect(countLines()).toHaveLength(1);
+        expect(countLines()[0]).toMatch(/suppressed 7 /);
+        // Written once: a later warning does not repeat it.
+        await app.request('/agent-quiet-later/ws');
+        expect(countLines()).toHaveLength(1);
+      } finally {
+        warn.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
+    it('still warns once per well-formed agent id within the debounce window', async () => {
+      __resetMissingBearerWarnStateForTests();
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const app = createAgentWsRoutes((() => async () => new Response('ok')) as any);
+      await app.request('/agent-repeat/ws');
+      await app.request('/agent-repeat/ws');
+      const hits = warn.mock.calls.filter((args) => String(args[0]).includes('agent-repeat'));
+      expect(hits).toHaveLength(1);
+      warn.mockRestore();
+    });
+  });
+
+  it('leaves the device connection budget untouched for a missing or wrong credential while the budget store is up', async () => {
+    const { getRedis } = await import('../services/redis');
+    vi.mocked(getRedis).mockReturnValue({} as any);
+    vi.mocked(rateLimiter).mockClear();
+    const app = createAgentWsRoutes((() => async () => new Response('ok')) as any);
+    expect((await app.request('/budget-unauthenticated/ws')).status).toBe(401);
+    queueWsCredential('brz_budget_token_right');
+    const wrong = await app.request('/budget-unauthenticated/ws', { headers: { Authorization: 'Bearer brz_budget_token_wrong' } });
+    expect(wrong.status).toBe(401);
+    expect(rateLimiter).not.toHaveBeenCalled();
+  });
+
   // M-D2: rate limiter calls the Redis helper with the expected key/limit
   it('M-D2 rate limiter delegates to Redis sliding-window helper', async () => {
     const { getRedis } = await import('../services/redis');
     // Pretend Redis is available so the helper is consulted (not in-memory fallback).
     const fakeRedis = {} as any;
-    vi.mocked(getRedis).mockReturnValueOnce(fakeRedis);
+    vi.mocked(getRedis).mockReturnValue(fakeRedis);
+    queueWsCredential("brz_budget_token_one");
 
     const app = createAgentWsRoutes(((_handler: unknown) => async (_c: any) => new Response('ws', { status: 101 })) as any);
-    await app.request('/agent-xyz/ws');
+    await app.request('/agent-xyz/ws', { headers: { Authorization: 'Bearer brz_budget_token_one' } });
 
     expect(rateLimiter).toHaveBeenCalledWith(
       fakeRedis,
@@ -3733,12 +4258,14 @@ describe('agent websocket command results', () => {
 
   it('M-D2 rejects with 429 when Redis rate-limit helper returns not allowed', async () => {
     const { getRedis } = await import('../services/redis');
-    vi.mocked(getRedis).mockReturnValueOnce({} as any);
+    vi.mocked(getRedis).mockReturnValue({} as any);
+    queueWsCredential("brz_budget_token_two");
     vi.mocked(rateLimiter).mockResolvedValueOnce({ allowed: false, remaining: 0, resetAt: new Date() });
 
     const app = createAgentWsRoutes(((_handler: unknown) => async (_c: any) => new Response('ws', { status: 101 })) as any);
-    const res = await app.request('/agent-overlimit/ws');
+    const res = await app.request('/agent-overlimit/ws', { headers: { Authorization: 'Bearer brz_budget_token_two' } });
     expect(res.status).toBe(429);
+    expect(res.headers.get("Retry-After")).toBe("60");
   });
 });
 
@@ -4476,6 +5003,72 @@ describe('presence lifecycle (wave 3.5b #4084)', () => {
 
     expect(clearAgentPresence).toHaveBeenCalledWith('agent-p7', token);
   });
+
+  it('onError of the current socket starts the tunnel reconnect grace', async () => {
+    const handlers = createAgentWsHandlers('agent-p8', { agentId: 'agent-p8', siteId: 'site-test', installIncarnation: 1, deviceId: 'device-p8', orgId: 'org-p8', partnerId: 'partner-p8' });
+    const ws = wsMock();
+    await handlers.onOpen({}, ws as any);
+    vi.mocked(noteTunnelAgentDisconnected).mockClear();
+
+    handlers.onError({}, ws as any);
+
+    expect(noteTunnelAgentDisconnected).toHaveBeenCalledWith('agent-p8');
+  });
+
+  it('a socket that connects clears any tunnel disconnect recorded for the agent', async () => {
+    const handlers = createAgentWsHandlers('agent-p9', { agentId: 'agent-p9', siteId: 'site-test', installIncarnation: 1, deviceId: 'device-p9', orgId: 'org-p9', partnerId: 'partner-p9' });
+    const ws = wsMock();
+    vi.mocked(noteTunnelAgentReconnected).mockClear();
+
+    await handlers.onOpen({}, ws as any);
+
+    expect(noteTunnelAgentReconnected).toHaveBeenCalledWith('agent-p9');
+  });
+  // #4142 W2: the relay-evict consumer closes a socket only when it is the
+  // exact connection the producer's presence lease named.
+  describe('disconnectAgentConnection (fenced close)', () => {
+    it('closes only when the token matches the live connection', async () => {
+      const handlers = createAgentWsHandlers('agent-f1', { agentId: 'agent-f1', siteId: 'site-test', installIncarnation: 1, deviceId: 'device-f1', orgId: 'org-f1', partnerId: 'partner-f1' });
+      const ws = wsMock();
+      await handlers.onOpen({}, ws as any);
+      const token = connectionTokenFromSetCall();
+
+      expect(disconnectAgentConnection('agent-f1', token, 4041, 'quick support session ended')).toBe('closed');
+      expect(ws.close).toHaveBeenCalledWith(4041, 'quick support session ended');
+    });
+
+    it('returns token_mismatch and leaves a replacement socket open', async () => {
+      const handlers = createAgentWsHandlers('agent-f2', { agentId: 'agent-f2', siteId: 'site-test', installIncarnation: 1, deviceId: 'device-f2', orgId: 'org-f2', partnerId: 'partner-f2' });
+      const first = wsMock();
+      const replacement = wsMock();
+      await handlers.onOpen({}, first as any);
+      const staleToken = connectionTokenFromSetCall(0);
+      // A second handler set is a new connection with its own token.
+      const replacementHandlers = createAgentWsHandlers('agent-f2', { agentId: 'agent-f2', siteId: 'site-test', installIncarnation: 1, deviceId: 'device-f2', orgId: 'org-f2', partnerId: 'partner-f2' });
+      await replacementHandlers.onOpen({}, replacement as any);
+      expect(connectionTokenFromSetCall(1)).not.toBe(staleToken);
+
+      expect(disconnectAgentConnection('agent-f2', staleToken, 4001, 'Tenant suspended')).toBe('token_mismatch');
+      expect(replacement.close).not.toHaveBeenCalled();
+      expect(isAgentConnected('agent-f2')).toBe(true);
+    });
+
+    it('returns not-connected when no socket is held', () => {
+      expect(disconnectAgentConnection('agent-never-connected', 'any-token', 4001, 'Tenant suspended')).toBe('not-connected');
+    });
+
+    it('returns close-failed when close() throws on the matching connection', async () => {
+      const handlers = createAgentWsHandlers('agent-f3', { agentId: 'agent-f3', siteId: 'site-test', installIncarnation: 1, deviceId: 'device-f3', orgId: 'org-f3', partnerId: 'partner-f3' });
+      const ws = wsMock();
+      ws.close.mockImplementation(() => { throw new Error('socket gone'); });
+      await handlers.onOpen({}, ws as any);
+      const token = connectionTokenFromSetCall();
+      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      expect(disconnectAgentConnection('agent-f3', token, 4040, 'orgId changed')).toBe('close-failed');
+      error.mockRestore();
+    });
+  });
 });
 
 // Wave 3.5b (#4084) — socket-local dispatch must fail LOUDLY in the worker
@@ -4563,6 +5156,7 @@ describe('Finding #3 — lifecycle recheck on sensitive operations', () => {
         pendingTokenHash: null,
         pendingWatchdogTokenHash: null,
         pendingTokenExpiresAt: null,
+        ...ACTIVE_TENANT_COLUMNS,
       }]);
       vi.mocked(refreshAgentPresence).mockClear();
       now += AGENT_CREDENTIAL_RECHECK_TTL_MS + 1;
@@ -4579,6 +5173,7 @@ describe('Finding #3 — lifecycle recheck on sensitive operations', () => {
         pendingTokenHash: null,
         pendingWatchdogTokenHash: null,
         pendingTokenExpiresAt: null,
+        ...ACTIVE_TENANT_COLUMNS,
       }]) as any);
 
       await handlers.onMessage({ data: JSON.stringify({ type, timestamp: 123 }) } as any, ws as any);
@@ -4613,10 +5208,55 @@ describe('Finding #3 — lifecycle recheck on sensitive operations', () => {
       pendingTokenHash: null,
       pendingWatchdogTokenHash: null,
       pendingTokenExpiresAt: null,
+      ...ACTIVE_TENANT_COLUMNS,
     }]);
     vi.mocked(refreshAgentPresence).mockClear();
     now += AGENT_CREDENTIAL_RECHECK_TTL_MS + 1;
     vi.mocked(db.select).mockReturnValue(selectAgentDevice([]) as any);
+
+    await handlers.onMessage({ data: JSON.stringify({ type: 'pong' }) } as any, ws as any);
+
+    expect(ws.close).toHaveBeenCalledWith(4001, 'Device no longer authorized');
+    expect(refreshAgentPresence).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['its partner is no longer active', { partnerStatus: 'pending' }],
+    ['its organization is no longer active', { orgStatus: 'suspended' }],
+  ])('closes the socket at the next lease re-check when %s', async (_label, change) => {
+    const credentialHash = createHash('sha256').update('tenant-agent-token').digest('hex');
+    const handlers = createAgentWsHandlers('agent-tenant-recheck', {
+      agentId: 'agent-tenant-recheck',
+      siteId: 'site-test',
+      installIncarnation: 1,
+      deviceId: 'device-tenant-recheck',
+      orgId: 'org-tenant-recheck',
+      partnerId: 'partner-tenant-recheck',
+      credentialTokenHash: credentialHash,
+    });
+    const liveRow = {
+      status: 'online',
+      agentTokenSuspendedAt: null,
+      agentTokenHash: credentialHash,
+      previousTokenHash: null,
+      previousTokenExpiresAt: null,
+      watchdogTokenHash: null,
+      previousWatchdogTokenHash: null,
+      previousWatchdogTokenExpiresAt: null,
+      pendingTokenHash: null,
+      pendingWatchdogTokenHash: null,
+      pendingTokenExpiresAt: null,
+      orgStatus: 'active',
+      orgDeletedAt: null,
+      partnerStatus: 'active',
+      partnerDeletedAt: null,
+    };
+    const ws = wsMock();
+    await connectAgentSocket(handlers, ws, [liveRow]);
+    expect(ws.close).not.toHaveBeenCalled();
+    vi.mocked(refreshAgentPresence).mockClear();
+    now += AGENT_CREDENTIAL_RECHECK_TTL_MS + 1;
+    vi.mocked(db.select).mockReturnValue(selectAgentDevice([{ ...liveRow, ...change }]) as any);
 
     await handlers.onMessage({ data: JSON.stringify({ type: 'pong' }) } as any, ws as any);
 
@@ -4684,6 +5324,7 @@ describe('Finding #3 — lifecycle recheck on sensitive operations', () => {
       pendingTokenHash: null,
       pendingWatchdogTokenHash: null,
       pendingTokenExpiresAt: null,
+      ...ACTIVE_TENANT_COLUMNS,
     }]) as any);
 
     await handlers.onOpen({}, ws as any);
@@ -4719,6 +5360,7 @@ describe('Finding #3 — lifecycle recheck on sensitive operations', () => {
         pendingTokenHash: null,
         pendingWatchdogTokenHash: null,
         pendingTokenExpiresAt: null,
+        ...ACTIVE_TENANT_COLUMNS,
       }]);
       vi.mocked(handleTerminalOutput).mockClear();
       vi.mocked(handleDesktopFrame).mockClear();
@@ -4735,6 +5377,7 @@ describe('Finding #3 — lifecycle recheck on sensitive operations', () => {
         pendingTokenHash: null,
         pendingWatchdogTokenHash: null,
         pendingTokenExpiresAt: null,
+        ...ACTIVE_TENANT_COLUMNS,
       }]) as any);
 
       const sessionId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -4773,6 +5416,7 @@ describe('Finding #3 — lifecycle recheck on sensitive operations', () => {
       pendingTokenHash: null,
       pendingWatchdogTokenHash: null,
       pendingTokenExpiresAt: null,
+      ...ACTIVE_TENANT_COLUMNS,
     }]);
 
     await Promise.all(Array.from({ length: 10_000 }, () =>
@@ -4811,6 +5455,7 @@ describe('Finding #3 — lifecycle recheck on sensitive operations', () => {
       pendingTokenHash: null,
       pendingWatchdogTokenHash: null,
       pendingTokenExpiresAt: null,
+      ...ACTIVE_TENANT_COLUMNS,
     }]);
     now += AGENT_CREDENTIAL_RECHECK_TTL_MS + 1;
     vi.mocked(db.select).mockReturnValue(selectAgentDevice([]) as any);
@@ -4931,6 +5576,7 @@ describe('#8838 — indeterminate credential re-check keeps the socket inside a 
       pendingTokenHash: null,
       pendingWatchdogTokenHash: null,
       pendingTokenExpiresAt: null,
+      ...ACTIVE_TENANT_COLUMNS,
       orgType: 'customer',
       ...overrides,
     };
@@ -5445,7 +6091,7 @@ describe('#8838 — indeterminate credential re-check keeps the socket inside a 
 
 describe('#8838 — isAgentDeviceStillAuthorized is tri-state', () => {
   const tokenHash = createHash('sha256').update('tri-state-token').digest('hex');
-  const row = {
+  const credentialRow = {
     status: 'online',
     agentTokenSuspendedAt: null,
     agentTokenHash: tokenHash,
@@ -5459,6 +6105,7 @@ describe('#8838 — isAgentDeviceStillAuthorized is tri-state', () => {
     pendingTokenExpiresAt: null,
     orgType: 'customer',
   };
+  const row = { ...credentialRow, ...ACTIVE_TENANT_COLUMNS };
 
   function queueRows(rows: unknown[]) {
     vi.mocked(db.select).mockReturnValueOnce(selectAgentDevice(rows) as any);
@@ -5557,6 +6204,100 @@ describe('#8838 — isAgentDeviceStillAuthorized is tri-state', () => {
       watchdogTokenHash: tokenHash,
     }]);
     await expect(isAgentDeviceStillAuthorized('agent-t', tokenHash)).resolves.toBe('denied');
+  });
+
+  describe('the tenant rule the connection upgrade applies', () => {
+    // Written out, not derived: every organization status × every partner
+    // status (the enums in db/schema/orgs.ts). A connection stays open only for
+    // an active or trial organization under an active partner.
+    const ORG_STATUSES = ['active', 'suspended', 'trial', 'churned', 'offboarding', 'merging', 'archived', 'purging'];
+    const PARTNER_STATUSES = ['pending', 'active', 'suspended', 'churned', 'offboarding'];
+    const STAYS_OPEN = new Set(['active/active', 'trial/active']);
+    const tenant = { orgStatus: 'active', orgDeletedAt: null, partnerStatus: 'active', partnerDeletedAt: null };
+    const identity = { deviceId: 'dev-1', orgId: 'org-1', siteId: 'site-1', partnerId: 'partner-1' };
+    const located = { id: 'dev-1', orgId: 'org-1', siteId: 'site-1', partnerId: 'partner-1' };
+
+    const pairs = ORG_STATUSES.flatMap((orgStatus) => PARTNER_STATUSES.map((partnerStatus) => ({
+      orgStatus,
+      partnerStatus,
+      expected: STAYS_OPEN.has(`${orgStatus}/${partnerStatus}`) ? 'authorized' : 'denied',
+    })));
+
+    it('covers every organization and partner status pair', () => {
+      expect(pairs).toHaveLength(40);
+      expect(pairs.filter((p) => p.expected === 'authorized')).toHaveLength(2);
+    });
+
+    it.each(pairs)('$orgStatus organization under a $partnerStatus partner → $expected', async ({ orgStatus, partnerStatus, expected }) => {
+      queueRows([{ ...row, ...located, ...tenant, orgStatus, partnerStatus }]);
+      await expect(isAgentDeviceStillAuthorized('agent-t', tokenHash, identity)).resolves.toBe(expected);
+    });
+
+    it.each(pairs)('a soft-deleted $orgStatus organization under a $partnerStatus partner → denied', async ({ orgStatus, partnerStatus }) => {
+      queueRows([{ ...row, ...located, ...tenant, orgStatus, partnerStatus, orgDeletedAt: new Date('2026-11-01T00:00:00Z') }]);
+      await expect(isAgentDeviceStillAuthorized('agent-t', tokenHash, identity)).resolves.toBe('denied');
+    });
+
+    it.each([
+      ['the organization row is missing', { orgStatus: null, orgDeletedAt: null, partnerStatus: null, partnerDeletedAt: null }],
+      ['the partner row is missing', { partnerStatus: null, partnerDeletedAt: null }],
+      ['the partner is soft-deleted', { partnerDeletedAt: new Date('2026-11-01T00:00:00Z') }],
+    ] as const)('denies when %s', async (_label, overrides) => {
+      queueRows([{ ...row, ...located, ...tenant, ...overrides }]);
+      await expect(isAgentDeviceStillAuthorized('agent-t', tokenHash, identity)).resolves.toBe('denied');
+    });
+
+    it('applies the rule on the hash-less lifecycle seam too', async () => {
+      queueRows([{ ...row, ...tenant, partnerStatus: 'pending' }]);
+      await expect(isAgentDeviceStillAuthorized('agent-t')).resolves.toBe('denied');
+      queueRows([{ ...row, ...tenant, orgStatus: 'trial' }]);
+      await expect(isAgentDeviceStillAuthorized('agent-t')).resolves.toBe('authorized');
+    });
+
+    it('a tenant that is no longer active is a denial, not an identity change', async () => {
+      queueRows([{ ...row, ...located, ...tenant, orgId: 'org-2', partnerStatus: 'suspended' }]);
+      await expect(isAgentDeviceStillAuthorized('agent-t', tokenHash, identity)).resolves.toBe('denied');
+    });
+
+    it('reads the tenant status in the same single query as the credential', async () => {
+      queueRows([{ ...row, ...located, ...tenant, partnerStatus: 'pending' }]);
+      await expect(isAgentDeviceStillAuthorized('agent-t', tokenHash, identity)).resolves.toBe('denied');
+      queueRows([{ ...row, ...located, ...tenant }]);
+      await expect(isAgentDeviceStillAuthorized('agent-t', tokenHash, identity)).resolves.toBe('authorized');
+      // One statement per re-check, each projecting the tenant columns.
+      expect(db.select).toHaveBeenCalledTimes(2);
+      for (const [projection] of vi.mocked(db.select).mock.calls) {
+        expect(Object.keys(projection as object)).toEqual(
+          expect.arrayContaining(['orgStatus', 'orgDeletedAt', 'partnerStatus', 'partnerDeletedAt']),
+        );
+      }
+    });
+
+    it('a failed read stays unknown (the socket keeps its grace), never a tenant denial', async () => {
+      queueRejection(new Error('connection terminated unexpectedly'));
+      await expect(isAgentDeviceStillAuthorized('agent-t', tokenHash, identity)).resolves.toBe('unknown');
+      expect(db.select).toHaveBeenCalledTimes(1);
+    });
+
+    it('refuses a row that carries no tenant columns on an authenticated connection', async () => {
+      queueRows([{ ...credentialRow, ...located }]);
+      await expect(isAgentDeviceStillAuthorized('agent-t', tokenHash, identity)).resolves.toBe('denied');
+    });
+
+    it.each(['orgStatus', 'orgDeletedAt', 'partnerStatus', 'partnerDeletedAt'] as const)(
+      'refuses an active tenant row that lacks the %s column',
+      async (column) => {
+        const partial: Record<string, unknown> = { ...credentialRow, ...located, ...tenant };
+        delete partial[column];
+        queueRows([partial]);
+        await expect(isAgentDeviceStillAuthorized('agent-t', tokenHash, identity)).resolves.toBe('denied');
+      },
+    );
+
+    it('refuses a row that carries no tenant columns on the hash-less seam too', async () => {
+      queueRows([{ ...credentialRow }]);
+      await expect(isAgentDeviceStillAuthorized('agent-t')).resolves.toBe('denied');
+    });
   });
 
   it.each([
@@ -7451,7 +8192,8 @@ describe('agent websocket revocation_lease_renew', () => {
   beforeEach(() => {
     vi.resetAllMocks();
     renewRevocationLeaseMock.mockResolvedValue({
-      status: 'renewed', expiresAt: 111, hardDeadline: 222, renewEverySec: 25, graceSec: 90,
+      status: 'renewed', expiresAt: 111, expiresInMs: 60_000, hardDeadline: 222, hardDeadlineInMs: 3_600_000,
+      renewEverySec: 25, graceSec: 90,
     });
   });
 
@@ -7475,6 +8217,10 @@ describe('agent websocket revocation_lease_renew', () => {
       sessionId: SESSION_ID,
       expiresAt: 111,
       hardDeadline: 222,
+      // #11840: the agent measures these from receipt, so its clock skew
+      // cannot shorten or stretch the lease.
+      expiresInMs: 60_000,
+      hardDeadlineInMs: 3_600_000,
       renewEverySec: 25,
       graceSec: 90,
     });
@@ -7594,6 +8340,40 @@ describe('agent websocket revocation_lease_renew', () => {
     }
   });
 
+  // #11840: the agent measures a renewed lease from when it ASKED, using the
+  // anchor it sent. Only the renewed answer carries deadlines, so only it
+  // needs the echo.
+  it('echoes the renew anchor verbatim on a renewed answer', async () => {
+    const ws = await sendRenew({
+      type: 'revocation_lease_renew',
+      sessionId: SESSION_ID,
+      renewAnchor: 123_456,
+    });
+    const answer = JSON.parse(vi.mocked(ws.send).mock.calls[0]![0] as string);
+    expect(answer.type).toBe('revocation_lease');
+    expect(answer.renewAnchor).toBe(123_456);
+  });
+
+  it('sends no renew anchor to an agent that sent none (older agent)', async () => {
+    const ws = await sendRenew({ type: 'revocation_lease_renew', sessionId: SESSION_ID });
+    const answer = JSON.parse(vi.mocked(ws.send).mock.calls[0]![0] as string);
+    expect(answer).not.toHaveProperty('renewAnchor');
+  });
+
+  // A bad anchor must not cost the agent its renewal (it would then ride the
+  // grace window to a stop): it is dropped, and the agent measures from
+  // receipt instead.
+  it.each([[-1], [1.5], ['123'], [Number.MAX_SAFE_INTEGER + 2]])(
+    'still renews, without an echo, when the renew anchor is %s',
+    async (renewAnchor) => {
+      const ws = await sendRenew({ type: 'revocation_lease_renew', sessionId: SESSION_ID, renewAnchor });
+      expect(renewRevocationLeaseMock).toHaveBeenCalled();
+      const answer = JSON.parse(vi.mocked(ws.send).mock.calls[0]![0] as string);
+      expect(answer.type).toBe('revocation_lease');
+      expect(answer).not.toHaveProperty('renewAnchor');
+    },
+  );
+
   it('drops a renew whose sync nonce is not a short opaque string', async () => {
     const ws = await sendRenew({
       type: 'revocation_lease_renew',
@@ -7629,7 +8409,7 @@ describe('orphaned SNMP poll outcomes (#6021)', () => {
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const result = { type: 'command_result' as const, commandId, status: 'failed' as const, error: 'walk timeout' };
     await processOrphanedCommandResult('agent-snmp-errors', deviceId, result);
-    expect(set).toHaveBeenCalledWith({ lastError: 'walk timeout', lastErrorAt: expect.any(Date), lastStatus: 'warning' });
+    expect(set).toHaveBeenCalledWith({ lastError: 'walk timeout', lastErrorAt: expect.any(Date), lastStatus: 'warning', pendingPollId: null });
     expect(warning).toHaveBeenCalledWith('[AgentWs] SNMP poll failed', { deviceId, orgId, snmpDeviceId, error: 'walk timeout' });
     await processOrphanedCommandResult('agent-snmp-errors', deviceId, result);
     expect(set).toHaveBeenCalledTimes(1);
@@ -7657,6 +8437,41 @@ describe('orphaned SNMP poll outcomes (#6021)', () => {
     });
     expect(set).toHaveBeenCalledWith({ lastError: null, lastErrorAt: null });
     expect(enqueueSnmpPollResults).not.toHaveBeenCalled();
+  });
+
+  async function dispatchCapturingWhere(commandId: string) {
+    await dispatch(commandId);
+    const where = vi.fn(() => ({ returning: vi.fn().mockResolvedValue([{ orgId }]) }));
+    const set = vi.fn(() => ({ where }));
+    vi.mocked(db.update).mockClear().mockReturnValue({ set } as any);
+    return { set, where };
+  }
+  const pendingPollWhere = (commandId: string) =>
+    and(eq('snmpDevices.id' as never, snmpDeviceId), eq('snmpDevices.pendingPollId' as never, commandId));
+
+  it('matches a failure on the poll pending for the device, and clears it', async () => {
+    const commandId = 'snmp-pending-failure-test';
+    const { set, where } = await dispatchCapturingWhere(commandId);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await processOrphanedCommandResult('agent-snmp-errors', deviceId, {
+      type: 'command_result', commandId, status: 'failed', error: 'walk timeout',
+    });
+    expect(set).toHaveBeenCalledWith(expect.objectContaining({ pendingPollId: null }));
+    expect(where).toHaveBeenCalledWith(pendingPollWhere(commandId));
+  });
+
+  it.each([true, false])('matches a success status write on the poll pending for the device (Redis: %s)', async (redisAvailable) => {
+    const commandId = `snmp-pending-success-test-${redisAvailable}`;
+    const { where } = await dispatchCapturingWhere(commandId);
+    vi.mocked(isRedisAvailable).mockReturnValue(redisAvailable);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await processOrphanedCommandResult('agent-snmp-errors', deviceId, {
+      type: 'command_result', commandId, status: 'completed', result: {
+        deviceId: snmpDeviceId, metrics: [{ oid: '1.3.6.1.2.1.1.3.0', name: 'uptime', value: 42 }],
+      },
+    });
+    expect(where).toHaveBeenCalledTimes(1);
+    expect(where).toHaveBeenCalledWith(pendingPollWhere(commandId));
   });
 
   it('rejects failure from another agent and a mismatched target', async () => {
@@ -7743,7 +8558,8 @@ describe('orphaned result expectations are shared across replicas (#4135)', () =
     expect(mode).toBe('PX');
     expect(ttlMs).toBeGreaterThan(29 * 60 * 1000);
     expect(ttlMs).toBeLessThanOrEqual(30 * 60 * 1000);
-    expect(JSON.parse(value)).toMatchObject({ agentId, kind: 'snmp', targetId: snmpDeviceId });
+    const opened = openServerSealedGrant('orphaned-result-expectation', key, value);
+    expect(opened.ok && opened.claims).toMatchObject({ agentId, kind: 'snmp', targetId: snmpDeviceId });
   });
 
   it('honors a result whose dispatch record exists only in Redis, exactly once', async () => {
@@ -7756,7 +8572,7 @@ describe('orphaned result expectations are shared across replicas (#4135)', () =
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       await processOrphanedCommandResult(agentId, deviceId, failedPoll('snmp-replica-consume'));
-      expect(set).toHaveBeenCalledWith({ lastError: 'walk timeout', lastErrorAt: expect.any(Date), lastStatus: 'warning' });
+      expect(set).toHaveBeenCalledWith({ lastError: 'walk timeout', lastErrorAt: expect.any(Date), lastStatus: 'warning', pendingPollId: null });
       expect(receiver.getdel).toHaveBeenCalledWith(dispatchedKey(dispatcher));
       expect(receiver.entries.size).toBe(0);
 
@@ -7764,6 +8580,43 @@ describe('orphaned result expectations are shared across replicas (#4135)', () =
       expect(set).toHaveBeenCalledTimes(1);
     } finally {
       warning.mockRestore();
+    }
+  });
+
+  it('accepts a command id as long as a vault auto-sync result for the longest snapshot id', async () => {
+    expect(MAX_AGENT_COMMAND_ID_LENGTH).toBeGreaterThanOrEqual('vault-auto-sync-'.length + BACKUP_SNAPSHOT_ID_MAX_LENGTH);
+    const { handlers, ws } = await connectedAgent(agentId, { deviceId, orgId, partnerId: 'partner-123' });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await handlers.onMessage({
+        data: JSON.stringify(failedPoll(`vault-auto-sync-${'s'.repeat(BACKUP_SNAPSHOT_ID_MAX_LENGTH)}`)),
+      } as any, ws as any);
+      expect(ws.send).not.toHaveBeenCalledWith(expect.stringContaining('INVALID_MESSAGE'));
+    } finally {
+      warn.mockRestore();
+      error.mockRestore();
+    }
+  });
+
+  it('refuses a command_result whose command id is longer than the agent command-id limit, without a Redis read', async () => {
+    const redis = sharedRedis();
+    const { handlers, ws } = await connectedAgent(agentId, { deviceId, orgId, partnerId: 'partner-123' });
+    vi.mocked(getRedis).mockReturnValue(redis as never);
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await handlers.onMessage({
+        data: JSON.stringify(failedPoll(`snmp-${'x'.repeat(MAX_AGENT_COMMAND_ID_LENGTH)}`)),
+      } as any, ws as any);
+
+      expect(redis.get).not.toHaveBeenCalled();
+      expect(redis.getdel).not.toHaveBeenCalled();
+      expect(ws.send).toHaveBeenCalledWith(expect.stringContaining('INVALID_MESSAGE'));
+      expect(ws.send).not.toHaveBeenCalledWith(expect.stringContaining('"ack"'));
+    } finally {
+      warning.mockRestore();
+      error.mockRestore();
     }
   });
 
@@ -7826,7 +8679,9 @@ describe('cleanup supplemental command results', () => {
       const command = { id: commandId, deviceId: 'device-cleanup', type: 'file_delete', status, targetRole: 'agent',
         payload: { cleanupRunId: 'stored-run', path: '/tmp/a' }, result: { status } };
       const where = vi.fn().mockReturnValue({ limit: vi.fn().mockResolvedValue([command]) });
-      vi.mocked(db.select).mockReturnValue({ from: vi.fn().mockReturnValue({ where }) } as never);
+      vi.mocked(db.select)
+        .mockReturnValueOnce({ from: vi.fn().mockReturnValue({ where }) } as never)
+        .mockReturnValue(selectAgentDevice([{ status: 'online', agentTokenSuspendedAt: null, orgType: 'customer', ...ACTIVE_TENANT_COLUMNS }]) as never);
       await handlers.onMessage({ data: JSON.stringify({ type: 'command_result', commandId, status: 'failed', error: 'password=secret-value' }) } as never, ws as never);
       const lookup = new PgDialect().sqlToQuery(where.mock.calls[0]![0]);
       expect(lookup.params).toEqual(expect.arrayContaining([commandId, 'device-cleanup', 'agent', 'file_delete']));
@@ -8145,6 +9000,17 @@ describe('update_status write coalescing', () => {
     expect(vi.mocked(withDbAccessContext)).toHaveBeenCalledTimes(1);
   });
 
+  it('an update_status write requests a status re-evaluation with the status the same UPDATE replaced', async () => {
+    rigUpdate(async () => [{ orgId: 'org-123', previousStatus: 'online' }]);
+
+    const handlers = createAgentWsHandlers('agent-upd-status', preValidatedAgent);
+    await handlers.onMessage(frame('3.0.0'), wsMock() as any);
+
+    expect(requestStatusTransitionReevaluationMock).toHaveBeenCalledWith({
+      deviceId: 'device-upd', orgId: 'org-123', from: 'online', to: 'updating',
+    });
+  });
+
   it('sequential repeats of the same target version write once', async () => {
     const { setMock } = rigUpdate();
 
@@ -8453,6 +9319,29 @@ describe('WebSocket desktop fallback start results', () => {
   beforeEach(() => {
     vi.mocked(settleDesktopStreamStart).mockClear();
     vi.mocked(closeDesktopRelayForStop).mockClear();
+  });
+
+  it('refuses a desk- result whose command id is over the agent command-id limit before reading it', async () => {
+    const { handlers, ws } = await connectedAgent(AGENT, DEVICE);
+    vi.mocked(db.update).mockClear();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await handlers.onMessage({
+        data: JSON.stringify({
+          type: 'command_result',
+          commandId: `${COMMAND}${'x'.repeat(MAX_AGENT_COMMAND_ID_LENGTH)}`,
+          status: 'completed',
+          result: { unexpected: true },
+        }),
+      } as any, ws as any);
+      expect(db.update).not.toHaveBeenCalled();
+      expect(settleDesktopStreamStart).not.toHaveBeenCalled();
+      expect(ws.send).toHaveBeenCalledWith(expect.stringContaining('INVALID_MESSAGE'));
+    } finally {
+      warn.mockRestore();
+      error.mockRestore();
+    }
   });
 
   it('accepts the screen-size result shape, activates the exact connecting start and settles the relay as accepted', async () => {

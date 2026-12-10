@@ -1,8 +1,10 @@
-import { Hono } from 'hono';
+import { Hono, type MiddlewareHandler } from 'hono';
 import { zValidator } from '../../lib/validation';
 import { z } from 'zod';
 import { and, eq, getTableColumns } from 'drizzle-orm';
-import { db, runOutsideDbContext, withDbTransaction, withSystemDbAccessContext } from '../../db';
+import { db, runAfterDbContextCommit, runOutsideDbContext, withDbTransaction, withSystemDbAccessContext } from '../../db';
+// Type only: the registry itself is imported dynamically below.
+import type { CommandResultAfterCommit } from '../../services/commandResultHandlers';
 import { dbWriteExpectingRows } from '../../db/dbWriteExpectingRows';
 import { commandCasPriorStatusTags } from '../../services/commandCasDiagnostics';
 import { deviceCommands } from '../../db/schema';
@@ -10,6 +12,7 @@ import type { AgentAuthContext } from '../../middleware/agentAuth';
 import { writeAuditEvent } from '../../services/auditEvents';
 import {
   commandResultSchema,
+  MAX_AGENT_COMMAND_ID_LENGTH,
   securityCommandTypes,
   filesystemAnalysisCommandType,
   sensitiveDataCommandTypes,
@@ -27,6 +30,7 @@ import { ingestRestorePointOutcome } from '../../services/restorePointIngest';
 import { markCommandResultProcessingFailed } from '../../services/commandResultProcessingFailure';
 import { processCollectedAuditPolicyCommandResult } from '../../services/auditBaselineService';
 import { CommandTypes, queueCommandForExecution } from '../../services/commandQueue';
+import { isTenantInactiveRefusal } from '../../services/tenantWorkEligibility';
 import { claimPendingCommandsForDevice } from '../../services/commandDispatch';
 import { prepareClaimedCommandsForDelivery } from '../../services/commandDelivery';
 import { redactResultAgainstCommandSecrets } from '../../services/commandSecretRedaction';
@@ -95,12 +99,14 @@ const REGISTRY_DISPATCHED_COMMAND_TYPES = new Set([
   // Vendor updates (#11065): both transports reach the same handler.
   'oem_update_run',
   'oem_update_release',
+  'oem_observe',
   // Disk Cleanup v2 W04. Listed here because this route has NO inline block
   // for it — the handler is registry-only precisely so both transports run
   // exactly the same code.
   'system_cleanup_run',
   'file_delete',
   'network_discovery',
+  'network_discovery_guarded',
   'hyperv_backup',
   'mssql_backup',
   'snmp_poll',
@@ -207,7 +213,7 @@ function normalizeCriticalResultIfNeeded(
 
 const commandResultParamSchema = z.object({
   id: z.string().min(1),
-  commandId: z.string().min(1),
+  commandId: z.string().min(1).max(MAX_AGENT_COMMAND_ID_LENGTH),
 });
 
 commandsRoutes.get('/:id/commands', async (c) => {
@@ -249,6 +255,23 @@ commandsRoutes.get('/:id/commands', async (c) => {
   return c.json({ commands: deliverableCommands });
 });
 
+// Results for ids with no device_commands row (non-UUID: WebSocket-direct
+// commands such as Network Proxy `http-req-…`, which older agents also POST
+// here once per proxied request, #11464) are answered from the id alone,
+// BEFORE the body validator, so a no-op never pays for parsing a result body
+// of up to the route's size limit. A draining agent is refused for them (it may
+// only report persisted, allowlist-checkable commands; #2774 / #3986). No
+// database access happens on this path, which agentAuthMiddleware relies on
+// when it skips the request-long transaction for `http-req-…` results.
+const answerRowlessCommandResult: MiddlewareHandler = async (c, next) => {
+  const commandId = c.req.param('commandId') ?? '';
+  if (uuidRegex.test(commandId)) return next();
+  const agent = c.get('agent') as AgentAuthContext | undefined;
+  if (!agent?.deviceId) return c.json({ error: 'Agent context not found' }, 401);
+  if (agent.claimTypeAllowlist) return c.json({ error: 'drain_restricted' }, 403);
+  return c.json({ success: true });
+};
+
 // #2774 / #3986 — drain narrowing for the result endpoint below. This prose
 // lives ABOVE the route declaration on purpose: the site-scope route scanner
 // (apps/api/src/__tests__/helpers/routeScan.ts) reads a fixed
@@ -265,6 +288,7 @@ commandsRoutes.get('/:id/commands', async (c) => {
 commandsRoutes.post(
   '/:id/commands/:commandId/result',
   zValidator('param', commandResultParamSchema),
+  answerRowlessCommandResult,
   zValidator('json', commandResultSchema),
   async (c) => {
     const { id: agentId, commandId } = c.req.valid('param');
@@ -277,16 +301,8 @@ commandsRoutes.post(
 
     const deviceId = agent.deviceId;
 
+    // Non-UUID (rowless) ids were answered by answerRowlessCommandResult.
     const drainClaimAllowlist = agent.claimTypeAllowlist;
-    if (drainClaimAllowlist && !uuidRegex.test(commandId)) {
-      return c.json({ error: 'drain_restricted' }, 403);
-    }
-
-    // Commands dispatched directly over WebSocket can use non-UUID IDs and
-    // intentionally have no device_commands row.
-    if (!uuidRegex.test(commandId)) {
-      return c.json({ success: true });
-    }
 
     // Query device_commands OUTSIDE the agentAuth transaction.
     // device_commands has no RLS; querying via the pool (auto-commit)
@@ -538,6 +554,8 @@ commandsRoutes.post(
         ? commandPayload.drExecutionId
         : null;
     let pamAcknowledgement: PamResultAcknowledgement | undefined;
+    // #12502: queue work a handler owes once the request transaction commits.
+    let afterCommit: CommandResultAfterCommit | undefined;
 
     let finalized: 'stale' | 'queue_ack' | 'rejected' | 'recorded';
     try {
@@ -653,6 +671,7 @@ commandsRoutes.post(
             status: normalizedData.status,
             stdout,
             error: normalizedData.error,
+            errorCode: normalizedData.errorCode,
           });
         }
 
@@ -723,6 +742,7 @@ commandsRoutes.post(
               resolvedDeviceId: command.deviceId,
               stdout,
             });
+            if (outcome && outcome.kind === 'afterCommit') afterCommit = outcome;
             if (PAM_COMMAND_TYPES.has(command.type)) {
               if (!outcome || outcome.kind !== 'pam') {
                 throw new Error(`PAM result handler returned no acknowledgement for ${command.type}`);
@@ -777,6 +797,12 @@ commandsRoutes.post(
     }
     if (finalized === 'queue_ack') return c.json({ success: true });
 
+    // #12502: registered only now that the savepoint returned 'recorded' (a work item registered inside a
+    // savepoint that rolls back would still run when the request commits). It starts after the request
+    // transaction commits, so a lock the handler took is released before its queue I/O, and it is dropped if
+    // the request rolls back. The agent's answer does not wait for it; a failure is recorded on the job.
+    if (afterCommit) runAfterDbContextCommit(afterCommit.label, afterCommit.run);
+
     // #4757 W06: terminalise the restore-point ledger only after the CAS won
     // (a losing duplicate returned 'stale' above), outside the savepoint so a
     // ledger failure can never roll the result back, and before the
@@ -829,7 +855,10 @@ commandsRoutes.post(
             )
           )
         );
-        if (!collectResult.command) {
+        if (!collectResult.command && isTenantInactiveRefusal(collectResult)) {
+          // Expected while the device's organization or partner is not active.
+          console.debug(`[agents] post-apply audit policy collection not queued for ${commandId}: tenant not active`);
+        } else if (!collectResult.command) {
           const errMsg = `failed to enqueue post-apply audit policy collection for ${commandId}: ${collectResult.error ?? 'unknown error'}`;
           console.error(`[agents] ${errMsg}`);
           captureException(new Error(errMsg));

@@ -4,8 +4,8 @@ import { readFileSync } from 'node:fs';
 import { dirname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { TimingLogError, buildTable, parseJobLog, refresh, shardOverhead, serializeTable, writeTable } from './test-timings.mjs';
-import { loadTimings } from './shard-partition.mjs';
+import { TimingLogError, WARN_BELOW, buildTable, coverageOf, parseJobLog, refresh, shardOverhead, serializeTable, writeTable } from './test-timings.mjs';
+import { STALE_BELOW, TIMINGS_PATH, integrationTestFiles, loadTimings } from './shard-partition.mjs';
 
 const REPO_ROOT = normalize(join(dirname(fileURLToPath(import.meta.url)), '../..'));
 const FIXTURES = join(REPO_ROOT, '.github/scripts/fixtures/test-timings');
@@ -51,6 +51,27 @@ test('reads only the sharded integration step of a job with several vitest steps
   });
   const noStep = shard1Log.replace(/test:integration --shard=/g, 'test:integration --other=');
   assert.throws(() => parseJobLog(noStep), e => e instanceof TimingLogError && /no `test:integration --shard` step/.test(e.message));
+});
+
+const pairedLog = readFileSync(join(FIXTURES, 'paired-job-log.txt'), 'utf8');
+
+test('refresh reads both replay clocks and excludes live lines and follow-up steps', () => {
+  const files = { 'apps/api/src/a.test.ts': 8, 'apps/api/src/b.test.ts': 8, 'apps/api/src/c.test.ts': 9, 'apps/api/src/d.test.ts': 15 };
+  assert.deepEqual(parseJobLog(pairedLog), { count: 4, files });
+  const runs = [{ id: 10, createdAt: '2026-12-08T12:00:00Z', jobs: [{ ...job(1, true), name: 'Integration Tests (shard 1/1)' }] }];
+  const table = refresh({ gh: fakeGh({ runs, logs: { 1: pairedLog } }).gh, repo: 'o/r', runIds: [10], present: new Set(Object.keys(files)), log: () => {} });
+  assert.deepEqual(table.files, files);
+  const lines = writeTable(table, { present: Object.keys(files), out: 'unused', write() {} });
+  assert.match(lines.join('\n'), /projected 32-shard/);
+});
+
+test('a missing, retried, overlapping or misassigned process rejects the pair', () => {
+  assert.throws(() => parseJobLog(pairedLog.replace('integration-process-end integration-1-b', 'truncated')), /two complete/);
+  assert.throws(() => parseJobLog(pairedLog.replace('src/d.test.ts', 'src/b.test.ts')), /reported twice/);
+  assert.throws(() => parseJobLog(pairedLog.replace('shard=2/32', 'shard=4/32')), /consecutive odd\/even/);
+  assert.throws(() => parseJobLog(pairedLog, { jobIndex: 2 }), /for this job/);
+  const retried = pairedLog.replace(/^(.*Test Files  2 passed.*)$/m, '$1\n$1');
+  assert.throws(() => parseJobLog(retried), /2 vitest summaries/);
 });
 
 test('stdout and slow-test lines that name a file are not file results', () => {
@@ -107,7 +128,7 @@ const job = (shard, extra) => ({
 });
 
 test('shard overhead is the steps only that shard runs', () => {
-  assert.deepEqual(shardOverhead([job(1, true), job(2, false), job(3, false)]), { 1: 42 });
+  assert.deepEqual(shardOverhead([job(1, true), job(2, false), job(3, false)]), { 1: 42, 2: 42 });
   assert.deepEqual(shardOverhead([job(1, false), job(2, false), job(3, false)]), {});
 });
 
@@ -176,7 +197,7 @@ test('refresh: picks fully-green runs, skips a run missing shards, builds the ta
   const table = refresh({ gh, repo: 'o/r', runs: 2, present, log: m => messages.push(m) });
   assert.deepEqual(table.runs, [10, 20]);
   assert.deepEqual(table.files, REAL);
-  assert.deepEqual(table.overhead, { 1: 42 });
+  assert.deepEqual(table.overhead, { 1: 42, 2: 42 });
   assert.ok(calls[0].startsWith('run list -R o/r --workflow CI --event merge_group --status success'), calls[0]);
   assert.match(messages.join('\n'), /run 30: skipped, integration shards 1,2 of 3/);
 });
@@ -227,9 +248,53 @@ test('refresh: an explicit run without every shard green is an error', () => {
     e => e instanceof TimingLogError && /run 10/.test(e.message));
 });
 
+test('coverageOf counts the integration files that have a recorded timing', () => {
+  const present = ['a.test.ts', 'b.test.ts', 'c.test.ts', 'd.test.ts'];
+  const text = JSON.stringify({ schema: 1, generated: '2026-11-01T00:00:00Z', runs: [3, 1], files: { 'a.test.ts': 1, 'b.test.ts': 2, 'gone.test.ts': 3 }, overhead: {} });
+  const c = coverageOf(text, present);
+  assert.equal(c.known, 2);
+  assert.equal(c.total, 4);
+  assert.equal(c.ratio, 0.5);
+  assert.deepEqual(c.missing, ['c.test.ts', 'd.test.ts']);
+  assert.deepEqual(c.runs, [3, 1]);
+  assert.equal(c.generated, '2026-11-01T00:00:00Z');
+  assert.equal(c.staleBelow, STALE_BELOW);
+  assert.equal(c.warnBelow, WARN_BELOW);
+  assert.equal(coverageOf('not json', present), null);
+});
+
+test('the early-warning line sits between the 90% check and 95%', () => {
+  assert.ok(WARN_BELOW > STALE_BELOW && WARN_BELOW <= 0.95, `WARN_BELOW=${WARN_BELOW}`);
+});
+
+test('the committed table is measurable with the same function the writer checks', () => {
+  const present = integrationTestFiles(REPO_ROOT);
+  const c = coverageOf(readFileSync(join(REPO_ROOT, TIMINGS_PATH), 'utf8'), present);
+  assert.equal(c.total, present.length);
+  assert.equal(c.known + c.missing.length, c.total);
+});
+
+test('weekly report workflow is read-only, fork-guarded and never writes', () => {
+  const wf = readFileSync(join(REPO_ROOT, '.github/workflows/integration-timings-report.yml'), 'utf8');
+  assert.match(wf, /^on:\n  schedule:\n    - cron: '[^']+'\n  workflow_dispatch:/m);
+  assert.match(wf, /^permissions:\n  contents: read\n  actions: read\n(?!\s+\S+: )/m);
+  assert.match(wf, /github\.repository == 'LanternOps\/breeze'/);
+  assert.match(wf, /timeout-minutes: \d+/);
+  assert.match(wf, /persist-credentials: false/);
+  assert.match(wf, /test-timings\.mjs coverage/);
+  assert.match(wf, /test-timings\.mjs refresh/);
+  assert.match(wf, /GITHUB_STEP_SUMMARY/);
+  assert.match(wf, /actions\/upload-artifact@[0-9a-f]{40}/);
+  // The maintainer's `git commit` is printed into the summary by an echo; nothing else may write.
+  const executed = wf.split('\n').filter(l => !/^\s*echo\b/.test(l)).join('\n');
+  assert.doesNotMatch(executed, /git (push|commit|add)|gh pr (create|merge)|gh api -X (POST|PUT|PATCH|DELETE)/);
+  assert.doesNotMatch(wf, /contents: write|pull-requests: write|git push/);
+  for (const m of wf.matchAll(/uses: (\S+)@(\S+)/g)) assert.match(m[2], /^[0-9a-f]{40}$/, `${m[1]} is not SHA-pinned`);
+});
+
 test('lint runs this suite', () => {
   const ci = readFileSync(join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');
   const lint = ci.match(/^  lint:\n([\s\S]*?)(?=^  [a-z][\w-]*:\n)/m)?.[1];
   assert.ok(lint, 'lint job not found');
-  assert.match(lint, /^        run: node --test \.github\/scripts\/test-timings\.test\.mjs$/m);
+  assert.match(lint, /^        run: node --test --test-timeout=\d+ \.github\/scripts\/test-timings\.test\.mjs$/m);
 });

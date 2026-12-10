@@ -10,7 +10,8 @@
  *      top of platform-admin + MFA; pasting the wrong UUID is the
  *      single most-likely operator mistake.
  *   2. Lookup the org so we can surface name/partner in the audit.
- *   3. Enqueue a BullMQ job to perform the cascade (see
+ *   3. Record the request (`org_job_requests`, services/orgJobRequests.ts)
+ *      and enqueue a BullMQ job naming it to perform the cascade (see
  *      `apps/api/src/jobs/tenantErasure.ts`). Returns 202 immediately;
  *      the cascade walks ~170 tables and can run for minutes on a
  *      large tenant.
@@ -23,10 +24,11 @@ import { Hono } from 'hono';
 import { zValidator } from '../../lib/validation';
 import { z } from 'zod';
 import { eq } from 'drizzle-orm';
-import { db, withSystemDbAccessContext } from '../../db';
+import { db, runOutsideDbContext, withSystemDbAccessContext } from '../../db';
 import { organizations } from '../../db/schema';
 import { requireMfa } from '../../middleware/auth';
 import { enqueueTenantErasure } from '../../jobs/tenantErasure';
+import { createOrgJobRequest } from '../../services/orgJobRequests';
 import { createAuditLog } from '../../services/auditService';
 import { getTrustedClientIpOrUndefined } from '../../services/clientIp';
 import {
@@ -64,7 +66,7 @@ tenantErasureRoutes.post(
     // Lookup the org under system scope so we can capture its name in
     // the audit details (the cascade itself drops the org so name
     // would be unrecoverable downstream).
-    const org = await withSystemDbAccessContext(async () => {
+    const org = await runOutsideDbContext(() => withSystemDbAccessContext(async () => {
       const rows = await db
         .select({
           id: organizations.id,
@@ -75,13 +77,17 @@ tenantErasureRoutes.post(
         .where(eq(organizations.id, orgId))
         .limit(1);
       return rows[0] ?? null;
-    });
+    }, 'admin.tenantErasure.orgLookup'));
 
     if (!org) {
       return c.json({ error: 'org not found' }, 404);
     }
 
-    if (await hasUnresolvedNetworkIsolations(orgId)) {
+    // The precondition checks below open their own system contexts. Run each
+    // outside the request context so they see this org's rows: nested in a
+    // partner-scoped request context they would see nothing for another
+    // partner's org and let the erasure through (#12299).
+    if (await runOutsideDbContext(() => hasUnresolvedNetworkIsolations(orgId))) {
       await createAuditLog({
         orgId: null, actorType: 'user', actorId: auth.user.id, actorEmail: auth.user.email,
         action: 'tenant.erasure.refused_isolation', resourceType: 'organization', resourceId: orgId,
@@ -96,7 +102,7 @@ tenantErasureRoutes.post(
     // (which re-checks this itself, see cascadeDeleteOrg) skips silently.
     // This is a convenience check, not the enforcement point — the worker's
     // own check is what actually protects every erasure entry point.
-    if (await hasActiveBackupLegalHold(orgId)) {
+    if (await runOutsideDbContext(() => hasActiveBackupLegalHold(orgId))) {
       await createAuditLog({
         orgId: null,
         actorType: 'user',
@@ -123,10 +129,26 @@ tenantErasureRoutes.post(
     // PAM evidence and its organizations row until the hold is released.
     // Recorded here so the admin's request shows what was deferred, and
     // returned so the caller is not told the org is gone.
-    const evidenceHold = await withSystemDbAccessContext(() => findEvidenceHold(orgId));
+    const evidenceHold = await runOutsideDbContext(() =>
+      withSystemDbAccessContext(() => findEvidenceHold(orgId), 'admin.tenantErasure.evidenceHold'));
+
+    // Every check above passed: record the request, then hand the job only
+    // its id. The worker claims this row (single use, unexpired, this org)
+    // and takes the requester from it; it cannot re-derive the second factor
+    // or the typed confirmation, so this row is where they are recorded.
+    // Committed in its own transaction before the enqueue, so the worker can
+    // never pick up the job ahead of the row.
+    const request = await createOrgJobRequest({
+      kind: 'tenant_erasure',
+      subjectOrgId: orgId,
+      requestedBy: auth.user.id,
+      basis: 'platform_admin',
+      confirmation: confirmEmail.trim().toLowerCase(),
+    });
 
     const enqueued = await enqueueTenantErasure({
       orgId,
+      requestId: request.id,
       performedBy: auth.user.id,
       performedByEmail: auth.user.email,
       source: 'platform_admin',

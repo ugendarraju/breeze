@@ -26,6 +26,7 @@ import {
   type M365ConsentSessionProfile,
   type VerifiedConsentIdentity,
 } from './consentSessionService';
+import { consentInitiatorHoldsAuthorityInTransaction } from './consentInitiatorAuthority';
 import {
   buildMicrosoftIdentityAuthorizationUrl,
   buildMicrosoftTenantAdminConsentUrl,
@@ -75,6 +76,7 @@ export type M365ConnectionSnapshot<P extends M365ConnectionProfile = M365Connect
   | 'observedGrants'
   | 'consentAttemptId'
   | 'grantsVerifiedAt'
+  | 'grantReconciliationMode'
   | 'displayName'
   | 'status'
   | 'lastVerifiedAt'
@@ -131,17 +133,23 @@ export type ConnectionLifecycleErrorCode =
   | 'stale_attempt'
   | 'tenant_already_bound'
   | 'tenant_mismatch'
-  | 'manifest_current';
+  | 'manifest_current'
+  /** The user who started consent no longer holds the authority to finish it. */
+  | 'initiator_not_authorized';
 
 export class ConnectionLifecycleError extends Error {
-  constructor(readonly code: ConnectionLifecycleErrorCode) {
+  constructor(
+    readonly code: ConnectionLifecycleErrorCode,
+    /** The Breeze user the refused step acted as, when one is known (audit attribution). */
+    readonly actorId?: string,
+  ) {
     super(code);
     this.name = 'ConnectionLifecycleError';
   }
 }
 
-function lifecycleError(code: ConnectionLifecycleErrorCode): ConnectionLifecycleError {
-  return new ConnectionLifecycleError(code);
+function lifecycleError(code: ConnectionLifecycleErrorCode, actorId?: string): ConnectionLifecycleError {
+  return new ConnectionLifecycleError(code, actorId);
 }
 
 function requiredGrants(
@@ -331,6 +339,12 @@ export interface StartedConsentFinalization<P extends M365ConnectionProfile = M3
 export interface ConsentFinalization {
   verifiedTenantId: string;
   result: RetestResult;
+  /**
+   * The user who started consent. Re-checked inside the binding transaction:
+   * the application proof runs remotely between beginConsentFinalization and
+   * the bind, and authority can be withdrawn in between.
+   */
+  actorId: string;
 }
 
 /** One connection still on an older permission manifest (partner re-consent view). */
@@ -442,6 +456,7 @@ export function createConnectionService<
       observedGrants: row.observedGrants,
       consentAttemptId: row.consentAttemptId,
       grantsVerifiedAt: row.grantsVerifiedAt,
+      grantReconciliationMode: row.grantReconciliationMode,
       displayName: row.displayName,
       status: row.status,
       lastVerifiedAt: row.lastVerifiedAt,
@@ -495,7 +510,7 @@ export function createConnectionService<
    */
   function retestPromotesManifest(result: Extract<RetestResult, { success: true }>): boolean {
     if (!deps.retestPromotesManifestOnlyWhenSatisfied) return true;
-    if (result.grantReconciliation !== 'complete') return false;
+    if (!isUsableObservation(result)) return false;
     if (result.manifestVersion !== deps.manifest.version) return false;
     return deriveGrantHealth({
       status: 'active',
@@ -504,6 +519,21 @@ export function createConnectionService<
       grantsVerifiedAt: new Date(result.grantsVerifiedAt),
       lastErrorCode: null,
     }, deps.manifest).missingGrants.length === 0;
+  }
+
+  /**
+   * Whether a verified result carries a grant observation this profile may
+   * store (#12085). `graph_token_only` is the Admin actions executor's
+   * fallback when the tenant denies the appRoleAssignments read; Read holds
+   * Application.Read.All and only ever reads the exact inventory, so that
+   * mode from any other profile's executor is refused and handled exactly
+   * like an unavailable reconciliation (fail-closed).
+   */
+  function isUsableObservation(
+    result: Extract<RetestResult, { success: true }>,
+  ): result is Extract<RetestResult, { success: true; grantReconciliation: 'complete' }> {
+    if (result.grantReconciliation !== 'complete') return false;
+    return result.grantReconciliationMode !== 'graph_token_only' || profile === 'customer-graph-actions';
   }
 
   async function distinguishTenantConflict(
@@ -773,6 +803,19 @@ export function createConnectionService<
     return EXECUTABLE_STATUSES.includes(status as typeof EXECUTABLE_STATUSES[number]);
   }
 
+  /**
+   * The consent callbacks carry no Breeze session: they act as the user
+   * recorded when consent started. Re-check that user live (active, still a
+   * member with organizations:write and org-wide reach) before minting the
+   * next phase or starting finalization. Runs in the caller's system
+   * transaction.
+   */
+  async function requireInitiatorAuthority(userId: string, orgId: string): Promise<void> {
+    if (!(await consentInitiatorHoldsAuthorityInTransaction({ userId, orgId }))) {
+      throw lifecycleError('initiator_not_authorized', userId);
+    }
+  }
+
   /** The status an attempt must hold while its consent flow is in flight. */
   function inFlightStatusAllowed(status: M365ConnectionStatus, purpose: M365ConsentPurpose): boolean {
     return purpose === 'upgrade' ? isExecutable(status) : status === 'pending-consent';
@@ -813,6 +856,7 @@ export function createConnectionService<
       } else if (locked.tenantId && locked.tenantId !== input.verified.tenantId) {
         throw lifecycleError('tenant_mismatch');
       }
+      await requireInitiatorAuthority(input.actorId, locked.orgId);
 
       const created = await insertVerifiedConsentSessionInTransaction({
         connectionId: locked.id,
@@ -988,6 +1032,9 @@ export function createConnectionService<
       // The consumed row is the authority on which flow this is; the
       // callback's non-consuming lookup only routed us here.
       if (!inFlightStatusAllowed(input.attempt.status, purpose)) throw lifecycleError('stale_attempt');
+      // Both a first-time consent and an upgrade finish as the session's
+      // user; the throw rolls the consume back with everything else.
+      await requireInitiatorAuthority(session.userId, input.attempt.orgId);
 
       if (purpose === 'upgrade') {
         const rows = await db.select().from(m365Connections)
@@ -1073,6 +1120,9 @@ export function createConnectionService<
         }).where(attemptPredicate(input)).returning());
       }
 
+      // The throw rolls back with the transaction, so nothing is bound.
+      await requireInitiatorAuthority(finalization.actorId, input.orgId);
+
       const verifiedAt = new Date(result.verifiedAt);
       const common = {
         tenantId: verifiedTenantId,
@@ -1083,7 +1133,7 @@ export function createConnectionService<
         revokedAt: null,
         updatedAt: new Date(),
       };
-      const set = result.grantReconciliation === 'complete'
+      const set = isUsableObservation(result)
         ? (() => {
             const grantsVerifiedAt = new Date(result.grantsVerifiedAt);
             const state = resultState('active', result.manifestVersion, result.observedGrants, grantsVerifiedAt);
@@ -1091,6 +1141,7 @@ export function createConnectionService<
               ...common,
               observedGrants: result.observedGrants,
               grantsVerifiedAt,
+              grantReconciliationMode: result.grantReconciliationMode ?? 'exact',
               status: state.status,
               lastErrorCode: state.errorCode,
             };
@@ -1151,9 +1202,12 @@ export function createConnectionService<
       if (verifiedTenantId !== current.tenantId || result.tenantId !== current.tenantId) {
         return { connection: current, failureCode: 'tenant_mismatch' };
       }
-      if (result.grantReconciliation !== 'complete') {
+      if (!isUsableObservation(result)) {
         return { connection: current, failureCode: 'grant_reconciliation_unavailable' };
       }
+      // Under the row lock, before the only write: the throw leaves the live
+      // connection exactly as it was.
+      await requireInitiatorAuthority(finalization.actorId, input.orgId);
 
       const verifiedAt = new Date(result.verifiedAt);
       const grantsVerifiedAt = new Date(result.grantsVerifiedAt);
@@ -1177,6 +1231,7 @@ export function createConnectionService<
             displayName: result.organizationDisplayName,
             observedGrants: result.observedGrants,
             grantsVerifiedAt,
+            grantReconciliationMode: result.grantReconciliationMode ?? 'exact',
             lastVerifiedAt: verifiedAt,
             permissionManifestVersion: deps.manifest.version,
             consentGeneration: sql`${m365Connections.consentGeneration} + 1`,
@@ -1188,6 +1243,7 @@ export function createConnectionService<
             displayName: result.organizationDisplayName,
             observedGrants: result.observedGrants,
             grantsVerifiedAt,
+            grantReconciliationMode: result.grantReconciliationMode ?? 'exact',
             lastVerifiedAt: verifiedAt,
             lastErrorCode: 'grant_missing',
             updatedAt: new Date(),
@@ -1280,7 +1336,7 @@ export function createConnectionService<
         lastVerifiedAt: verifiedAt,
         updatedAt: new Date(),
       };
-      const set = result.grantReconciliation === 'complete'
+      const set = isUsableObservation(result)
         ? (() => {
             const grantsVerifiedAt = new Date(result.grantsVerifiedAt);
             const state = keepsStaleManifest
@@ -1290,6 +1346,7 @@ export function createConnectionService<
               ...common,
               observedGrants: result.observedGrants,
               grantsVerifiedAt,
+              grantReconciliationMode: result.grantReconciliationMode ?? 'exact',
               status: state.status,
               lastErrorCode: state.errorCode,
             };
@@ -1371,6 +1428,7 @@ export function createConnectionService<
         permissionManifestVersion: current.permissionManifestVersion,
         observedGrants: [],
         grantsVerifiedAt: null,
+        grantReconciliationMode: null,
         lastVerifiedAt: null,
         consentedAt: null,
         expiresAt: null,

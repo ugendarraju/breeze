@@ -497,6 +497,8 @@
       "confirm": "Çıkar"
     },
     "runScript": "Komut Dosyasını Çalıştır",
+    "runScriptQueuedLabel": "Çevrimiçi olunca komut dosyasını çalıştır",
+    "runScriptQueuedHint": "{{reason}}. Komut dosyası kuyruğa alınır ve cihaz bir sonraki bağlantısında çalışır.",
     "remoteTools": "Uzaktan Araçlar",
     "reRunAgentInventoryCollectorsSo": "Envanteri şimdi topla",
     "refresh": "Yenile",
@@ -519,7 +521,7 @@
     "sendAWakeOnLanPacket": "Cihazın LAN'ındaki çevrimiçi eş aracı aracılığıyla LAN'da Uyandırma paketi gönderin",
     "power": "Güç",
     "shutdown": "Kapatma",
-    "deviceSettings": "Cihaz Ayarları",
+    "editDetails": "Ayrıntıları düzenle",
     "installHomebrew": "Homebrew'u yükle",
     "restartAgent": "Ajanı yeniden başlat",
     "runVendorUpdates": "Üretici güncellemelerini çalıştır",
@@ -557,7 +559,8 @@
       "automation": "Otomasyon",
       "ticket": "Destek talebi",
       "anomaly": "Anormallik",
-      "api": "API çağrısı"
+      "api": "API çağrısı",
+      "wisp_assessment": "Wisp kontrolü"
     }
   },
   "deviceAlertHistory": {
@@ -719,7 +722,7 @@
     "remoteTerminal": "Uzak Terminal",
     "runScript": "Komut Dosyasını Çalıştır",
     "reboot": "Yeniden başlat",
-    "settings": "Ayarlar",
+    "editDetails": "Ayrıntıları düzenle",
     "restore": "Geri Yükle",
     "decommission": "Çıkar",
     "permanentlyDelete": "Kalıcı Olarak Sil",
@@ -880,11 +883,14 @@
     "noComplianceResultsReportedAssignA": "Uyumluluk sonucu bildirilmedi. Bu cihaza uyumluluk kurallarını içeren bir Yapılandırma Politikası atayın veya bir sonraki değerlendirmeyi bekleyin.",
     "text": "—",
     "s": "s",
-    "assignPolicy": "Bir yapılandırma ilkesi atayın"
+    "assignPolicy": "Bir yapılandırma ilkesi atayın",
+    "notCollectedProbeLimit": "Toplanmadı (yoklama sınırı)",
+    "notCollectedProbeLimitHint": "Bu kuruluşun uyumluluk yoklama listesi dolu, bu nedenle buradaki en az bir denetim toplanmıyor. Listede yer açılana kadar değerlendirilmez, uyarı oluşturmaz ve düzeltilmez."
   },
   "deviceDetailPage": {
     "movedToOrg": "{{hostname}} {{orgName}} kuruluşuna taşındı",
     "failedToFetchDevice": "Cihaz getirilemedi",
+    "refreshAfterEditFailed": "Kaydedildi, ancak bu sayfa yenilenemedi. Değişikliği her yerde görmek için sayfayı yeniden yükleyin.",
     "online": "çevrimiçi",
     "offline": "çevrimdışı",
     "rebootToSafeMode": "Güvenli Modda Yeniden Başlat",
@@ -1010,6 +1016,7 @@
     "endpointProtectionEdr": "Uç Nokta Koruması (EDR)",
     "isolateDevice": "Cihazı izole edin",
     "removeIsolation": "İzolasyonu kaldır",
+    "s1StatusUnknown": "Bu cihaz için SentinelOne izolasyonu kontrol edilemedi",
     "sentineloneThreats": "SentinelOne Tehditleri",
     "loading": "Yükleniyor…",
     "noSentineloneThreatsForThisDevice": "Bu cihaz için SentinelOne tehdidi yok.",
@@ -1027,7 +1034,9 @@
     "cancel": "İptal",
     "isolate": "İzole",
     "managedSecurityAgents": "Yönetilen güvenlik aracıları",
-    "since": "{{date}} tarihinden beri"
+    "since": "{{date}} tarihinden beri",
+    "isolationRequested": "Yalıtım istendi",
+    "isolationRemovalRequested": "Yalıtımın kaldırılması istendi"
   },
   "deviceEffectiveConfigTab": {
     "loadingEffectiveConfiguration": "Etkili yapılandırma yükleniyor...",
@@ -1048,13 +1057,12 @@
     "linkedPolicy": "Bağlantılı politika:",
     "notEnforced": "Zorunlu değil",
     "usingBreezeDefaults": "— Breeze Varsayılanlarını kullanarak",
-    "inheritanceChain": "Miras Zinciri",
-    "policiesAreResolvedUsingClosestWins": "Politikalar, en yakın kazanç önceliği kullanılarak çözümlenir. Daha spesifik atamalar (cihaz düzeyi), daha geniş atamaları (organizasyon düzeyi) geçersiz kılar.",
+    "inheritanceChain": "Öncelik sırası",
     "priority": "Öncelik",
     "level": "Seviye",
     "policy2": "Politika",
     "features": "Özellikler",
-    "inheritedFrom": "Şuradan devralındı: {{name}}",
+    "inheritedFrom": "Dayandığı politika: {{name}}",
     "patchApproval": {
       "label": "onay",
       "byRing": "bağlı güncelleme halkası tarafından belirlenir",
@@ -1064,8 +1072,67 @@
       "extraDestinations": "Yalıtım sırasındaki ek hedefler",
       "invalid": "Bu ilkenin sınırlama ayarları geçerli değil, bu nedenle yalıtımda ek hedef olmadan sabit varsayılanlar kullanılır."
     },
-    "chainResolutionRule": "Önce seviye belirler: Cihaz, Cihaz Grubunu geçer; ardından Site, Kuruluş ve İş Ortağı gelir. Öncelik (düşük sayı kazanır) yalnızca aynı seviyedeki politikalar arasında karar verir. Üstü çizili özellikler daha yakın bir politika tarafından geçersiz kılınmıştır.",
-    "featureOverriddenBy": "{{policy}} tarafından geçersiz kılındı"
+    "featureOverriddenBy": "{{policy}} tarafından geçersiz kılındı",
+    "viaLevel": "{{level}} düzeyinden",
+    "managedByYourMsp": "MSP'niz tarafından yönetiliyor",
+    "precedenceLegend": "Özellik başına en belirgin olan kazanır: Cihaz › Cihaz grubu › Site › Kuruluş › Tüm kuruluşlar. Daha yakın bir politika özelliğin tamamının yerini alır; birleştirme yapılmaz.",
+    "lostClause": "{{features}} için {{winner}} tarafından değiştirildi: {{reason}}.",
+    "lostReasons": {
+      "more_specific_level": "daha belirgin bir düzeyde ayarlanmış",
+      "lower_priority_number": "aynı düzey, daha düşük öncelik numarası",
+      "assigned_earlier": "aynı düzey ve öncelik, daha önce atanmış"
+    },
+    "restriction": {
+      "restrictedBy": "{{feature}} şu ilkeyle kısıtlanıyor:",
+      "throughGroup": "\"{{group}}\" grubu üzerinden.",
+      "explain": "Grup, cihazın kendi bildirdiği bilgilere göre eşleşir; bu yüzden bu ilke ayarları yalnızca daha sıkı yapabilir. Cihaz her ayarın daha sıkı değerini alır:",
+      "promptUnreadable": "Oturum istemi ayarları okunamadı; ilke yeniden kaydedilene kadar uzak oturumlar başlamaz.",
+      "restrictionUnreadable": "Kısıtlayan ilkenin ayarları okunamadı; cihaz yalıtılmışken ek hedef almaz.",
+      "remoteRestrictionUnreadable": "Kısıtlayan ilkenin ayarları okunamadı; ilke yeniden kaydedilene kadar bu cihazda tüm uzak erişim özellikleri kapalıdır.",
+      "value": {
+        "minutes": "{{value}} dk",
+        "hours": "{{value}} sa",
+        "none": "Yok",
+        "never": "Hiçbir zaman"
+      },
+      "on": "Açık",
+      "off": "Kapalı",
+      "settings": {
+        "webrtcDesktop": "Uzak masaüstü",
+        "vncRelay": "VNC aktarımı",
+        "remoteTools": "Uzak araçlar",
+        "enableProxy": "Ağ proxy'si",
+        "clipboardHostToViewer": "Cihazdan pano",
+        "clipboardViewerToHost": "Cihaza pano",
+        "sessionPromptMode": "Oturum istemi",
+        "consentUnavailableBehavior": "Kimse yanıt vermezse",
+        "requireSignedReleaseToken": "İmzalı serbest bırakma belirteci gerekli",
+        "autoEnableProxy": "Keşfedilen cihazlar için proxy'yi otomatik etkinleştir",
+        "defaultAllowedPorts": "Varsayılan izin verilen bağlantı noktaları",
+        "maxConcurrentTunnels": "Maksimum eşzamanlı tünel",
+        "idleTimeoutMinutes": "Boşta kalma zaman aşımı",
+        "maxSessionDurationHours": "Maksimum oturum süresi",
+        "notifyOnSessionEnd": "Oturum sonu bildirimi",
+        "showActiveIndicator": "Aktif oturum göstergesi",
+        "technicianIdentityLevel": "Teknisyen kimliği",
+        "allowUserEndSession": "Kullanıcının oturumu sonlandırmasına izin ver",
+        "deadManMinutes": "Dead-man ile serbest bırakma"
+      },
+      "promptMode": {
+        "off": "Kapalı",
+        "notify": "Bildir",
+        "consent": "Onay iste"
+      },
+      "noAnswer": {
+        "block": "Oturumu engelle",
+        "proceed": "Oturumu başlat"
+      },
+      "identity": {
+        "name_email": "Ad ve e-posta",
+        "name": "Yalnızca ad",
+        "generic": "Genel"
+      }
+    }
   },
   "deviceEventLogViewer": {
     "failedToFetchActivities": "Etkinlikler getirilemedi",
@@ -1263,7 +1330,8 @@
     },
     "previewSummary": "{{count}} aday · {{size}} geri kazanılabilir",
     "historyReclaimable": "{{size}} geri kazanılabilir",
-    "filesystemScanFinished": "Dosya sistemi taraması tamamlandı"
+    "filesystemScanFinished": "Dosya sistemi taraması tamamlandı",
+    "storageHistoryLink": "Depolama geçmişi"
   },
   "deviceFilterToolbar": {
     "searchDevices": "Cihazları arayın",
@@ -1381,7 +1449,10 @@
     "noGroupsMatchFilter": "Bu filtreyle eşleşen grup yok.",
     "managedByPartner": "Hizmet sağlayıcınız tarafından yönetilir. Üyelik kuralları gösterilmez; kuruluşunuzun cihazlarını görürsünüz.",
     "partnerDynamicType": "Dinamik · Tüm kuruluşlar",
-    "partnerDeleteWarning": "Bu işlem grubu tüm kuruluşlardan kaldırır ve ilke atamalarını siler."
+    "partnerDeleteWarning": "Bu işlem grubu tüm kuruluşlardan kaldırır ve ilke atamalarını siler.",
+    "policyRefusedForGroup": "Hiçbir şey uygulanmadı. {{group}}: {{reason}}",
+    "monitorThisGroup": "Bu grubu izle",
+    "moreActionsFor": "{{name}} için diğer işlemler"
   },
   "deviceHardwareInventory": {
     "failedToFetchHardwareInventory": "Donanım envanteri getirilemedi",
@@ -1424,11 +1495,14 @@
     "partNumber": "Parça Numarası",
     "serialNumber": "Seri No",
     "emptySlot": "Boş",
-    "ratedSpeed": "nominal {{speed}}"
+    "ratedSpeed": "nominal {{speed}}",
+    "storageHistoryLink": "Depolama geçmişi"
   },
   "deviceInfoTab": {
     "updateStuck": "{{target}} sürümüne ajan güncellemesi takılmış görünüyor: {{since}} tarihinden bu yana {{attempts}} deneme yapıldı ve cihaz hâlâ eski sürümünde. Güncelleyici her heartbeat'te yeniden deniyor; ajan günlüklerini veya hiç günlük göndermiyorsa cihazın kendisini kontrol edin.",
     "updateOfferWithheld": "Bu cihaz için güncelleme teklifleri durduruldu ({{since}} tarihinden beri): aracı sürümünün bu sunucunun sunduğu sürümü kabul ettiği doğrulanamıyor, bu nedenle mevcut sürümünde kalıyor. Sunulan sürümün yükleyicisiyle veya sürümünü bildiren bir aracı sürümüyle kurtarın.",
+    "updateOfferWithheldOs": "Bu cihaz için aracı güncellemeleri beklemeye alındı ({{since}} tarihinden beri): macOS sürümü, geçerli aracı sürümünün gerektirdiği minimum sürümün altında olduğundan yüklü aracı sürümünde kalıyor. Aracı güncellemelerini sürdürmek için macOS'u yükseltin.",
+    "updateOfferWithheldOsUnknown": "Bu cihaz için aracı güncellemeleri beklemeye alındı ({{since}} tarihinden beri): macOS sürümü belirlenemedi ve geçerli aracı sürümü minimum bir macOS sürümü gerektiriyor; bu nedenle cihaz macOS sürümünü bildirene kadar yüklü aracı sürümünde kalıyor.",
     "helperInstallIssue": {
       "awaitingServerOffer": "Breeze Assist etkin ancak yüklü değil ({{since}} tarihinden beri): sunucu bu cihaza yüklenecek bir Breeze Assist sürümü sunmadı, bu nedenle yüklenmemiş olarak kalıyor. Bu cihazın platformu için yayımlanmış bir Breeze Assist derlemesi olup olmadığını kontrol edin.",
       "installAbandoned": "Breeze Assist etkin ancak yüklü değil ({{since}} tarihinden beri): sunulan sürümün yüklenmesi tekrar tekrar başarısız oldu, bu nedenle ajan yeniden denemeleri duraklattı. Birkaç saat sonra veya daha yeni bir sürüm sunulduğunda yeniden deneyecek; yükleme hatası ajan günlüğünde yer alıyor.",
@@ -1466,6 +1540,24 @@
         "locked": "başka bir kurulum zaten devam ediyordu",
         "unknown": "tanınmayan bir hata oluştu"
       }
+    },
+    "controlPlaneBlock": {
+      "title": "Bir ağ filtresi tarafından engellendi",
+      "titleUntrustedCertificate": "Sunucu sertifikasına güvenilmiyor",
+      "webFilter": "Bu cihazın ağındaki bir ağ güvenlik filtresi Breeze sunucusu yerine yanıt veriyor ({{locationHost}}). Bu genellikle internet sağlayıcısının modemindeki bir güvenlik özelliği, bir güvenlik duvarı web filtresi veya bir ağ oturum açma sayfasıdır.",
+      "captivePortal": "Bu cihazın ağı, bağlantıları bir oturum açma sayfasında (captive portal) tutuyor.",
+      "plaintextUnknown": "Bu cihazın ağındaki bir şey, Breeze bağlantısına TLS yerine şifrelenmemiş HTTP ile yanıt verdi.",
+      "untrustedCertificate": "Breeze sunucusuna yapılan bağlantı, bu cihazın güvenmediği bir sertifika sundu (veren: {{certIssuer}}). Bu genellikle bir güvenlik duvarı veya proxy tarafından yapılan TLS denetimi, kendi barındırılan bir sunucudaki bir sertifika sorunu ya da bu cihazdaki güncel olmayan güvenilir kök sertifika deposudur. Breeze bunu atlamaz.",
+      "viaEch": "Şu anda Encrypted Client Hello üzerinden erişilebilir.",
+      "cleared": "{{from}} ile {{to}} arasında engellendi.",
+      "lastKnown": "Son bildirim: {{time}}. Cihaz o zamandan beri bildirimde bulunmadı, bu nedenle bu artık geçerli olmayabilir.",
+      "howToFix": "Nasıl düzeltilir",
+      "noDetail": "ayrıntı yok"
+    },
+    "plaintextServerConnection": {
+      "title": "Aracı bağlantısı şifrelenmemiş",
+      "message": "Bu aracı, sunucuya düz http:// üzerinden (şifrelenmemiş bir WebSocket) bağlanıyor. Cihaz ile sunucu arasındaki ağ yolunda bulunan herkes, aracının kimlik bilgileri dahil trafiğini okuyabilir ve değiştirebilir. Aracının server_url değerini sunucunun https:// adresiyle değiştirin.",
+      "howToFix": "Nasıl düzeltilir"
     },
     "logShipping": {
       "label": "Günlük gönderimi",
@@ -1570,11 +1662,12 @@
     "vpnState": "Durum",
     "vpnConnected": "Bağlı",
     "vpnDisconnected": "Bağlantı kesildi",
+    "vpnClientRunning": "İstemci çalışıyor",
     "detectionSource": "Algılama Kaynağı",
     "agent": "Temsilci",
     "agentVersion": "Temsilci Sürümü",
     "watchdogVersion": "Watchdog Sürümü",
-    "helperVersion": "Yardımcı Sürümü",
+    "helperVersion": "Assist sürümü",
     "status": "Durum",
     "lastSeen": "Son Görülme",
     "enrolled": "Kayıtlı",
@@ -1600,7 +1693,21 @@
     "customFields": "Özel Alanlar",
     "text2": "*",
     "edit": "Düzenle",
-    "roleNotAssessed": "Rol henüz değerlendirilmedi"
+    "roleNotAssessed": "Rol henüz değerlendirilmedi",
+    "noTags": "Etiket yok",
+    "editTags": "Etiketleri düzenle",
+    "addTag": "Etiket ekle",
+    "removeTag": "{{tag}} etiketini kaldır",
+    "tagsSaved": "Etiketler kaydedildi",
+    "tagsSaveFailed": "Etiketler kaydedilemedi",
+    "purchaseDate": "Satın alma tarihi",
+    "editPurchaseDate": "Satın alma tarihini düzenle",
+    "purchaseDateNotSet": "Ayarlanmadı",
+    "purchaseDateFromVendor": "Üreticiden",
+    "purchaseDateSaved": "Satın alma tarihi kaydedildi",
+    "purchaseDateSaveFailed": "Satın alma tarihi kaydedilemedi",
+    "purchaseDateHelp": "Donanım Yaşam Döngüsü raporu tarafından değiştirme planlaması için kullanılır.",
+    "purchaseDateVendorHint": "Üreticinin sevkiyat tarihinden alındı. Geçersiz kılmak için bir tarih girin."
   },
   "deviceIpHistoryTab": {
     "true": "doğru",
@@ -1664,9 +1771,37 @@
     "thisDevice": "(bu cihaz)",
     "fillSuccess": "doldurma başarısı",
     "fillMutedForeground": "dolgu-sessiz-ön plan",
-    "online": "Çevrimiçi"
+    "online": "Çevrimiçi",
+    "addMember": {
+      "addGuest": "Konuk VM ekle",
+      "addProfile": "Önyükleme profili ekle",
+      "titleGuest": "Bu ana bilgisayara konuk VM ekle",
+      "titleProfile": "Bu makineye önyükleme profili ekle",
+      "descriptionGuest": "Bu kuruluşta henüz bağlı olmayan cihazları seçin. Her biri ana sunucunun altında konuk VM olur.",
+      "descriptionProfile": "Bu kuruluşta henüz bağlı olmayan cihazları seçin. Her biri bu makinenin başka bir önyükleme profili olur.",
+      "remaining_one": "{{count}} cihaz daha ekleyebilirsiniz.",
+      "remaining_other": "En fazla {{count}} cihaz daha ekleyebilirsiniz.",
+      "search": "Cihaz ara",
+      "loading": "Cihazlar yükleniyor…",
+      "loadFailed": "Cihazlar yüklenemedi.",
+      "empty": "Bu kuruluşta bağlı olmayan cihaz bulunamadı.",
+      "truncated": "İlk {{max}} sonuç gösteriliyor. Listeyi daraltmak için arama yapın.",
+      "cancel": "İptal",
+      "confirm_one": "{{count}} cihaz ekle",
+      "confirm_other": "{{count}} cihaz ekle",
+      "groupFull": "Bu grup zaten en fazla {{max}} cihaza sahip.",
+      "added_one": "Gruba {{count}} cihaz eklendi.",
+      "added_other": "Gruba {{count}} cihaz eklendi.",
+      "addFailed": "Bu gruba cihaz eklenemedi"
+    }
   },
   "deviceList": {
+    "diskUsage": "Disk kullanımı",
+    "diskUsageScope": "Gösterilecek diskler",
+    "allDisks": "Tüm diskler",
+    "osDiskOnly": "Yalnızca sistem diski",
+    "sortByDiskUsage": "Disk kullanımına göre sırala (gösterilen en yüksek kullanım)",
+    "osDiskUsageUnavailable": "Aracı henüz sistem diskini belirlemedi.",
     "selectedComposition": "{{agent}} ajanlı, {{network}} ağ",
     "agentOnlyBulkAction": "Yalnızca ajanlı cihazlar için geçerlidir",
     "eligibleOfSelected": "{{count}} / {{total}}",
@@ -1688,6 +1823,7 @@
       "lastSeen": "Son Görülme",
       "serial": "Seri No",
       "productSku": "Ürün Numarası",
+      "hardwareModel": "Model",
       "assetTag": "Varlık Etiketi",
       "location": "Konum",
       "source": "Kaynak"
@@ -1706,6 +1842,7 @@
       "lastSeen": "Son görülme zamanına göre sırala",
       "serial": "Seri numarasına göre sırala",
       "productSku": "Ürün numarasına göre sırala",
+      "hardwareModel": "Modele göre sırala",
       "assetTag": "Varlık etiketine göre sırala",
       "location": "Konuma göre sırala",
       "source": "Kaynağa göre sırala"
@@ -1777,6 +1914,7 @@
     "allVpn": "Tüm VPN'ler",
     "anyActiveVpn": "Herhangi bir etkin VPN",
     "vpnDisconnected": "bağlantı kesildi",
+    "vpnClientRunning": "istemci çalışıyor",
     "off": "kapalı",
     "on": "açık",
     "multiBootMachinesTuckExpectedOffline": "Çoklu önyüklemeli makineler: Beklenen çevrimdışı önyükleme profillerini, çevrimiçi kardeşlerinin altına ince şeritler halinde sıkıştırın. Kapalı = düz liste.",
@@ -1818,7 +1956,7 @@
     "reboot": "Yeniden Başlat",
     "sendAWakeOnLanPacket": "Cihazın LAN'ındaki çevrimiçi eş aracı aracılığıyla LAN'da Uyandırma paketi gönderin",
     "wake": "Uyan",
-    "settings": "Ayarlar",
+    "editDetails": "Ayrıntıları düzenle",
     "enterMaintenance": "Bakıma Girin",
     "exitMaintenance": "Bakımdan Çık",
     "restore": "Geri Yükle",
@@ -1853,6 +1991,8 @@
     "updateStuck": "Güncelleme takıldı",
     "updateStuckTooltip": "Bu cihaz bir saatten uzun süredir {{target}} sürümüne ajan güncellemesini tamamlayamadan yeniden deniyor.",
     "updateWithheldTooltip": "Sunucu, aracı sürümünün sunulan sürümü kabul ettiği doğrulanamadığı için bu cihaza güncelleme sunmuyor. Kurtarılana kadar mevcut sürümünde kalır.",
+    "updateWithheldTooltipOs": "Bu cihazın macOS sürümü, geçerli aracı sürümünün gerektirdiği minimum sürümün altında olduğu için güncellemeler beklemeye alındı.",
+    "updateWithheldTooltipOsUnknown": "Bu cihazın macOS sürümü belirlenemediği ve geçerli aracı sürümü minimum bir macOS sürümü gerektirdiği için güncellemeler beklemeye alındı.",
     "helperNotInstalled": "Yüklü değil",
     "helperUnavailable": "Assist kullanılamıyor",
     "helperInstallIssueTooltip": {
@@ -1863,6 +2003,9 @@
       "unmanagedInstall": "Breeze Assist, Breeze tarafından yüklenmedi ve dağıtım kapalı, bu nedenle ajan ona dokunmuyor.",
       "unknown": "Breeze Assist etkin ancak yüklü değil."
     },
+    "controlPlaneBlockBadge": "Ağ filtresi",
+    "controlPlaneBlockBadgeCertificate": "Sertifikaya güvenilmiyor",
+    "controlPlaneBlockLastKnownTooltip": "Son bildirim: {{time}}; cihaz o zamandan beri bildirimde bulunmadı.",
     "agentVersionRelation": {
       "equalTooltip": "Etkin sürümle eşleşiyor: {{version}}",
       "aheadTooltip": "{{version}} sabitlemesinin ilerisinde",
@@ -2121,6 +2264,7 @@
     "perUserBadge": "Kullanıcı başına",
     "perUserBadgeTitle": "Oturum açmış kullanıcının profilinde yüklü; henüz sistem bağlamından yamalanamaz",
     "perUserNotScanned": "Kullanıcı başına uygulamalar taranmadı (etkileşimli kullanıcı oturumu yok) — kullanıcı başına güncellemeler eksik olabilir.",
+    "thirdPartyScanFailed": "Üçüncü taraf taraması başarısız oldu: {{reason}}",
     "rebootRequired": "Yeniden başlatma gerekli",
     "table": {
       "approval": "Onay",
@@ -2163,6 +2307,7 @@
       "pending": "Onay bekliyor",
       "needsApprovalRingTitle": "{{ring}} güncelleme halkası bu yamayı otomatik onaylamıyor. Yüklemek için el ile onaylayın.",
       "needsApprovalNoRingTitle": "Bu cihazın yama ilkesine bağlı bir güncelleme halkası yok; bu yüzden bu yama yalnızca el ile onaydan sonra yüklenir.",
+      "needsApprovalDeviceReportTitle": "Bu cihazın bu güncellemeyi yeniden bildirmesi bekleniyor: kategorisi henüz bilinmiyor, bu nedenle kategori kuralları ve otomatik onay uygulanmıyor. Manuel onaydan sonra bu cihazdaki Yükle düğmesi güncellemeyi hemen yükler. Cihazın güncelleme halkasında kategori listeleri varsa ya da özellik güncelleştirmeleri engellenmiş veya sabitlenmişse (engelleme varsayılandır, halkası olmayan bir cihaz için de) ve bu, başlığını bu cihazın bildirmediği ya da başlığı bir Windows sürümünü belirten bir Windows güncellemesiyse, zamanlanmış yüklemeler onu dışarıda bırakır. Cihazın bir sonraki taramasından sonraki ilk zamanlanmış çalıştırma, bildirilen kategoriye izin veriliyorsa onu dahil eder.",
       "unnamedRing": "bağlı güncelleme halkası",
       "ringLine": "Onaylar şu güncelleme halkasını izler: {{ring}}",
       "noRingLine": "Bu cihaz için geçerli bir güncelleme halkası yok. Yamalar yalnızca el ile onaydan sonra yüklenir.",
@@ -2198,6 +2343,38 @@
     "title": "Performans Grafikleri",
     "noSamples": "Son {{range}} içinde örnek yok",
     "offlineSince": "Cihaz çevrimdışı · son görülme {{ago}}"
+  },
+  "deviceStorageCard": {
+    "title": "Depolama",
+    "rangeAll": "Tümü",
+    "rangeAria": "Depolama geçmişi aralığı",
+    "usedFree": "{{used}} kullanımda · {{free}} boş",
+    "usedFreeAsOf": "{{used}} kullanımda · {{free}} boş · {{date}} itibarıyla",
+    "growing": "Ayda {{pace}} doluyor · yaklaşık {{date}} tarihinde dolacak",
+    "growingRange": "Ayda {{pace}} doluyor · yaklaşık {{date}} tarihinde dolacak ({{earliest}} - {{latest}} arası)",
+    "growingEarliest": "Ayda {{pace}} doluyor · yaklaşık {{date}} tarihinde dolacak (en erken {{earliest}})",
+    "fullNow": "Şu an dolu · ayda {{pace}} doluyor",
+    "variable": "Düzenli bir eğilim yok",
+    "variableEarliest": "Düzenli bir eğilim yok · en erken {{earliest}} tarihinde dolabilir",
+    "stable": "Sabit · ayda {{pace}}",
+    "stableNoChange": "Sabit · ölçülebilir değişiklik yok",
+    "stale": "{{date}} tarihinden beri kullanım verisi yok",
+    "insufficientDays_one": "{{since}} tarihinden beri kayıt alınıyor · eğilim yaklaşık {{count}} gün içinde görülebilir",
+    "insufficientDays_other": "{{since}} tarihinden beri kayıt alınıyor · eğilim yaklaşık {{count}} gün içinde görülebilir",
+    "insufficientWeeks_one": "{{since}} tarihinden beri kayıt alınıyor · eğilim yaklaşık {{count}} hafta içinde görülebilir",
+    "insufficientWeeks_other": "{{since}} tarihinden beri kayıt alınıyor · eğilim yaklaşık {{count}} hafta içinde görülebilir",
+    "sharesCapacity": "{{mountPoint}} ile alan paylaşır; tahmin her ikisini kapsar",
+    "sharesCapacityUnknown": "Bu diskteki başka bir birimle alan paylaşır",
+    "estimatedForecast": "Tahmin: kayıt başlamadan önceki sistem sürücüsü ölçümlerini kullanır",
+    "need": "Bu hızla: 1 yılda {{need1y}}, 3 yılda {{need3y}} gerekir",
+    "estimatedNote": "{{date}} tarihinden önceki sistem sürücüsü ölçümlerinden tahmin edildi",
+    "legendUsed": "Kullanılan",
+    "legendCapacity": "Kapasite",
+    "legendEstimated": "Tahmini",
+    "legendProjection": "Öngörü",
+    "empty": "Henüz birim geçmişi yok. Cihazın bir sonraki disk raporuyla başlar.",
+    "noDataInRange": "Bu aralıkta geçmiş yok.",
+    "loadError": "Depolama geçmişi yüklenemedi."
   },
   "devicePeripheralsTab": {
     "actions": {
@@ -2468,31 +2645,6 @@
     "scanAlreadyRunning": "Tarama cihazda zaten çalışıyor ve iptal edilemez.",
     "scanAlreadyQueued": "Bu cihaz için zaten kuyrukta bekleyen bir tarama var."
   },
-  "deviceSettingsModal": {
-    "addTagPlaceholder": "Bir etiket ekleyin...",
-    "dangerZone": "Tehlikeli Bölge",
-    "decommissionDevice": "Cihazı Çıkar",
-    "decommissionWarning": "Çıkarma işlemi bu cihazı etkin filonuzdan çıkarır. Geçmiş korunur ve daha sonra geri yükleyebilirsiniz.",
-    "decommissionedDescription": "Bu cihaz çıkarıldı. Geri yükleyebilir veya kalıcı olarak silebilirsiniz.",
-    "decommissionedTitle": "Çıkarılmış Cihaz",
-    "displayName": "Görünen Ad",
-    "errors": {
-      "loadSites": "Siteler yüklenemedi",
-      "saveSettings": "Ayarlar kaydedilemedi",
-      "siteChanged": "Bu cihaz başka biri tarafından taşındı; geçerli sitesini görmek için sayfayı yenileyin"
-    },
-    "hostname": "Ana bilgisayar adı: {{hostname}}",
-    "saved": "Cihaz ayarları kaydedildi",
-    "permanentlyDelete": "Kalıcı Olarak Sil",
-    "restoreDevice": "Cihazı Geri Yükle",
-    "saveChanges": "Değişiklikleri Kaydet",
-    "site": "Sitesi",
-    "tags": "Etiketler",
-    "title": "Cihaz Ayarları",
-    "purchaseDate": "Satın alma tarihi",
-    "purchaseDateHelp": "Donanım Yaşam Döngüsü raporu değiştirmeyi planlamak için kullanır.",
-    "purchaseDateVendorHint": "Üreticinin sevk tarihinden alındı. Üzerine yazmak için bir tarih girin."
-  },
   "deviceSoftwareInventory": {
     "guarded": {
       "updating": "{{names}} güncelleniyor.",
@@ -2558,11 +2710,13 @@
     "toasts": {
       "actionQueued": "{{action}} \"{{name}}\" için sıraya alındı",
       "couldNotQueue": "{{action}} sıraya alınamadı",
-      "updateVersionQueued": "{{version}} güncellemesi \"{{name}}\" için sıraya alındı"
+      "updateVersionQueued": "{{version}} güncellemesi \"{{name}}\" için sıraya alındı",
+      "uninstallFailed": "\"{{name}}\" kaldırılamadı",
+      "uninstallSucceeded": "\"{{name}}\" kaldırıldı"
     },
-    "uninstallTitle": "Başlığı Kaldır",
+    "uninstallTitle": "Bu paketi kaldır",
     "unknownSoftware": "Bilinmeyen yazılım",
-    "updateTitle": "Başlığı Güncelle",
+    "updateTitle": "Bu paket için bir güncellemeyi kuyruğa al",
     "updatesAvailable": "{{count}} güncellemeler mevcut",
     "bulk": {
       "updatesOnly": "Yalnızca güncellemeler",
@@ -2574,7 +2728,20 @@
       "skipped": "{{count}} atlandı: tam paket bilinmiyor"
     },
     "updatesAvailable_one": "{{count}} güncellemesi mevcut",
-    "updatesAvailable_other": "{{count}} güncellemeler mevcut"
+    "updatesAvailable_other": "{{count}} güncellemeler mevcut",
+    "failureHints": {
+      "anotherInstall": "Cihazda başka bir yükleme zaten devam ediyor. Bitmesini bekleyip yeniden deneyin.",
+      "cancelledOrInUse": "Yükleyici iptal edildi veya uygulama kullanımdaydı. Uygulamayı kapatıp yeniden deneyin.",
+      "noSilentMode": "Bu kaldırıcının sessiz modu yok, bu yüzden çalıştırılmadı.",
+      "perUser": "Makine genelinde bir kaldırma girdisi bulunamadı. Uygulama yalnızca tek bir kullanıcı için yüklenmiş olabilir.",
+      "timeout": "Kaldırma işlemi tamamlanmadan zaman aşımına uğradı."
+    },
+    "uninstallState": {
+      "failed": "Kaldırma başarısız",
+      "noReason": "Cihaz bir neden bildirmedi.",
+      "running": "Kaldırılıyor…",
+      "succeeded": "Kaldırıldı"
+    }
   },
   "deviceUserIdleStat": {
     "active": "Aktif",
@@ -2603,7 +2770,7 @@
       "load": "Yükle",
       "mitigate": "Azaltma",
       "reopen": "Yeniden aç",
-      "scheduleRemediation": "Düzeltmeyi Planlayın"
+      "scheduleRemediation": "Düzeltme planlanamadı"
     },
     "groupSummary": "{{cves}} CVE'ler · {{findings}} bulgular · {{patchReady}} yamaya hazır",
     "hideFindings": "Bulguları Gizle",
@@ -2749,7 +2916,6 @@
     "compactTitle": "Garanti",
     "endDate": "Bitiş Tarihi",
     "error": "Hata: {{error}}",
-    "expires": "Süresi doluyor",
     "lastChecked": "Son kontrol: {{time}}",
     "loadFailed": "Garanti yüklenemedi.",
     "lookupUnavailable": "Bu üretici için garanti araması mevcut değil",
@@ -2790,7 +2956,11 @@
       "import": "İçe aktarıldı",
       "importVendorEarlier": "İçe aktarıldı (üretici daha erken bir bitiş tarihi bildiriyor)",
       "provider": "Üretici API"
-    }
+    },
+    "sectionTitle": "Garanti ve satın alma",
+    "coverage": "Kapsam",
+    "coverageStarts": "Kapsam başlangıcı",
+    "coverageEnds": "Kapsam bitişi"
   },
   "devicesPage": {
     "accessDenied": "Cihazları görüntüleme izniniz yok.",
@@ -2839,8 +3009,8 @@
       "advancedFilterFailed": "Gelişmiş filtre yüklenemedi — hiçbir cihaz gösterilmiyor. Yeniden denemek için filtreyi düzenleyin veya temizleyin.",
       "agentOnlyAction": "Bu eylem yalnızca aracı cihazlar için geçerlidir. Ağ cihazlarının aracısı yoktur ve atlanmıştır.",
       "agentOnlyActionManual": "Bu eylem yalnızca aracı cihazlar için geçerlidir. Manuel varlıkların aracısı yoktur.",
-      "alreadyPendingTail": "Zaten Bekleyen Kuyruk",
-      "bulkActionFailed": "Toplu İşlem Başarısız Oldu",
+      "alreadyPendingTail": ", {{count}} zaten beklemede",
+      "bulkActionFailed": "Toplu {{action}} işlemi başarısız oldu",
       "bulkMaintenanceSuccess": "{{count}} cihazlar {{verb}} bakım modu",
       "bulkMaintenanceSuccess_one": "{{count}} cihaz {{verb}} bakım modu",
       "bulkMaintenanceSuccess_other": "{{count}} cihazlar {{verb}} bakım modu",
@@ -2861,14 +3031,14 @@
       "decommissionFailed": "Çıkarma Başarısız",
       "decommissioned": "Çıkarıldı",
       "decommissioning": "Çıkarılıyor",
-      "deleteFailed": "Silme Başarısız",
+      "deleteFailed": "{{hostname}} silinemedi",
       "deviceError": "Cihaz Hatası",
-      "deviceOnline": "Cihaz Çevrimiçi",
-      "inventoryRefreshRequested": "Envanter Yenileme İstendi",
+      "deviceOnline": "{{hostname}} artık çevrimiçi.",
+      "inventoryRefreshRequested": "{{hostname}} için envanter yenilemesi istendi. Güncel veriler 1–2 dakika içinde hazır olur.",
       "listTruncated": "Liste Kesildi",
       "maintenanceOff": "Bakım Kapalı",
       "maintenanceOn": "Bakım Açık",
-      "multibootLinked": "Çoklu Önyükleme Bağlantılı",
+      "multibootLinked": "{{count}} cihaz çoklu önyükleme profilleri olarak bağlandı.",
       "networkSkipped_one": "1 ağ cihazı atlandı — bu işlem yalnızca ajanlı cihazlar için geçerlidir.",
       "networkSkipped_other": "{{count}} ağ cihazı atlandı — bu işlem yalnızca ajanlı cihazlar için geçerlidir.",
       "networkSkipped": "{{count}} ağ cihazı atlandı — bu işlem yalnızca ajanlı cihazlar için geçerlidir.",
@@ -2877,15 +3047,15 @@
       "permanentlyDeleted": "{{hostname}} kalıcı olarak silindi",
       "refreshFailed": "Cihazlar yenilenemedi. Gösterilen liste güncel olmayabilir.",
       "restored": "Yenilendi",
-      "scriptQueueFailed": "Komut Dosyası Sırası Başarısız",
-      "scriptQueuedMany": "Komut Dosyası Çok Sayıda Sıraya Alındı",
-      "scriptQueuedOne": "Komut Dosyası Sıraya Alındı Bir",
-      "selectDeviceForScript": "Komut Dosyası İçin Cihaz Seçin",
-      "selectTwoForMultiboot": "Çoklu Önyükleme İçin İki Seçin",
-      "unknownAction": "Bilinmeyen Eylem",
-      "unknownBulkAction": "Bilinmeyen Toplu İşlem",
-      "wakeSentWatching": "Uyandırma İzlemeye Gönderildi",
-      "wakeTimeout": "Uyanma Zaman Aşımı",
+      "scriptQueueFailed": "Betik kuyruğa alınamadı",
+      "scriptQueuedMany": "\"{{script}}\" betiği {{count}} cihaz için kuyruğa alındı",
+      "scriptQueuedOne": "\"{{script}}\" betiği {{hostname}} için kuyruğa alındı",
+      "selectDeviceForScript": "Betik çalıştırmak için en az bir cihaz seçin",
+      "selectTwoForMultiboot": "Çoklu önyükleme profilleri olarak bağlamak için en az iki cihaz seçin.",
+      "unknownAction": "Bilinmeyen eylem: {{action}}",
+      "unknownBulkAction": "Bilinmeyen toplu eylem: {{action}}",
+      "wakeSentWatching": "Wake-on-LAN, {{relay}} üzerinden {{hostname}} cihazına gönderildi ({{broadcast}}). Çevrimiçi olması bekleniyor…",
+      "wakeTimeout": "{{hostname}} 4 dakika içinde çevrimiçi olmadı. Ethernet + BIOS WoL ayarını kontrol edin.",
       "queuedOfflineTail": ", {{count}} çevrimdışı cihaz için sıraya alındı",
       "runsWhenOnline": "Cihaz çevrimiçi olduğunda çalışır — son geçerlilik: {{date}}",
       "runsWhenOnlineNoExpiry": "Cihaz çevrimiçi olduğunda çalışır",
@@ -2938,7 +3108,12 @@
       "bulkMoveSiteNotMovedNotFound": "{{devices}} (artık bulunamıyor; silinmiş olabilir)",
       "bulkMoveSiteNotMovedError": "{{devices}} (beklenmeyen bir hata oluştu; yeniden deneyin)",
       "deviceMovedToSite": "{{hostname}} yeni bir siteye taşındı",
-      "bulkWakeResult": "{{sent}} cihaza gönderildi, {{skipped}} cihaz atlandı"
+      "bulkWakeResult": "{{sent}} cihaza gönderildi, {{skipped}} cihaz atlandı",
+      "bulkWakePolicySkipped": "{{count}} cihaz Wake-on-LAN ilkesi nedeniyle atlandı",
+      "bulkWakeAllBlockedByPolicy": "Uyandırma gönderilmedi: {{count}} cihaz Wake-on-LAN ilkesi tarafından engellendi",
+      "bulkWakeLookupFailedSkipped": "{{count}} cihaz denetlenemedi, tekrar deneyin",
+      "bulkWakeAllLookupFailed": "Uyandırma gönderilmedi: {{count}} cihaz denetlenemedi, tekrar deneyin",
+      "scriptQueuedOneOffline": "\"{{script}}\" betiği {{hostname}} için kuyruğa alındı — cihaz yeniden bağlandığında çalışacak"
     },
     "tryAgain": "Tekrar deneyin",
     "unknownDevice": "Bilinmiyor",
@@ -2987,7 +3162,22 @@
       "relayDisconnected": "gönderim sırasında aktarıcı bağlantısı kesildi — yeniden deneyin",
       "missingTarget": "bulunamadı veya erişim reddedildi",
       "removed": "kaldırıldı",
-      "invalidRelay": "aktarıcı seçimi geçersiz"
+      "invalidRelay": "aktarıcı seçimi geçersiz",
+      "policyNotReady": "Wake-on-LAN ilkesi tarafından engellendi (hazır değil)",
+      "policyLookupFailed": "Wake-on-LAN ilkesi denetlenemedi — yeniden deneyin"
+    },
+    "linkGroup": {
+      "spansGroups": "Bu cihazlar zaten farklı bağlantı gruplarında: {{names}}. En fazla bir gruptan cihaz seçin veya önce birinin bağlantısını kaldırın.",
+      "alreadyMultiboot": "Zaten çoklu önyükleme profilleri olarak bağlı: {{names}}. VM ana bilgisayarı + konuklar grubunda kullanmak için önce bağlantılarını kaldırın.",
+      "alreadyVmHost": "Zaten bir VM ana bilgisayarı + konuklar grubunda: {{names}}. Çoklu önyükleme profilleri olarak bağlamak için önce bağlantılarını kaldırın.",
+      "nothingToAdd": "Seçilen tüm cihazlar zaten bu bağlantı grubunda.",
+      "tooMany": "Bir bağlantı grubuna tek seferde en fazla {{max}} cihaz ekleyin.",
+      "addFailed": "Cihazlar bağlantı grubuna eklenemedi",
+      "theHost": "ana sunucu",
+      "guestsAdded_one": "{{host}} altına {{count}} konuk VM eklendi.",
+      "guestsAdded_other": "{{host}} altına {{count}} konuk VM eklendi.",
+      "profilesAdded_one": "Bağlı gruba {{count}} önyükleme profili eklendi.",
+      "profilesAdded_other": "Bağlı gruba {{count}} önyükleme profili eklendi."
     }
   },
   "filterAddDropdown": {
@@ -3070,7 +3260,7 @@
       "networkIsolation": {
         "active": "Yalıtılmış"
       },
-      "helperVersion": "Yardımcı Sürümü",
+      "helperVersion": "Assist sürümü",
       "deviceFunction": "Cihaz İşlevi",
       "hostsWorkloads": "İş Yüklerini Barındırır",
       "workloadRuntimes": "İş Yükü Çalışma Zamanları",
@@ -3340,7 +3530,7 @@
   },
   "moveDeviceOrgDialog": {
     "title": "Başka bir kuruluşa taşı",
-    "description": "{{hostname}} cihazını {{orgName}} kuruluşundan çıkarır. Geçmişi, biletleri ve ilkeleri onunla birlikte taşınır ve aracı yeni kuruluş altında yeniden bağlanır.",
+    "description": "{{hostname}} cihazını {{orgName}} kuruluşundan çıkarır. Geçmişi ve biletleri onunla birlikte taşınır ve aracı yeni kuruluş altında yeniden bağlanır.",
     "targetOrgLabel": "Hedef kuruluş",
     "targetOrgPlaceholder": "Bir kuruluş seçin",
     "targetSiteLabel": "Hedef konum",
@@ -3352,6 +3542,8 @@
     "currencyMismatchDetail": "{{sourceCurrency}} → {{targetCurrency}}: {{timeEntries}} faturalandırılmamış zaman girişi ve {{parts}} faturalandırılmamış parça, taşımadan sonra orijinal para birimini korur.",
     "currencyMismatchAccept": "Anladım — cihazı taşı ve bu satırları orijinal para biriminde bırak",
     "currencyMismatchNoPermission": "Bunu kabul etmek için fatura yazma izni gerekir. Önce bir faturalama yöneticisinden açık işi faturalandırmasını veya temizlemesini isteyin.",
+    "policyAssignmentsHeading": "Bu cihazdan kaldırılacak yapılandırma ilkeleri",
+    "policyAssignmentsDetail": "Bu ilkeler doğrudan bu cihaza atanmıştır ve yeni kuruluşta uygulanamaz. Taşıma işlemi bu atamaları kaldırır. İlkelerin kendisi değişmez.",
     "stepUpHeading": "Siz olduğunuzu doğrulayın",
     "stepUpIntro": "Bir cihazı kuruluşlar arasında taşımak ikinci bir faktör gerektirir.",
     "stepUpCodeLabel": "Kimlik doğrulayıcı kodu",
@@ -3778,6 +3970,7 @@
     },
     "printer": {
       "low": "Düşük",
+      "someRemaining": "Biraz kaldı",
       "supplyFallback": "Sarf malzemesi {{instance}}",
       "pageCount": "Toplam sayfa",
       "sinceYesterday": "Dünden beri {{count}}",
@@ -3864,9 +4057,9 @@
       "noneRecorded": "Bu cihaz için henüz herhangi bir proses örneği kaydedilmedi. Temsilci bunları periyodik olarak toplar; raporlandıktan sonra tekrar kontrol edin."
     },
     "errors": {
-      "liveProcesses": "Canlı Süreçler",
-      "loadProcesses": "İşlemleri Yükle",
-      "processSample": "Süreç Örneği"
+      "liveProcesses": "Canlı işlemler alınamadı",
+      "loadProcesses": "İşlemler yüklenemedi",
+      "processSample": "İşlem örneği alınamadı"
     },
     "live": "Canlı",
     "subtitle": {
@@ -3900,26 +4093,6 @@
     },
     "label": "Hızlı filtreler"
   },
-  "savedViewsMenu": {
-    "applyTitle": "\"{{name}}\" uygulayın",
-    "buildFilterFirst": "Önce bir filtre oluşturun",
-    "defaultAppliedTitle": "Varsayılan görünüm — yüklendiğinde uygulanır",
-    "deleteTitle": "Sil \"{{name}}\"",
-    "empty": "Henüz kayıtlı görünüm yok. Bir filtre oluşturun ve ardından bunu görünüm olarak kaydedin.",
-    "manageAll": "Tüm görünümleri yönet",
-    "saveCurrent": "Geçerli olanı görünüm olarak kaydet…",
-    "saveCurrentTitle": "Geçerli filtreyi görünüm olarak kaydet",
-    "setDefaultTitle": "Varsayılan görünüm olarak ayarla",
-    "title": "Kaydedilen görüntülemeler",
-    "toasts": {
-      "deleteFailed": "Görünüm silinemedi",
-      "deleted": "\"{{name}}\" görünümü silindi",
-      "saveFailed": "Görünüm kaydedilemedi",
-      "saved": "Kaydedilen görünüm \"{{name}}\""
-    },
-    "viewNamePlaceholder": "Adı görüntüle…",
-    "views": "Görüntülemeler"
-  },
   "scriptPickerModal": {
     "allCategories": "Tüm Kategoriler",
     "availableCount": "{{count}} komut dosyaları mevcut",
@@ -3934,14 +4107,9 @@
     "generalCategory": "Genel",
     "paramCount": "{{count}} parametre(ler)i",
     "boundParamCount": "{{count}} otomatik sağlanır",
-    "runAs": {
-      "system": "Farklı çalıştır: Sistem",
-      "user": "Farklı çalıştır: Oturum açmış kullanıcı"
-    },
     "runOnDevice": "Komut dosyasını {{hostname}} üzerinde çalıştır",
     "runScript": "Komut Dosyasını Çalıştır",
     "searchPlaceholder": "Arama komut dosyaları...",
-    "sessionAny": "Herhangi bir oturum (konsol)",
     "title": "Komut Dosyasını Seçin",
     "unnamedScript": "Adsız Komut Dosyası"
   },
@@ -3951,6 +4119,8 @@
     "loading": "Oturumlar yükleniyor…",
     "fetchFailed": "Oturumlar yüklenemedi",
     "noSessions": "Etkileşimli oturum bulunamadı",
+    "signInScreen": "Oturum açma ekranı (konsol)",
+    "signInScreenHint": "Kimse oturum açmamış olsa bile konsol oturumuna bağlan",
     "sessionLabel": "oturum {{id}}",
     "idleMinutes": "boşta {{count}}m",
     "disconnectedNotShadowable": "Bağlantısı kesilen oturumlar görüntülenemiyor; yakalanacak aktif masaüstü yok",
@@ -3965,7 +4135,11 @@
     "oldDeviceUnavailable": "Eski cihaz kaydı artık mevcut değil.",
     "title": "Olası mükerrer kayıt",
     "unknownDevice": "önceki cihaz",
-    "viewOldDevice": "Eski cihazı görüntüle"
+    "viewOldDevice": "Eski cihazı görüntüle",
+    "reattach": "Yeniden bağla",
+    "reattachPending": "Eski kayda bekleyen bir yeniden bağlama var: yeni kurulum, ajanı bağlandığında işlemi tamamlar. İstek {{expiresAt}} tarihinde sona erer.",
+    "reviewPending": "Olası bir yeniden kurulum iş ortağı incelemesini bekliyor.",
+    "reattachPendingOther": "Bu cihaz için bekleyen bir yeniden bağlama var. İstek {{expiresAt}} tarihinde sona erer."
   },
   "fleetPosture": {
     "securityUnavailable": "Bu görünüm için uzaktan erişim güvenliği bulguları yüklenemedi.",
@@ -4330,7 +4504,11 @@
   },
   "unassignedDevices": {
     "title": "Atanmamış cihazlar",
-    "description": "İş ortağı dağıtım anahtarıyla kaydedilen cihazlar, siz onları bir müşteri kuruluşuna atayana kadar burada bekler.",
+    "description": "Burası bekleme alanınız. İş ortağı dağıtım anahtarıyla kaydedilen cihazlar, siz onları bir müşteri kuruluşuna atayana kadar burada bekler.",
+    "tabs": {
+      "devices": "Bekleyen cihazlar",
+      "deployKeys": "Dağıtım anahtarları"
+    },
     "refresh": "Yenile",
     "bulkAssign": "Seçilenleri ata ({{count}})",
     "reportedCaption": "Ana bilgisayar adı, işletim sistemi, seri numarası, MAC adresi ve model her cihaz tarafından bildirilir ve doğrulanmaz.",
@@ -4350,7 +4528,128 @@
       "parkedAt": "Bekleme başlangıcı",
       "lastSeen": "Son görülme"
     },
-    "selectionCap": "Bir toplu işlemde en fazla {{max}} cihaz atanabilir."
+    "selectionCap": "Bir toplu işlemde en fazla {{max}} cihaz atanabilir.",
+    "partnerRequired": "Bekleme alanı tek bir iş ortağına aittir. Bekleyen cihazlarını ve dağıtım anahtarlarını görmek için o iş ortağının bir kuruluşunu seçin.",
+    "mfaRequired": {
+      "title": "Çok faktörlü oturum açma gerekli",
+      "setUp": "Bekleme alanı, çok faktörlü kimlik doğrulamayla açılmış bir oturum gerektirir. <link>Profilinizde MFA'yı ayarlayın</link>, ardından yeniden oturum açın.",
+      "signInAgain": "Bekleme alanı, çok faktörlü kimlik doğrulamayla açılmış bir oturum gerektirir. Oturumu kapatın ve ikinci faktörünüzle yeniden oturum açın.",
+      "sso": "Bekleme alanı, çok faktörlü kimlik doğrulamayla açılmış bir oturum gerektirir. Kuruluşunuz oturumunuzu bir kimlik sağlayıcı üzerinden açıyor — yöneticinizden bu sağlayıcı için MFA güvenini etkinleştirmesini isteyin veya profil ayarlarınızda bir faktör kaydedin.",
+      "action": "Bu işlem, çok faktörlü kimlik doğrulamayla açılmış bir oturum gerektirir. İkinci faktörünüzle yeniden oturum açın, ardından tekrar deneyin."
+    }
+  },
+  "deployKeys": {
+    "title": "Dağıtım anahtarları",
+    "description": "Bunlar bekleme alanının imaj anahtarı ayarlarıdır. Dağıtım anahtarı bir makine imajının içine konur. Bu imajla kurulan makine <cmd>{{command}}</cmd> ile kaydolur ve siz atayana kadar burada bekler. Her anahtarı herkese açık sayın: imaja sahip olan anahtara da sahiptir.",
+    "usage": "{{maxActive}} anahtardan {{active}} etkin · {{cap}} cihazdan {{parked}} bekliyor",
+    "loading": "Dağıtım anahtarları yükleniyor…",
+    "loadFailed": "Dağıtım anahtarları yüklenemedi.",
+    "rotatedSuccessor": "Rotasyon halefi",
+    "neverUsed": "Hiç kullanılmadı",
+    "anySource": "Herhangi bir ağ",
+    "state": {
+      "active": "Etkin",
+      "expired": "Süresi doldu",
+      "revoked": "İptal edildi"
+    },
+    "columns": {
+      "name": "Ad",
+      "imageLabel": "İmaj etiketi",
+      "status": "Durum",
+      "expires": "Bitiş",
+      "uses": "Kayıtlar",
+      "parked": "Bekleyen",
+      "lastUsed": "Son kullanım",
+      "sources": "Kaynak ağlar",
+      "actions": "İşlemler"
+    },
+    "actions": {
+      "mint": "Yeni dağıtım anahtarı",
+      "rotate": "Yenile",
+      "rotateDescription": "Yeniden oluşturulan imaj için bir halef anahtar verir; bu anahtar siz iptal edene kadar çalışmaya devam eder.",
+      "revoke": "İptal et",
+      "expireRemaining": "Kalan cihazların süresini bitir",
+      "menu": "{{name}} için işlemler"
+    },
+    "empty": {
+      "title": "Henüz dağıtım anahtarı yok",
+      "description": "Bir dağıtım anahtarı oluşturup makine imajınıza koyun; yeni makineler atanmak için burada bekleyecek."
+    },
+    "switch": {
+      "title": "Dağıtım anahtarıyla kayıt",
+      "description": "Kapalıyken hiçbir dağıtım anahtarı makine kaydedemez ve yeni anahtar oluşturulamaz. Açmak ikinci bir doğrulama faktörü gerektirir; kapatmak hemen geçerli olur.",
+      "on": "Açık",
+      "off": "Kapalı",
+      "turnOn": "Aç",
+      "turnOff": "Kapat",
+      "turnedOn": "Dağıtım anahtarıyla kayıt açık.",
+      "turnedOff": "Dağıtım anahtarıyla kayıt kapalı. Hiçbir dağıtım anahtarı makine kaydedemez.",
+      "failed": "Dağıtım anahtarıyla kayıt değiştirilemedi."
+    },
+    "revoke": {
+      "title": "{{name}} iptal edilsin mi?",
+      "retryTitle": "{{name}} anahtarının hâlâ tuttuğu cihazların süresi bitirilsin mi?",
+      "messageNone": "Anahtar hemen çalışmayı bırakır. Park ettiği cihazlardan şu anda bekleyen yok. Bu imajla kurulan makineler artık kaydolamaz. Bu işlem geri alınamaz.",
+      "message_one": "Anahtar hemen çalışmayı bırakır; park ettiği ve hâlâ bekleyen cihazın süresi biter ve ajanı kaldırması istenir. Bu imajla kurulan makineler artık kaydolamaz. Bu işlem geri alınamaz.",
+      "message_other": "Anahtar hemen çalışmayı bırakır; park ettiği ve hâlâ bekleyen {{count}} cihazın süresi biter ve ajanı kaldırmaları istenir. Bu imajla kurulan makineler artık kaydolamaz. Bu işlem geri alınamaz.",
+      "done_one": "{{name}} iptal edildi; bekleyen {{count}} cihazın süresi bitti.",
+      "done_other": "{{name}} iptal edildi; bekleyen {{count}} cihazın süresi bitti.",
+      "partial_one": "{{count}} cihazın süresi bitirilemedi. Yeniden denemek için anahtarı tekrar iptal edin.",
+      "partial_other": "{{count}} cihazın süresi bitirilemedi. Yeniden denemek için anahtarı tekrar iptal edin.",
+      "failed": "Dağıtım anahtarı iptal edilemedi. Cihazlarının süresini bitirmeyi tamamlamak için yeniden deneyin."
+    },
+    "issue": {
+      "mintTitle": "Yeni dağıtım anahtarı",
+      "rotateTitle": "{{name}} anahtarını yenile",
+      "mintDescription": "Bu anahtarın makineleri hangi sınırlar içinde kaydedeceğini seçin. Oluşturmak ikinci bir doğrulama faktörü gerektirir.",
+      "rotateDescription": "Halef anahtar imaj etiketini korur. Onu yeniden oluşturulan imaja koyun; eski anahtar siz iptal edene kadar çalışır.",
+      "revealTitle": "Dağıtım anahtarını şimdi kopyalayın",
+      "revealWarning": "Anahtar yalnızca bu kez gösterilir. Şimdi imaja kaydedin; yeniden gösterilemez. Kaybederseniz anahtarı yenileyin.",
+      "copied": "Kopyalandı",
+      "copyFailed": "Otomatik kopyalanamadı. Anahtarı seçip elle kopyalayın.",
+      "revealUsage": "İmaj şu komutla kaydolur:",
+      "imageLabelHelp": "Bu anahtarın konacağı imaj. Bir imajda en fazla {{max}} etkin anahtar olur: geçerli anahtar ve rotasyon halefi.",
+      "lifetime": "Geçerlilik (gün)",
+      "maxUsage": "İzin verilen kayıt sayısı",
+      "maxParked": "Aynı anda bekleyen cihaz",
+      "atMost": "En fazla {{max}}",
+      "sourceCidrs": "Kaynak ağlar (isteğe bağlı)",
+      "sourceCidrsHelp": "Adresler veya CIDR aralıkları, satır başına bir tane. Doldurulursa yalnızca bu ağlardan kaydolan makineler kabul edilir. Herhangi bir ağ için boş bırakın.",
+      "rotateNote": "Geçerlilik bugünden yeniden başlar. Diğer sınırlar geçerli anahtarınkilerden alınır.",
+      "mintSubmit": "Anahtar oluştur",
+      "rotateSubmit": "Anahtarı yenile",
+      "mintFailed": "Dağıtım anahtarı oluşturulamadı.",
+      "rotateFailed": "Dağıtım anahtarı yenilenemedi.",
+      "minted": "{{name}} dağıtım anahtarı oluşturuldu.",
+      "rotated": "{{name}} için halef oluşturuldu."
+    },
+    "ineligible": {
+      "platformDisabled": "Dağıtım anahtarıyla kayıt bu Breeze örneğinde etkin değil.",
+      "partnerNotTrusted": "Dağıtım anahtarları sorunsuz durumda bir iş ortağı hesabı gerektirir.",
+      "enrollmentSwitchOff": "Anahtar oluşturmak veya yenilemek için dağıtım anahtarıyla kaydı açın.",
+      "paymentMethodMissing": "Dağıtım anahtarları kayıtlı bir ödeme yöntemi gerektirir.",
+      "billingStatus": "Abonelik sorunsuz durumda olmadığı sürece dağıtım anahtarları kullanılamaz.",
+      "unknown": "Dağıtım anahtarları şu anda bu iş ortağı için kullanılamıyor."
+    },
+    "errors": {
+      "activeKeyLimit": "Bu imajın iki etkin anahtarı zaten var: geçerli anahtar ve rotasyon halefi. Başka birini oluşturmadan veya yenilemeden önce birini iptal edin.",
+      "partnerActiveKeyLimit": "İş ortağınız etkin dağıtım anahtarı sınırına ulaştı. Başka birini oluşturmadan önce hiçbir imajın kullanmadığı anahtarları iptal edin.",
+      "keyRevoked": "İptal edilmiş bir anahtar yenilenemez. Yeni bir anahtar oluşturun.",
+      "keyNotFound": "Bu dağıtım anahtarı artık yok. Listeyi yenileyin.",
+      "platformDisabled": "Dağıtım anahtarıyla kayıt bu Breeze örneğinde etkin olmadığı için açılamaz."
+    },
+    "stepUp": {
+      "heading": "Kimliğinizi doğrulayın",
+      "intro": "Bu işlem makinelere bir kayıt yolu açar, bu yüzden ikinci doğrulama faktörünüzü gerektirir.",
+      "code": "Doğrulayıcı kodu",
+      "passkey": "Devam etmek için geçiş anahtarınızı kullanın.",
+      "noFactor": "Bunu yapmak için bir geçiş anahtarı veya doğrulayıcı uygulaması ayarlayın.",
+      "confirm": "Doğrula ve devam et",
+      "failed": "Doğrulama başarısız oldu.",
+      "retry": "Doğrulamanın süresi doldu. Yeniden doğrulayın.",
+      "unavailable": "Doğrulama başlatılamadı. Yeniden deneyin.",
+      "twoFactorUnavailable": "Bu sunucuda iki faktörlü kimlik doğrulama kapalı, bu yüzden bu işlem doğrulanamaz."
+    }
   },
   "assignParkedDialog": {
     "titleSingle": "{{hostname}} cihazını ata",
@@ -4398,7 +4697,12 @@
       "PARTNER_DEVICE_LIMIT_REACHED": "Cihaz sınırına ulaşıldı",
       "STEP_UP_REQUIRED": "Doğrulama gerekli",
       "ASSIGNMENT_FAILED": "Başarısız"
-    }
+    },
+    "modeLegend": "Bu cihazla ne yapılacak",
+    "modeAssign": "Yeni cihaz olarak ata",
+    "modeReattach": "{{hostname}} kaydına yeniden bağla (mevcut bir kaydın yeniden kurulumu)",
+    "reattachPending": "Bu cihaz için bekleyen bir yeniden bağlama var: yeni kurulum, ajanı bağlandığında işlemi tamamlar. İstek {{expiresAt}} tarihinde sona erer.",
+    "cancelReattachConfirm": "Bu cihazı yeni olarak atamak bekleyen yeniden bağlamayı iptal eder. Anladım."
   },
   "timeFleet": {
     "title": "Saat eşitleme",
@@ -4555,6 +4859,9 @@
       "agentVersion": "Ajan sürümü",
       "lastSeen": "Son görülme"
     },
+    "lastSeenUnknown": "Bilinmiyor",
+    "healthStale": "Yakın zamanda doğrulanmadı",
+    "stateAsOf": "okunma: {{time}}",
     "health": {
       "healthy": "Sağlıklı",
       "degraded": "Düşük performanslı",
@@ -4623,6 +4930,23 @@
         "submitted": "Devam ediyor",
         "succeeded": "Başarılı",
         "failed": "Başarısız"
+      },
+      "awaitingConfirmation": "Kabul edildi, cihazın onaylaması bekleniyor",
+      "unknownRequester": "Bilinmeyen kullanıcı",
+      "failure": {
+        "vendor_rejected": "Sağlayıcı tarafından reddedildi",
+        "licence": "Şirketin sağlayıcı lisansı bu eylemi kapsamıyor",
+        "api_not_enabled": "Sağlayıcı API anahtarında bu eylemin gerektirdiği API yok",
+        "rate_limited": "Sağlayıcının istek sınırına ulaşıldı; hiçbir şey gönderilmedi",
+        "vendor_auth": "Sağlayıcı API anahtarını reddetti",
+        "audit_unavailable": "Gönderilmedi: denetim günlüğü kullanılamıyordu",
+        "outcome_unknown_reissue_manually": "Sonuç hiç onaylanmadı; yeniden denemeden önce sağlayıcı konsolunu kontrol edin",
+        "not_sent_or_rejected": "Sağlayıcıya göre uygulanmadı",
+        "detached_unsettled": "Şirket eşlemesi bu işlem bitmeden değişti",
+        "vendor_status_timeout": "Sağlayıcı, görevin bittiğini 24 saat içinde onaylamadı; sağlayıcı konsolunu kontrol edin",
+        "vendor_task_failed": "Sağlayıcı görevin başarısız olduğunu bildirdi",
+        "isolation_unconfirmed": "Kabul edildi, ancak cihaz 24 saat içinde onaylamadı. Cihaz yeniden bağlandığında sağlayıcının görevi yine de uygulanabilir; sağlayıcı konsolunu kontrol edin",
+        "unknown": "Eylem tamamlanmadı"
       }
     }
   },
@@ -4689,6 +5013,7 @@
       "cap_exceeded": "Bu gönderim izin verilen sınırı aşıyor.",
       "feature_disabled": "Bu kuruluş için uç nokta mesajlaşması etkin değil.",
       "queue_failed": "Mesaj bu cihaz için kuyruğa alınamadı.",
+      "TENANT_INACTIVE": "Bu cihazın kuruluşu veya iş ortağı etkin olmadığından mesaj gönderilmedi.",
       "in_progress": "Bu mesaj zaten gönderiliyor. Biraz bekleyin, ardından sonucu kontrol edin.",
       "unavailable": "Mesaj gönderimi geçici olarak kullanılamıyor. Kısa süre sonra tekrar deneyin.",
       "no_devices_resolved": "Bu seçimle eşleşen cihaz bulunamadı.",
@@ -4987,6 +5312,7 @@
     "startDescription": "Breeze yönetim iletişimi dışındaki ağ trafiğini engelleyin.",
     "releaseDescription": "Breeze yalıtım kurallarının kaldırılmasını isteyin. Çevrimdışı cihaz yeniden bağlandığında isteği alır.",
     "serverWarning": "Bu bir sunucu işletim sistemidir. Yalıtım diğer cihazların hizmetlerini kesintiye uğratabilir.",
+    "deadManUnsupported": "Bu cihazın kısıtlama ilkesi bir dead-man serbest bırakma tanımlıyor, ancak aracı sürümü bunu desteklemiyor. Cihaz bu olmadan yalıtılacak.",
     "reason": "Gerekçe",
     "ttlHours": "Süre (saat)",
     "incidentId": "Mevcut olay kimliği (isteğe bağlı)",
@@ -5010,6 +5336,20 @@
     "codeNext": "Sonraki saatin kodu",
     "codeValidUntil": "Geçerli kodun son kullanımı: {{date}}",
     "codeError": "Acil durum kodları yüklenemedi. Yeniden deneyin.",
+    "tabCode": "Acil durum kodu",
+    "tabToken": "Serbest bırakma belirteci",
+    "issueToken": "Serbest bırakma belirteci oluştur",
+    "hideToken": "Belirteci gizle",
+    "tokenLabel": "Serbest bırakma belirteci",
+    "copyToken": "Belirteci kopyala",
+    "tokenCopied": "Kopyalandı",
+    "tokenCopyError": "Belirteç kopyalanamadı. Seçip elle kopyalayın.",
+    "tokenQrAlt": "Serbest bırakma belirtecini içeren QR kodu",
+    "tokenValidUntil": "Belirteç {{date}} tarihine kadar geçerli",
+    "tokenCommandHint": "İzole cihazda bu komutu yönetici veya root olarak çalıştırın ve <token> yerine belirteci yazın:",
+    "tokenError": "Serbest bırakma belirteci oluşturulamadı. Yeniden deneyin.",
+    "tokenUnavailable": "Bu izolasyon için serbest bırakma belirteci kullanılamıyor.",
+    "codesDisabledNote": "Bu cihaz için acil durum kodları kapalı. Bunun yerine imzalı bir serbest bırakma belirteci kullanın.",
     "incidentHeading": "Ağ yalıtımı",
     "retry": "Yalıtım durumunu yeniden dene",
     "filterLabel": "Yalıtılmış",
@@ -5086,7 +5426,8 @@
       "noOpenCategories": "Bu seçimle hiçbir şey çalıştırılamaz. Burada yalnızca BIOS ve donanım yazılımı kullanılabilir: Bittiğinde yeniden başlat seçeneğini seçin.",
       "decommissioned": "Bu cihaz hizmet dışı bırakılmış, bu yüzden ona hiçbir şey gönderilemez.",
       "cancelledAtClaim": "Çalıştırma cihaza ulaşmadan iptal edildi. Yeniden deneyin."
-    }
+    },
+    "observeQueued": "{{hostname}} üzerinde salt okunur üretici denetimi başlatıldı. Hiçbir şey yüklenmez."
   },
   "vendorUpdates": {
     "title": "Üretici güncellemeleri",
@@ -5149,6 +5490,20 @@
       "retryLater": "Üreticinin aracı daha sonra yeniden denemeyi istedi. Breeze cihazda hiçbir şeyi değiştirmedi.",
       "interrupted": "Çalıştırma bitmeden durdu; genellikle cihaz yeniden başladığı veya ajan durduğu için. Üretici güncellemelerini yeniden çalıştırın."
     },
+    "toolConfigOutcome": {
+      "notManual": "Üretici aracı manuel güncelleme modunda değil",
+      "policyNotManual": "Araç zamanlaması ilkeyle belirlenmiş",
+      "unreadable": "Araç zamanlaması okunamıyor",
+      "policyUnknown": "Üretici aracı tanınmayan bir ilke tarafından yönetiliyor",
+      "toolNotInstalled": "Üretici aracı kurulu değil"
+    },
+    "toolConfigHelp": {
+      "notManual": "Breeze üreticinin aracını başlatmadı, çünkü aracın kendi güncelleme zamanlaması manuel güncellemelere ayarlı değil ve bir cihazda iki zamanlama birden ürün yazılımını güncellememelidir. Cihazda yönetici olarak dcu-cli /configure -scheduleManual komutunu çalıştırın, ardından üretici güncellemelerini yeniden çalıştırın.",
+      "policyNotManual": "Breeze üreticinin aracını başlatmadı, çünkü bir ilke aracın güncelleme zamanlamasını manuel güncellemeler dışında bir değere ayarlıyor. İlkeyi manuel güncellemelere çevirin, ardından üretici güncellemelerini yeniden çalıştırın.",
+      "unreadable": "Breeze üretici aracının güncelleme zamanlamasını kayıt defterinden okuyamadı, bu yüzden aracı başlatmadı. Cihazdaki ajan günlüğünü kontrol edin, ardından üretici güncellemelerini yeniden çalıştırın.",
+      "policyUnknown": "Breeze üreticinin aracını başlatmadı, çünkü bir ilke Dell Command | Update'i Breeze'in yorumlayamadığı bir biçimde yönetiyor; bu yüzden Breeze aracın kendi güncellemelerini zamanlayıp zamanlamadığını anlayamıyor. İlkenin güncelleme zamanlamasını manuel güncellemelere ayarlayın veya ilkeyi kaldırın, ardından üretici güncellemelerini yeniden çalıştırın. Desteklenebilmesi için ilkenin yapısını lütfen Breeze'e de bildirin.",
+      "toolNotInstalled": "Dell Command | Update bu cihazda kurulu değil. Yeni bir kurulum kendi güncellemelerini otomatik olarak zamanladığı için Breeze onu kurmaz. Dell Command | Update'i cihaza kurun, yönetici olarak dcu-cli /configure -scheduleManual komutunu çalıştırarak manuel güncellemelere ayarlayın, ardından üretici güncellemelerini yeniden çalıştırın."
+    },
     "categoriesHeading": "Bu cihazda neler çalıştırılabilir",
     "category": {
       "bios": "BIOS",
@@ -5171,7 +5526,16 @@
       "byUnknown": "Bilinmiyor",
       "range": "{{from}}-{{to}} / {{total}}",
       "previousPage": "Önceki",
-      "nextPage": "Sonraki"
+      "nextPage": "Sonraki",
+      "observed": "Gözlemlendi",
+      "observedTools": "Bulunan araçlar: {{tools}}",
+      "observedNoTools": "Üretici aracı bulunamadı",
+      "observedVerdict": {
+        "observed": "{{vendor}}: salt okunur denetim tamamlandı",
+        "observedWithErrors": "{{vendor}}: salt okunur denetim tamamlandı, bazı okumalar başarısız oldu",
+        "platformUnsupported": "{{vendor}}: bu model üreticinin kurumsal araçları tarafından desteklenmiyor",
+        "invalid": "{{vendor}}: denetim sonucu okunamadı"
+      }
     }
   },
   "deviceHelp": {
@@ -5222,5 +5586,237 @@
       "failed": "Talebiniz gönderilemedi. Lütfen tekrar deneyin.",
       "another": "Başka bir talep gönder"
     }
+  },
+  "reinstalledBadge": {
+    "label": "{{date}} tarihinde yeniden kuruldu",
+    "title": "Bu kayıt {{at}} tarihinde yeniden kurulan bir makineyi devraldı. Yeni kurulum envanterini yeniden oluşturdu."
+  },
+  "reattachDialog": {
+    "title": "{{target}} kaydına yeniden bağla",
+    "description": "Yeni kurulum {{source}} için mevcut {{target}} kaydını kullanın; geçmişi, ilkeleri ve yapılandırması korunur.",
+    "newInstall": "Yeni kurulum",
+    "existingRecord": "Mevcut kayıt",
+    "holdingArea": "Bekleme alanı",
+    "fields": {
+      "hostname": "Ana bilgisayar adı",
+      "os": "İşletim sistemi",
+      "model": "Üretici ve model",
+      "serial": "Seri numarası",
+      "systemUuid": "Sistem UUID’si",
+      "agentVersion": "Ajan sürümü",
+      "place": "Kuruluş / konum",
+      "enrolledAt": "Kaydedildi",
+      "lastSeenAt": "Son görülme"
+    },
+    "matchedOn": "Eşleşme: {{evidence}}",
+    "evidence": {
+      "systemUuid": "sistem UUID’si",
+      "serial": "seri numarası ve üretici",
+      "hostname": "yalnızca ana bilgisayar adı",
+      "other": "bildirilen tanımlayıcılar",
+      "tpmEk": "TPM onay anahtarı"
+    },
+    "evidenceNoticeHint": "Cihazın bildirdiği donanım tanımlayıcıları. Doğrulanmadı.",
+    "evidenceNoticeTpm": "Eski kurulumun sahip olduğunu kanıtladığı TPM onay anahtarının aynısı. Bu, aynı fiziksel TPM’yi değil anahtar sürekliliğini kanıtlar; klonlanmış sanal TPM’ler anahtarları paylaşır.",
+    "consequences": "Yeni kurulum {{target}} envanterini yeniden oluşturur. Eski kurulumun kuyruktaki işleri, yetkileri ve oturumları iptal edilir ve {{source}} kaydı kullanımdan kaldırılır.",
+    "possession": "Yeni kurulumun {{target}} kaydının tanımladığı makinede çalıştığını Breeze dışında doğruladım.",
+    "acknowledgeOsChange": "Yeni kurulum {{sourceOs}}, mevcut kayıt {{targetOs}} bildiriyor. İşletim sisteminin değiştiğini onaylıyorum.",
+    "restoreDecommissioned": "{{target}} kaldırılmıştı. Bu yeniden bağlamanın parçası olarak geri yükle.",
+    "confirmNameLabel": "Onaylamak için {{hostname}} yazın",
+    "stepUpHeading": "Siz olduğunuzu doğrulayın",
+    "stepUpIntro": "Yeniden bağlama bir cihaz kaydını kullanımdan kaldırır. Devam etmek için ikinci faktörünüzle doğrulayın.",
+    "stepUpPasskeyNote": "Devam ettiğinizde tarayıcınız geçiş anahtarınızı isteyecek.",
+    "stepUpCodeLabel": "Kimlik doğrulayıcı kodu",
+    "stepUpRetry": "Bu doğrulamanın süresi doldu veya artık eşleşmiyor. Yeni bir kod girin.",
+    "noStepUpFactor": "Yeniden bağlama için bir geçiş anahtarı veya kimlik doğrulama uygulaması gerekir. Profilinizde birini ayarlayıp tekrar deneyin.",
+    "genericError": "Yeniden bağlama istenemedi. Tekrar deneyin.",
+    "cancel": "İptal",
+    "close": "Kapat",
+    "submit": "{{hostname}} kaydına yeniden bağla",
+    "submitting": "İsteniyor…",
+    "submitStepUp": "Doğrula ve yeniden bağla",
+    "requestedToast": "{{hostname}} kaydına yeniden bağlama istendi",
+    "pendingTitle": "Yeniden bağlama istendi",
+    "pendingMessage": "{{source}}, ajanı bir sonraki bağlandığında {{target}} kaydını devralır; burada başka bir şey gerekmez. İstek {{expiresAt}} tarihinde sona erer.",
+    "refusals": {
+      "device_not_found": "Cihazlardan biri artık yok veya erişiminizin dışında.",
+      "not_partner_user": "Cihazları yalnızca iş ortağı kullanıcıları yeniden bağlayabilir.",
+      "user_inactive": "Hesabınız etkin değil.",
+      "permission_denied": "Her iki cihazın kuruluşlarında cihazları düzenleme ve kaldırma izniniz olmalıdır.",
+      "org_access_denied": "Her iki cihazın kuruluşlarına erişiminiz yok.",
+      "full_admin_required": "Bekleme alanındaki bir cihazı bildirilen tanımlayıcılara göre yeniden bağlamak için tam yetkili bir iş ortağı yöneticisi gerekir.",
+      "partner_mismatch": "Cihazlar artık iş ortağınızda değil.",
+      "MFA_REQUIRED": "Yeniden bağlama, iki faktörlü kimlik doğrulamayla açılmış bir oturum gerektirir. İkinci faktörünüzle yeniden oturum açın.",
+      "target_alive": "{{hostname}} hâlâ kullanımda: kurulumu yakın zamanda kimlik doğruladı. Yeniden bağlama için eski kurulumun sessiz olması gerekir.",
+      "liveness_unknown": "{{hostname}} cihazının hâlâ kullanımda olup olmadığı kontrol edilemedi. Birazdan tekrar deneyin.",
+      "os_changed": "İşletim sistemleri farklı. İşletim sistemi değişikliğini onaylayıp tekrar deneyin.",
+      "target_changed": "{{hostname}} gösterildiğinden beri değişti (yeniden kaydoldu veya yeniden bağlandı). Güncel durumunu görmek için yeniden bağlamayı tekrar açın.",
+      "rebind_unsupported": "Yeni kurulumun ajanı yeniden bağlama için çok eski. Önce ajanı yükseltin.",
+      "source_decommissioned": "Yeni kurulumun kaydı kaldırıldı.",
+      "source_ineligible": "Bu cihaz yeniden bağlanamaz: Hızlı Destek cihazları bağlanamaz.",
+      "target_ephemeral": "{{hostname}} geçici bir cihazdır ve yeniden bağlama hedefi olamaz.",
+      "target_decommissioned": "{{hostname}} kaldırılmıştı. Ona yeniden bağlamak için geri yüklemeyi seçin.",
+      "target_ineligible": "{{hostname}} yönetilen bir kayıt değil.",
+      "target_retired": "{{hostname}} daha önceki bir yeniden bağlamayla zaten kullanımdan kaldırıldı.",
+      "device_quarantined": "Cihazlardan biri karantinada.",
+      "device_suspended": "Cihazlardan birinin ajan kimlik bilgileri askıya alınmış.",
+      "org_draining": "Cihazlardan birinin kuruluşu etkin değil.",
+      "device_in_open_intent": "Cihazlardan biri zaten bekleyen bir yeniden bağlamada.",
+      "confirm_target_name_required": "Onaylamak için mevcut cihazın adını yazın.",
+      "confirm_target_name_mismatch": "Yazılan ad {{hostname}} ile eşleşmiyor.",
+      "same_device": "Bir cihaz kendisine yeniden bağlanamaz.",
+      "invalid_target_version": "Mevcut kaydın sürümü eksik. Yeniden bağlamayı tekrar açın.",
+      "evidence_changed": "{{hostname}} için TPM anahtarı kanıtı gösterildiğinden beri değişti. Liste yeniden yüklendi: devam etmek için adı onaylayın."
+    },
+    "stepUpHeld": "Doğrulamanız bu yeniden bağlama için hâlâ geçerli.",
+    "evidenceGap": {
+      "sourceKeyChanged": "TPM anahtarı sayılmaz: yeni kurulumda incelemeyi bekleyen bir anahtar değişikliği var.",
+      "sourceKeyNotProvenByInstall": "TPM anahtarı sayılmaz: bu kurulum başlamadan önce kanıtlandı.",
+      "targetKeyChanged": "TPM anahtarı sayılmaz: eski kayıtta incelemeyi bekleyen bir anahtar değişikliği var.",
+      "keysDiffer": "İki kaydın TPM anahtarları farklı.",
+      "keyShared": "TPM anahtarı sayılmaz: iş ortağınızın başka bir cihazında aynı anahtar var (örneğin klonlanmış bir sanal makine)."
+    }
+  },
+  "deviceHeaderFacts": {
+    "ariaLabel": "Cihaz bilgileri",
+    "serial": "Seri numarası",
+    "serialShort": "Seri No",
+    "lanIp": "LAN IP adresi",
+    "warranty": {
+      "active": "Garanti bitişi {{date}}",
+      "expiring": "Garanti {{date}} tarihinde bitiyor",
+      "expired": "Garanti {{date}} tarihinde sona erdi"
+    },
+    "warrantyStatus": "Garanti: {{status}}",
+    "warrantyDetails": "Garanti ayrıntıları",
+    "manageContacts": "Kişileri yönet",
+    "more": "{{count}} tane daha",
+    "showLess": "Daha az göster",
+    "call": "{{name}} kişisini ara",
+    "loadFailed": "Bazı ayrıntılar yüklenemedi"
+  },
+  "deviceAssetRecord": {
+    "title": "Varlık kaydı",
+    "description": "Kime ulaşılacağı, nerede durduğu ve ücretini kimin ödediği."
+  },
+  "tpmKeyPanel": {
+    "title": "TPM anahtarı",
+    "loading": "TPM anahtarı durumu yükleniyor…",
+    "loadError": "TPM anahtarı durumu yüklenemedi.",
+    "attested": "Referans anahtar kaydedildi. Son kanıt: {{time}}.",
+    "noTpm": "Cihaz TPM olmadığını bildiriyor.",
+    "notAttested": "Henüz kayıtlı bir TPM referans anahtarı yok.",
+    "explainer": "Cihazın kanıtladığı ilk TPM onay anahtarı referansı olur. Aynı anahtarı kanıtlayan bir yeniden kurulum, adı yazılmadan yeniden bağlanabilir. Bu, gerçek bir TPM’yi değil anahtar sürekliliğini gösterir.",
+    "mismatch": "Cihaz {{time}} tarihinde farklı bir TPM anahtarı kanıtladı. İnceleme için bekletiliyor.",
+    "mismatchHelp": "Siz karar verene kadar bu cihazın TPM anahtarı yeniden bağlama kanıtı sayılmaz. TPM bilerek değiştirildiyse veya sıfırlandıysa kabul edin; aksi halde mevcut anahtarı koruyun.",
+    "accept": "Yeni anahtarı kabul et",
+    "acceptStepUp": "Onayla ve kabul et",
+    "dismiss": "Mevcut anahtarı koru",
+    "working": "İşleniyor…",
+    "stepUpCodeLabel": "Kimlik doğrulayıcı kodu",
+    "stepUpPasskeyNote": "Yeni anahtarı kabul etmek için geçiş anahtarınızla onaylayın.",
+    "noStepUpFactor": "Kabul etmek için hesabınızda bir geçiş anahtarı veya kimlik doğrulayıcı uygulaması olmalı.",
+    "stepUpRetry": "Bu doğrulamanın süresi doldu veya artık eşleşmiyor. Yeniden deneyin.",
+    "genericError": "TPM anahtarı değişikliği incelenemedi. Yeniden deneyin.",
+    "acceptedToast": "Yeni TPM anahtarı kabul edildi",
+    "dismissedToast": "TPM anahtarı değişikliği yok sayıldı",
+    "refusals": {
+      "mismatch_changed": "TPM anahtarı durumu gösterildiğinden beri değişti. Yeniden yüklendi.",
+      "reattach_in_progress": "Bu cihaz açık bir yeniden bağlama işleminde. Önce tamamlayın veya iptal edin.",
+      "org_draining": "Cihazın kuruluşu etkin değil.",
+      "permission_denied": "TPM anahtarı değişikliğini incelemek için cihazları düzenleme ve silme izni gerekir.",
+      "org_access_denied": "Bu cihazın kuruluşuna erişiminiz yok.",
+      "MFA_REQUIRED": "TPM anahtarı değişikliğini incelemek için hesabınızda iki faktörlü kimlik doğrulamayı açın.",
+      "device_not_found": "Cihaz bulunamadı veya TPM anahtarını inceleyemezsiniz."
+    },
+    "reviewNeedsAccess": "Cihazları düzenleme ve silme izni olan bir iş ortağı kullanıcısı bunu inceleyebilir."
+  },
+  "deviceGroupForm": {
+    "description": "Açıklama (isteğe bağlı)",
+    "partnerRefusedReason": "Kullanılamıyor: Kural, iş ortağı genelindeki gruplarda kullanılamayan bir kuruluş veya cihaz grubu koşulu içeriyor.",
+    "lagHint": "Bu kuralın zaman aralığı {{minutes}} dakikadan kısa. Zamana bağlı kurallar {{minutes}} dakikada bir yeniden değerlendirilir, bu nedenle üyelik güncellemeleri {{minutes}} dakikaya kadar gecikebilir.",
+    "notSavedTitle": "Grupla birlikte kaydedilmedi",
+    "nameRequired": "Grup adı gereklidir.",
+    "conditionRequired": "Dinamik bir gruba en az bir filtre koşulu ekleyin."
+  },
+  "groupEvaluation": {
+    "evaluated": "{{time}} değerlendirildi",
+    "pending": "Henüz değerlendirilmedi · bir değerlendirme sıraya alındı",
+    "pendingSince": "Değerlendirme sıraya alındı · son değerlendirme: {{time}}",
+    "evaluating": "Değerlendiriliyor…",
+    "refresh": "Yenile",
+    "refreshFailed": "Grup yenilenemedi",
+    "stillQueued": "Hâlâ sırada. Kısa süre sonra tekrar bakın.",
+    "retryAfter_one": "Grup bir dakikadan kısa süre önce yenilendi. {{count}} saniye sonra yeniden deneyin.",
+    "retryAfter_other": "Grup bir dakikadan kısa süre önce yenilendi. {{count}} saniye sonra yeniden deneyin."
+  },
+  "unconvertedFilters": {
+    "title_one": "{{count}} kayıtlı filtre cihaz grubuna dönüştürülemedi",
+    "title_other": "{{count}} kayıtlı filtre cihaz grubuna dönüştürülemedi",
+    "intro": "Kayıtlı filtreler cihaz gruplarına dönüştürülüyor. Bu filtreler dönüştürülemedi. Bir filtreyi düzenleyicide açıp kuralını düzeltin ve grup olarak kaydedin veya filtreyi indirin.",
+    "openInEditor": "Düzenleyicide aç",
+    "download": "JSON indir",
+    "loadFailed": "Dönüştürülemeyen kayıtlı filtreler yüklenemedi.",
+    "retry": "Yeniden dene",
+    "truncated": "Burada listelenenlerden daha fazla kayıtlı filtre dönüştürülmedi. Listeyi daraltmak için bir kuruluş seçin.",
+    "retryStateUnavailable": "Dönüştürülemeyen bazı kayıtlı filtreler şu anda listelenmeyebilir.",
+    "reasons": {
+      "invalid_json": "Filtrenin kayıtlı kuralı okunamadı.",
+      "invalid_filter": "Kural, cihaz gruplarında kullanılamayan bir alan, işleç veya değer içeriyor.",
+      "partner_group_reference": "Kural, kuruluş gruplarında kullanılamayan iş ortağı genelindeki bir gruba başvuruyor.",
+      "cycle": "Kural, kendileri de bu filtreye başvuran gruplara başvuruyor.",
+      "id_conflict": "Aynı kimliğe sahip bir cihaz grubu zaten var.",
+      "evaluation_failed": "Kural henüz değerlendirilemedi. Değerlendirme otomatik olarak yeniden denenecek.",
+      "classification_failed": "Bu kayıtlı filtre kontrol edilemedi. Düzenleyicide açıp yeniden kaydedin; hâlâ burada görünüyorsa destek ile iletişime geçin.",
+      "unknown": "Filtre dönüştürülemedi."
+    }
+  },
+  "deviceGroupMenu": {
+    "trigger": "Gruplar",
+    "title": "Cihaz grupları",
+    "showing": "Gösteriliyor",
+    "searchPlaceholder": "Grup ara",
+    "createdByMe": "Oluşturduğum gruplar",
+    "all": "Tümü",
+    "savedFilters": "Kayıtlı filtreler",
+    "empty": "Henüz cihaz grubu yok. Bir filtre oluşturup grup olarak kaydedin.",
+    "noMatches": "Aramanızla eşleşen grup yok.",
+    "loadFailed": "Cihaz grupları yüklenemedi.",
+    "retry": "Yeniden dene",
+    "applyTitle": "“{{name}}” grubundaki cihazları göster",
+    "applySavedFilterTitle": "“{{name}}” adlı kayıtlı filtreyi uygula",
+    "editRuleTitle": "“{{name}}” grubunun kuralını filtre olarak düzenle",
+    "setDefaultTitle": "Cihaz listesi açıldığında bu grubu göster",
+    "defaultSetTitle": "Cihaz listesi açıldığında gösterilir. Bu ayarı kapatmak için seçin.",
+    "manage": "Cihaz gruplarını yönet",
+    "saveAsGroup": "Grup olarak kaydet…",
+    "saveAsGroupTitle": "Geçerli filtreyi cihaz grubu olarak kaydet",
+    "buildFilterFirst": "Önce bir filtre oluşturun",
+    "listShowsGroup": "Liste bir grubu gösteriyor. Ondan yeni bir grup oluşturmak için önce grubun kuralını düzenleyin.",
+    "notSaved": {
+      "search": "Arama metni",
+      "vpn": "VPN filtresi",
+      "deviceClass": "Cihaz sınıfı",
+      "sort": "Sıralama düzeni",
+      "columns": "Sütun seçimi",
+      "pageSize": "Sayfa boyutu"
+    },
+    "makePartnerWide": "İş ortağı genelinde grup oluştur…",
+    "makePartnerWideTitle": "Aynı kuralla tüm kuruluşlar için bir grup oluştur",
+    "makePartnerWideConfirmTitle": "“{{name}}” grubundan iş ortağı genelinde bir grup oluşturulsun mu?",
+    "makePartnerWideMessage": "Bu işlem, aynı kuralla tüm kuruluşlar için yeni bir grup oluşturur. “{{name}}” adlı kuruluş grubu olduğu gibi kalır ve bu grubu kullanan her şey onu kullanmaya devam eder.",
+    "makePartnerWideConfirm": "İş ortağı genelinde grup oluştur",
+    "partnerWideCreated": "İş ortağı genelindeki “{{name}}” grubu oluşturuldu",
+    "partnerWideFailed": "İş ortağı genelindeki grup oluşturulamadı",
+    "editingRule": "“{{name}}” grubunun kuralı düzenleniyor",
+    "ruleChanged": "Filtre artık grubun kuralıyla eşleşmiyor.",
+    "saveAsNewGroup": "Yeni grup olarak kaydet…",
+    "updateGroup": "Grubu güncelle…",
+    "updateConfirmTitle": "“{{name}}” grubunun kuralı güncellensin mi?",
+    "updateConfirmMessage": "Yeni kural, bu grubun kullanıldığı her yerde geçerli olur. Gruba başvuran tüm ilkeler, otomasyonlar ve hedefler, yeni kuralla eşleşen cihazlar üzerinde işlem yapar.",
+    "updateConfirmStale": "Siz düzenlemeye başladıktan sonra biri bu grubun kuralını değiştirdi. Güncelleme, bu değişikliğin yerine sizin filtrenizi koyar.",
+    "updateConfirm": "Grubu güncelle",
+    "updated": "“{{name}}” grubunun kuralı güncellendi",
+    "updateFailed": "Grup güncellenemedi"
   }
 }

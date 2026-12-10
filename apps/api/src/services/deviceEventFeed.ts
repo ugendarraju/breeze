@@ -116,11 +116,6 @@ export interface DeviceEventFeedFilters {
   limit: number;
   actions?: string[];
   includeAutomated: boolean;
-  /**
-   * Whether `search` also matches the free-form `details` JSON (REST: yes). The W13 AI tool passes false: it never
-   * returns `details`, actor emails or IPs (W13-D4), so matching on them would turn `search` into an oracle.
-   */
-  searchDetails?: boolean;
   withTotal: boolean;
 }
 
@@ -210,13 +205,16 @@ export async function queryDeviceEventFeed(
   // __tests__/integration/deviceEventsFeedIndexes.integration.test.ts.
   const commonConditions: SQL[] = [eq(auditLogs.orgId, device.orgId)];
 
+  // `search` matches only the fields the response returns as stored: the
+  // action and the resource name. The response returns `details` redacted
+  // (AI provenance ids and secrets removed), so the stored `details` JSON is
+  // not matched.
   if (search) {
     const term = `%${search}%`;
     commonConditions.push(
       or(
         ilike(auditLogs.action, term),
         ilike(auditLogs.resourceName, term),
-        ...(filters.searchDetails === false ? [] : [sql`${auditLogs.details}::text ILIKE ${term}`])
       )!
     );
   }
@@ -453,6 +451,21 @@ const actionLabels: Record<string, string> = {
   'device.site_assignment_confirmed': 'Site assignment confirmed (suggestions off)',
   'device.site_assignment_unconfirmed': 'Site assignment confirmation cleared (suggestions on)',
   'device.decommission': 'Device decommissioned',
+  // #8318 reinstall reattach: written on the TARGET record (and the source's
+  // org) by services/deviceReattach/audit.ts and reinstallCandidates/notify.ts.
+  'device.reinstall_suspected': 'Possible reinstall detected',
+  'device.reinstall.requested': 'Reattach of a reinstalled machine requested',
+  'device.reinstall.staged': 'Reattach staged by the new install',
+  'device.reinstall.cancelled': 'Reattach cancelled',
+  'device.reinstall.expired': 'Reattach request expired',
+  'device.reinstall.reattached': 'Reinstalled machine reattached',
+  // #8318 wave T2: an operator's review of a held TPM key change
+  // (services/tpmBaseline). `device.tpm_baseline.recorded` / `.mismatch` are
+  // written since wave T1 by the agent's attestation
+  // (services/tpmAttestation completeAttestation) with actor_type 'agent', so
+  // NON_AGENT_ACTOR keeps them out of the deliberate feed and they need no label.
+  'device.tpm_baseline.mismatch_accepted': 'New TPM key accepted as the baseline',
+  'device.tpm_baseline.mismatch_dismissed': 'Held TPM key change dismissed',
   'device.agent_token.rotate': 'Agent token rotated',
   'device.patch.install.queue': 'Patch installation queued',
   'device.patch.rollback.queue': 'Patch rollback queued',
@@ -504,6 +517,7 @@ const actionLabels: Record<string, string> = {
   'alert.suppress': 'Alert suppressed',
   'config_policy.assign': 'Configuration policy assigned',
   'config_policy.unassign': 'Configuration policy unassigned',
+  'config_policy.assignment_update': 'Configuration policy assignment changed',
   'deployment.create': 'Software deployment created',
   'deployment.start': 'Software deployment started',
   'deployment.cancel': 'Software deployment cancelled',

@@ -297,6 +297,24 @@ describe('AiUsagePage effective budget panel (#6004)', () => {
     expect(chip.textContent).toContain('Default');
     expect(chip.tagName).not.toBe('A');
   });
+
+  // #13578 — an organization user without organizations:read gets only the
+  // session timeout from effective-settings. No aiBudgets is not "every value
+  // is the default": the panel says the budget is unavailable.
+  it('an answer without aiBudgets reads as unavailable, never as the defaults', async () => {
+    fetchWithAuth.mockImplementation((url: string) => {
+      if (url === '/ai/usage') return Promise.resolve(jsonRes(usageBody('platform')));
+      if (url.startsWith('/ai/admin/sessions')) return Promise.resolve(jsonRes({ data: [] }));
+      if (url === '/orgs/organizations/org-1/effective-settings') {
+        return Promise.resolve(jsonRes({ effective: { security: { sessionTimeout: 45 } } }));
+      }
+      return Promise.resolve(jsonRes({ data: [] }));
+    });
+    const { findByTestId, queryByTestId } = renderPage();
+
+    expect(await findByTestId('ai-effective-budget-unavailable')).toBeTruthy();
+    expect(queryByTestId('ai-effective-budget-source-messagesPerHourPerOrg')).toBeNull();
+  });
 });
 
 describe('AiUsagePage with the switcher on All organizations (#6004)', () => {
@@ -432,4 +450,32 @@ describe('AiUsagePage Buy credits link (#9450)', () => {
     expect(r.getByText('Tokens this month')).toBeTruthy();
   });
 
+});
+
+describe('AiUsagePage sessions removed by retention (#4342 W4)', () => {
+  const session = (over: Record<string, unknown>) => ({
+    id: 's-1', userId: 'u-1', title: null, model: 'claude', turnCount: 3, totalCostCents: 12, status: 'closed',
+    flaggedAt: null, flaggedBy: null, flagReason: null, createdAt: '2026-01-02T03:04:05Z', ...over,
+  });
+  function mockSessions(rows: unknown[]) {
+    fetchWithAuth.mockImplementation((url: string) => {
+      if (url === '/ai/usage') return Promise.resolve(jsonRes(usageBody()));
+      if (url.startsWith('/ai/admin/sessions')) return Promise.resolve(jsonRes({ data: rows }));
+      return Promise.resolve(jsonRes({ data: [] }));
+    });
+  }
+
+  it('labels a purged session "Removed by retention" instead of Untitled', async () => {
+    mockSessions([session({ transcriptPurgedAt: '2027-02-01T03:15:00Z' })]);
+    const r = renderPage();
+    await waitFor(() => expect(r.getByTestId('ai-usage-session-title-s-1')).toHaveTextContent('Removed by retention'));
+    expect(r.getByTestId('ai-usage-session-title-s-1')).not.toHaveTextContent('Untitled');
+  });
+
+  it('keeps Untitled when the session was not purged', async () => {
+    mockSessions([session({ transcriptPurgedAt: null })]);
+    const r = renderPage();
+    await waitFor(() => expect(r.getByTestId('ai-usage-session-title-s-1')).toHaveTextContent('Untitled'));
+    expect(r.getByTestId('ai-usage-session-title-s-1')).not.toHaveTextContent('Removed by retention');
+  });
 });

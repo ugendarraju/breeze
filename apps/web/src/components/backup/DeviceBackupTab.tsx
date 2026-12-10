@@ -27,6 +27,7 @@ import {
   stripInlineIndexDropNote,
   type ActiveBackupJob,
   type BackupFailureCategory,
+  type BackupFailureCause,
   type BackupJobDataAccounting,
 } from '@breeze/shared';
 import DeviceBackupActiveJobs from './DeviceBackupActiveJobs';
@@ -35,9 +36,10 @@ import { showToast } from '../shared/Toast';
 import { navigateTo } from '@/lib/navigation';
 import { loginPathWithNext } from '../../lib/authScope';
 import BackupFailureCategoryBadge, { BackupFailureCategoryHint } from './BackupFailureCategoryBadge';
-import { stripInternalTagPrefix, truncateErrorSummary } from './backupErrorText';
+import { formatSkipReason, isSkippedBackupMessage, stripInternalTagPrefix, truncateErrorSummary } from './backupErrorText';
 import AlphaBadge from '../shared/AlphaBadge';
 import { useTranslation } from 'react-i18next';
+import { retentionBlockedMessageKey, type RetentionBlockedReason } from './retentionBlockedReason';
 import '../../lib/i18n';
 
 // `partial` is terminal but degraded: a restorable snapshot exists while a large
@@ -79,6 +81,7 @@ type BackupJob = {
   // by the job's own status rather than always as an error.
   errorLog?: string | null;
   failureCategory?: BackupFailureCategory | null;
+  failureCause?: BackupFailureCause | null;
   // Absent on an older API during a rolling deploy.
   dataAccounting?: BackupJobDataAccounting | null;
 };
@@ -102,7 +105,8 @@ type Snapshot = {
   immutabilityEnforcement?: 'application' | 'provider' | null;
   requestedImmutabilityEnforcement?: 'application' | 'provider' | null;
   immutabilityFallbackReason?: string | null;
-  retentionBlockedReason?: 'legal_hold' | 'immutable_until' | null;
+  /** What keeps retention from removing it; a value this build does not know reads as a generic message. */
+  retentionBlockedReason?: RetentionBlockedReason | (string & {}) | null;
 };
 
 type BackupStatus = {
@@ -499,6 +503,7 @@ export default function DeviceBackupTab({ deviceId, deviceStatus, timezone }: De
     splitReparseSkipNotice(stripInlineIndexDropNote(lastJob?.errorLog).warning);
   const lastJobFailed = lastJobStatus === 'failed';
   const lastFailureCategory = lastJobFailed ? (lastJob?.failureCategory ?? null) : null;
+  const lastFailureCause = lastJobFailed ? (lastJob?.failureCause ?? null) : null;
   // #5396: distinct from the generic "completed with warnings" framing — this
   // run has a concrete, agent-reported count of files that failed to read or
   // upload (still under the `partial` threshold), which the banner should name.
@@ -647,9 +652,15 @@ export default function DeviceBackupTab({ deviceId, deviceStatus, timezone }: De
                   const cfg = jobStatusConfig[jStatus] ?? jobStatusConfig.pending;
                   const Icon = cfg.icon;
                   const errorCount = job.errorCount ?? 0;
-                  const jobDiagnostic = splitReparseSkipNotice(
+                  const rawJobDiagnostic = splitReparseSkipNotice(
                     stripInlineIndexDropNote(job.errorLog ? stripInternalTagPrefix(job.errorLog) : null).warning
                   ).diagnostic;
+                  const jobSkipped = isSkippedBackupMessage(jStatus, rawJobDiagnostic);
+                  const jobDiagnostic = jobSkipped && rawJobDiagnostic
+                    ? formatSkipReason(rawJobDiagnostic, (iso) => formatTime(iso, effectiveZone))
+                    : rawJobDiagnostic;
+                  // A completed job's text is a degradation note, not an error.
+                  const jobDiagnosticSeverity = jobSkipped ? 'neutral' : jStatus === 'completed' ? 'warning' : 'error';
                   return (
                     <tr key={job.id} className="border-b last:border-0">
                       <td className="py-2 pr-4 capitalize text-foreground">
@@ -684,7 +695,7 @@ export default function DeviceBackupTab({ deviceId, deviceStatus, timezone }: De
                       </td>
                       <td className="py-2">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <BackupFailureCategoryBadge category={job.failureCategory} />
+                          <BackupFailureCategoryBadge category={job.failureCategory} cause={job.failureCause} skipped={jobSkipped} />
                           {errorCount > 0 ? (
                             <span
                               data-testid="backup-job-error-count"
@@ -697,13 +708,21 @@ export default function DeviceBackupTab({ deviceId, deviceStatus, timezone }: De
                             !job.failureCategory && !jobDiagnostic && <span className="text-muted-foreground">0</span>
                           )}
                           {jobDiagnostic && (
-                            <span
-                              data-testid="backup-job-error-summary"
-                              title={jobDiagnostic}
-                              className="text-xs text-muted-foreground"
-                            >
-                              {truncateErrorSummary(jobDiagnostic)}
-                            </span>
+                            <>
+                              {jobDiagnosticSeverity === 'warning' && (
+                                <span data-testid="backup-job-warning-label" className="text-xs font-semibold text-warning">
+                                  {t('deviceBackupTab.warningLabel')}:
+                                </span>
+                              )}
+                              <span
+                                data-testid="backup-job-error-summary"
+                                data-severity={jobDiagnosticSeverity}
+                                title={jobDiagnostic}
+                                className={cn('text-xs', jobDiagnosticSeverity === 'warning' ? 'text-warning' : 'text-muted-foreground')}
+                              >
+                                {truncateErrorSummary(jobDiagnostic)}
+                              </span>
+                            </>
                           )}
                         </div>
                       </td>
@@ -746,7 +765,7 @@ export default function DeviceBackupTab({ deviceId, deviceStatus, timezone }: De
                   : t('deviceBackupTab.lastBackupCompletedWithWarnings')}
             </p>
             <p className="mt-1 whitespace-pre-line break-words opacity-90">{lastJobDiagnostic}</p>
-            {lastFailureCategory && <BackupFailureCategoryHint category={lastFailureCategory} className="mt-2" />}
+            {lastFailureCategory && <BackupFailureCategoryHint category={lastFailureCategory} cause={lastFailureCause} className="mt-2" />}
           </div>
         </div>
       )}
@@ -948,7 +967,7 @@ export default function DeviceBackupTab({ deviceId, deviceStatus, timezone }: De
                   {t('deviceBackupTab.theseActionsApplyOnlyToTheSelectedRestore')} </p>
                 {selectedSnapshot.retentionBlockedReason && (
                   <p className="text-xs text-muted-foreground">
-                    {t('deviceBackupTab.retentionCleanupIsCurrentlyBlockedBy')} {selectedSnapshot.retentionBlockedReason === 'legal_hold' ? 'legal hold' : 'immutability'} {t('deviceBackupTab.forThisRestorePoint')} </p>
+                    {t(/* i18n-dynamic */ retentionBlockedMessageKey(selectedSnapshot.retentionBlockedReason))}</p>
                 )}
                 <div>
                   <label className="text-xs font-medium text-muted-foreground">{t('deviceBackupTab.reason2')}</label>

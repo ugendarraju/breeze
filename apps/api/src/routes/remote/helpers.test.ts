@@ -153,7 +153,7 @@ describe('buildRemoteSessionPromptPayload', () => {
 
   it('feeds the PARTNER (MSP) name into technicianDisplay, not the client org name', async () => {
     rigTechSelect(Promise.resolve([{ name: 'Billy Tech', email: 'billy@example.com' }]));
-    rigPartnerSelect(Promise.resolve([{ name: 'Olive Technology' }]));
+    rigPartnerSelect(Promise.resolve([{ name: 'Fabrikam MSP' }]));
 
     const prompt = await buildRemoteSessionPromptPayload(DEVICE, 'user-1');
 
@@ -165,7 +165,7 @@ describe('buildRemoteSessionPromptPayload', () => {
       // Flat identity fields — the agent and assist app read the top-level keys.
       technicianName: 'Billy Tech',
       technicianEmail: 'billy@example.com',
-      orgName: 'Olive Technology', // partner name — NOT the client org name
+      orgName: 'Fabrikam MSP', // partner name — NOT the client org name
       // #10190 W06: the payload carries the resolved policy; true by default.
       allowUserEndSession: true,
     });
@@ -386,7 +386,8 @@ describe('resolveRemoteSessionPromptConfig', () => {
     const cfg = await resolveRemoteSessionPromptConfig('dev-1');
     expect(cfg).toEqual({
       mode: 'notify',
-      consentUnavailableBehavior: 'proceed',
+      // No answer blocks by default; proceeding is an explicit policy choice.
+      consentUnavailableBehavior: 'block',
       notifyOnEnd: true,
       showIndicator: true,
       identityLevel: 'name_email',
@@ -532,8 +533,92 @@ describe('resolveRemoteSessionPromptConfig', () => {
     })]);
     await expect(resolveRemoteSessionPromptConfig('dev-1')).resolves.toMatchObject({
       mode: 'notify',
-      consentUnavailableBehavior: 'proceed',
+      consentUnavailableBehavior: 'block',
     });
+  });
+});
+
+describe('resolveRemoteSessionPromptConfig with a restrict-only remote_access row', () => {
+  const RESTRICTION = {
+    featureType: 'remote_access',
+    sourcePolicyId: 'policy-kiosk',
+    sourceLevel: 'device_group',
+    inlineSettings: null,
+  };
+  const WINNER = { featureType: 'remote_access', sourcePolicyId: 'policy-org', inlineSettings: null };
+
+  function rigLinkSelect(result: unknown[]) {
+    select.mockReturnValueOnce({
+      from: vi.fn().mockReturnValue({
+        leftJoin: vi.fn().mockReturnValue({
+          where: vi.fn().mockReturnValue({ limit: vi.fn().mockResolvedValue(result) }),
+        }),
+      }),
+    } as never);
+  }
+
+  function row(overrides: Record<string, unknown> = {}) {
+    return {
+      linkId: 'link-x',
+      linkInlineSettings: { sessionPromptMode: 'notify' },
+      settingsId: 'settings-x',
+      sessionPromptMode: 'notify',
+      consentUnavailableBehavior: 'proceed',
+      notifyOnSessionEnd: true,
+      showActiveIndicator: true,
+      technicianIdentityLevel: 'name_email',
+      allowUserEndSession: true,
+      ...overrides,
+    };
+  }
+
+  beforeEach(() => {
+    select.mockReset();
+    resolveEffectiveConfig.mockReset();
+  });
+
+  it('applies the restriction over the defaults when no other remote_access policy applies', async () => {
+    resolveEffectiveConfig.mockResolvedValue({
+      deviceId: 'dev-1',
+      features: {},
+      restrictOnlyFeatures: { remote_access: RESTRICTION },
+    });
+    rigLinkSelect([row({ sessionPromptMode: 'consent', consentUnavailableBehavior: 'block', showActiveIndicator: false })]);
+
+    await expect(resolveRemoteSessionPromptConfig('dev-1')).resolves.toMatchObject({
+      mode: 'consent',
+      consentUnavailableBehavior: 'block',
+      // The restriction cannot switch the on-screen indicator off.
+      showIndicator: true,
+    });
+  });
+
+  it('takes the stricter prompt setting field by field from the winner and the restriction', async () => {
+    resolveEffectiveConfig.mockResolvedValue({
+      deviceId: 'dev-1',
+      features: { remote_access: WINNER },
+      restrictOnlyFeatures: { remote_access: RESTRICTION },
+    });
+    // Winner first, then the restriction.
+    rigLinkSelect([row({ sessionPromptMode: 'off', consentUnavailableBehavior: 'block', notifyOnSessionEnd: false, allowUserEndSession: true })]);
+    rigLinkSelect([row({ sessionPromptMode: 'consent', consentUnavailableBehavior: 'proceed', notifyOnSessionEnd: true, allowUserEndSession: false })]);
+
+    await expect(resolveRemoteSessionPromptConfig('dev-1')).resolves.toMatchObject({
+      mode: 'consent',
+      consentUnavailableBehavior: 'block',
+      notifyOnEnd: true,
+      allowUserEndSession: true,
+    });
+  });
+
+  it('refuses the start when the restriction settings cannot be read', async () => {
+    resolveEffectiveConfig.mockResolvedValue({
+      deviceId: 'dev-1',
+      features: {},
+      restrictOnlyFeatures: { remote_access: RESTRICTION },
+    });
+    rigLinkSelect([]);
+    await expect(resolveRemoteSessionPromptConfig('dev-1')).rejects.toBeInstanceOf(RemoteSessionPromptPolicyError);
   });
 });
 

@@ -127,8 +127,8 @@ type restartScriptOptions struct {
 // buildRestartScript renders the PowerShell helper script. Extracted from
 // RestartWithHelper so it can be unit-tested for shell-injection safety and
 // for backward-compatible behavior when the user-helper paths are unset
-// (issue #816). Single-quote escaping doubles single quotes, matching the
-// established convention for the agent path.
+// (issue #816). Paths are escaped with psscript.EscapeSingleQuoted, which
+// doubles every PowerShell single-quote character.
 //
 // Error handling: PowerShell's Copy-Item is a non-terminating cmdlet by
 // default — a failed Copy (locked file, ACL denied, disk full) does NOT
@@ -149,8 +149,8 @@ type restartScriptOptions struct {
 //     we've tried and the failure log captures the cause),
 //   - keeps Remove-Item cleanups outside the try/catch so they always run.
 func buildRestartScript(opts restartScriptOptions) string {
-	safeAgent := strings.ReplaceAll(opts.Agent.Temp, "'", "''")
-	safeAgentTarget := strings.ReplaceAll(opts.Agent.Target, "'", "''")
+	safeAgent := psscript.EscapeSingleQuoted(opts.Agent.Temp)
+	safeAgentTarget := psscript.EscapeSingleQuoted(opts.Agent.Target)
 
 	// nil-as-absent: the type system now guarantees both helper paths come as
 	// a single unit, so we cannot land in the half-set state the pre-PR-B
@@ -158,15 +158,15 @@ func buildRestartScript(opts restartScriptOptions) string {
 	hasHelper := opts.UserHelper != nil
 	var safeHelper, safeHelperTarget string
 	if hasHelper {
-		safeHelper = strings.ReplaceAll(opts.UserHelper.Temp, "'", "''")
-		safeHelperTarget = strings.ReplaceAll(opts.UserHelper.Target, "'", "''")
+		safeHelper = psscript.EscapeSingleQuoted(opts.UserHelper.Temp)
+		safeHelperTarget = psscript.EscapeSingleQuoted(opts.UserHelper.Target)
 	}
 
 	hasBackup := opts.Backup != nil
 	var safeBackup, safeBackupTarget string
 	if hasBackup {
-		safeBackup = strings.ReplaceAll(opts.Backup.Temp, "'", "''")
-		safeBackupTarget = strings.ReplaceAll(opts.Backup.Target, "'", "''")
+		safeBackup = psscript.EscapeSingleQuoted(opts.Backup.Temp)
+		safeBackupTarget = psscript.EscapeSingleQuoted(opts.Backup.Target)
 	}
 
 	// The exe lock on a running breeze-backup.exe would otherwise block its
@@ -343,12 +343,20 @@ func RestartWithHelper(agent BinaryPair, userHelper *BinaryPair, backup *BinaryP
 	return nil
 }
 
-func startWindowsRollbackHelper(journalPath string, operation windowsRollbackOperation) error {
-	journal, err := readRollbackJournal(journalPath)
+// startWindowsRollbackHelper runs the detached helper for a journal that has
+// already been verified (loadBoundRollbackJournal). It never reads the file
+// again: the script is built from the verified journal, so the paths it
+// receives are the agent's own, each quoted as one PowerShell literal.
+func startWindowsRollbackHelper(journalPath string, journal rollbackSwapJournal, operation windowsRollbackOperation) error {
+	// The helper copies by path after the services stop; it copies a backup
+	// only if its bytes still have the digest taken here from the checked
+	// file (rollbackBackupDigests), so a backup changed in between is never
+	// installed.
+	digests, err := rollbackBackupDigests(journal)
 	if err != nil {
 		return err
 	}
-	script, err := buildWindowsRollbackScript(windowsRollbackScriptOptions{JournalPath: journalPath, Journal: journal, Operation: operation})
+	script, err := buildWindowsRollbackScript(windowsRollbackScriptOptions{JournalPath: journalPath, Journal: journal, Operation: operation, BackupDigests: digests})
 	if err != nil {
 		return err
 	}
@@ -368,14 +376,14 @@ func startWindowsRollbackHelper(journalPath string, operation windowsRollbackOpe
 // RestartAfterRollback delegates the stop/swap/start boundary to a detached
 // process. A prepared journal means the live executable set has not changed
 // yet; the helper stops every owned Windows process before applying it.
-func RestartAfterRollback(journalPath string) error {
+func RestartAfterRollback(journalPath string, binding RollbackJournalBinding) error {
 	if rollbackRecoveryRestartScheduled.Swap(false) {
 		return nil
 	}
 	if journalPath != "" {
-		journal, err := readRollbackJournal(journalPath)
+		journal, err := loadBoundRollbackJournal(journalPath, binding)
 		if err == nil && journal.State == "prepared" {
-			return startWindowsRollbackHelper(journalPath, windowsRollbackSwap)
+			return startWindowsRollbackHelper(journalPath, journal, windowsRollbackSwap)
 		}
 		if err != nil && !os.IsNotExist(err) {
 			return err
@@ -407,11 +415,9 @@ func startDetachedServiceRestart(tempPattern string) error {
 	return cmd.Process.Release()
 }
 
-func recoverRollbackSwapPlatform(journalPath string) error {
-	journal, err := readRollbackJournal(journalPath)
-	if err != nil {
-		return err
-	}
+// recoverRollbackSwapPlatform applies a journal RecoverRollbackSwap verified:
+// its paths are the agent's own, including those the prepared branch deletes.
+func recoverRollbackSwapPlatform(journalPath string, journal rollbackSwapJournal) error {
 	if journal.State == "prepared" || journal.State == "committed" {
 		// A prepared Windows journal has not touched live executables, and a
 		// committed one only retains cleanup material. Both are safe in-process.
@@ -421,12 +427,12 @@ func recoverRollbackSwapPlatform(journalPath string) error {
 				return err
 			}
 		}
-		return recoverRollbackSwapInline(journalPath)
+		return recoverRollbackSwapInline(journalPath, journal)
 	}
 	if journal.State != "swapping" && journal.State != "swapped" {
 		return fmt.Errorf("unsupported Windows rollback journal state %q", journal.State)
 	}
-	if err := startWindowsRollbackHelper(journalPath, windowsRollbackRecover); err != nil {
+	if err := startWindowsRollbackHelper(journalPath, journal, windowsRollbackRecover); err != nil {
 		return err
 	}
 	rollbackRecoveryRestartScheduled.Store(true)

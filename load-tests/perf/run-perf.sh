@@ -2,7 +2,7 @@
 # load-tests/perf/run-perf.sh — one measured perf run (scaling W07, #8146).
 #   run-perf.sh --profile nightly-200|smoke --out-dir <dir> [--label clean|inject]
 # Brings up this checkout's wt-stack, runs the W02 simulator under sample.sh, and
-# writes $OUT/{idle.csv,samples.csv,agentsim.json,hardware.json,stack.json,kpi.json}.
+# writes $OUT/{idle.csv,samples.csv,samples.contexts.csv,agentsim.json,hardware.json,stack.json,kpi.json}.
 #   run-perf.sh --storm <scenario> --out-dir <dir> [-- storm.sh flags...]   (#8642)
 # Storm mode brings up the same throwaway stack (admission enforce, caddy port
 # pinned) and runs load-tests/agentsim/storm.sh instead of the KPI run; the
@@ -109,8 +109,9 @@ cleanup() {
   if ! ( cd "$REPO" && pnpm wt-stack down ); then
     echo "run-perf: pnpm wt-stack down failed; a stack may still be running on this host" >&2
     # A run that leaves a stack behind must not look green: the next run on a
-    # persistent runner would collide with it.
-    [ "$rc" -eq 0 ] && rc=1
+    # persistent runner would collide with it. That includes a storm gate miss
+    # (3), which the workflow may keep warn-only; a harness failure may not (#11623).
+    if [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ]; then rc=1; fi
   fi
   rm -rf "$SIM/.state"
   rm -f "$ENV_FILE"
@@ -163,7 +164,16 @@ if [ -n "$STORM" ]; then
 fi
 echo "run-perf: profile=$PROFILE label=$LABEL duration=$DURATION out=$OUT" >&2
 echo "$LABEL" >"$OUT/label.txt"
-( cd "$REPO" && pnpm wt-stack up )
+# --rebuild: build the dev images from THIS checkout. Without it compose reuses
+# whatever breeze-{api,web,portal}:dev the persistent runner already has; from
+# 2026-11-05 to 11-14 that was one build, and once a file reached the containers
+# only through the image (#11544) web/portal crash-looped (#11623). The build
+# runs here, before the idle sample and the measured window; unchanged layers
+# come from the build cache, so only a real source change costs build time.
+( cd "$REPO" && pnpm wt-stack up --rebuild )
+docker image inspect --format '{{index .RepoTags 0}} {{.Id}} created {{.Created}}' \
+  breeze-api:dev breeze-web:dev breeze-portal:dev >&2 \
+  || echo "run-perf: could not inspect the dev images; the log has no record of what was measured" >&2
 
 # --- 3. Lab setup (W06's scripts, unchanged).
 mkdir -p "$SIM/.state"
@@ -174,6 +184,8 @@ chmod 700 "$SIM/.state"
 if [ -n "$STORM" ]; then
   ulimit -n 16384 2>/dev/null || true
   storm_rc=0
+  # Never let an earlier run's report stand in for this one (#11623).
+  rm -f "$OUT/storm.json"
   mark="$(mktemp)"
   "$SIM/storm.sh" "$STORM" ${STORM_ARGS[@]+"${STORM_ARGS[@]}"} &
   SIM_PID=$!
@@ -257,5 +269,6 @@ echo '{"profile":"wt-stack-dev","role":"all","admissionMode":"observe","e2eMode"
 
 node "$HERE/cli.mjs" build --report "$OUT/agentsim.json" --samples "$OUT/samples.csv" --idle "$OUT/idle.csv" \
   --hardware "$OUT/hardware.json" --stack "$OUT/stack.json" \
+  --contexts "$OUT/samples.contexts.csv" \
   --git-sha "$(git -C "$REPO" rev-parse HEAD)" --profile "$PROFILE" --out "$OUT/kpi.json"
 echo "run-perf: wrote $OUT/kpi.json" >&2

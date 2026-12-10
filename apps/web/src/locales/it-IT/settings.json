@@ -84,6 +84,22 @@
     "headerLinks": {
       "fixMemoryReport": "Memoria delle correzioni",
       "fleetDesignReport": "Progettazione flotta"
+    },
+    "stop": {
+      "action": "Interrompi",
+      "ariaLabel": "Interrompi l'esecuzione di {{agent}}",
+      "confirmTitle": "Interrompere questa esecuzione?",
+      "confirmBody": "L'esecuzione si interrompe al passaggio successivo e non viene eseguito altro. Ciò che ha già fatto non viene annullato.",
+      "confirmBodyAwaitingApproval": "I suoi passaggi di approvazione in sospeso restano a un approvatore, che può decidere o lasciarli scadere.",
+      "confirm": "Interrompi esecuzione",
+      "stopped": "Esecuzione interrotta. Non verrà eseguito altro.",
+      "failed": "Impossibile interrompere l'esecuzione.",
+      "alreadyStopped": "Questa esecuzione era già stata interrotta.",
+      "alreadyFinished": "Questa esecuzione era già terminata, quindi non c'era nulla da interrompere.",
+      "reasons": {
+        "stoppedByUser": "Interrotta da una persona",
+        "agentDisabled": "Interrotta perché l'agente è stato disattivato"
+      }
     }
   },
   "aiDataPolicy": {
@@ -123,7 +139,15 @@
     "retentionKeepDays": "Conserva per (giorni)",
     "retentionKeepForever": "Conserva per sempre",
     "retentionBreezeDefault": "Predefinito di Breeze: {{days}} giorni",
-    "partnerRetentionHelp": "Scegli per quanto tempo conservare gli output degli strumenti IA, o conservali per sempre. Gli output più vecchi vengono sostituiti da un segnaposto durante l'esecuzione notturna."
+    "partnerRetentionHelp": "Scegli per quanto tempo conservare gli output degli strumenti IA, o conservali per sempre. Gli output più vecchi vengono sostituiti da un segnaposto durante l'esecuzione notturna.",
+    "transcriptLabel": "Conserva le conversazioni IA dei tecnici per (giorni)",
+    "transcriptHelp": "Quando l'applicazione della conservazione è attiva, le conversazioni più vecchie perdono messaggi, titoli e dettagli degli strumenti nell'esecuzione notturna; il record della sessione mantiene costo, modello e numero di turni. Le conversazioni segnalate vengono conservate. Vuoto eredita.",
+    "transcriptAuditNote": "Le voci del log di audit su una sessione di un tecnico, inclusi gli input degli strumenti, seguono il periodo di conservazione dell'audit, non questo.",
+    "transcriptClientNote": "Le conversazioni IA client (AI for Office) hanno un proprio periodo.",
+    "transcriptClientLink": "Impostazioni di conservazione IA client",
+    "transcriptAboveCeiling": "Il tuo partner conserva le conversazioni IA dei tecnici per al massimo {{days}} giorni.",
+    "partnerTranscriptHelp": "Scegli per quanto tempo conservare le conversazioni IA dei tecnici, oppure conservale per sempre. Le organizzazioni possono solo ridurlo. Quando l'applicazione della conservazione è attiva, le conversazioni più vecchie perdono messaggi, titoli e dettagli degli strumenti nell'esecuzione notturna.",
+    "invalidDays": "Inserisci un numero intero di giorni."
   },
   "partnerServicePrincipals": {
     "title": "Entità servizio",
@@ -271,9 +295,9 @@
       "off": "Disattivata per ogni organizzazione"
     },
     "aiAccessHelp": "Questo è l'interruttore IA dei tuoi clienti, non un'impostazione di budget. Se impostato, sostituisce l'interruttore IA di ogni organizzazione. I campi di budget qui sotto si applicano in ogni caso.",
-    "offWarning": "L'IA è disattivata per ogni organizzazione di questo partner. Chat, helper, componenti aggiuntivi di Office, agenti IA e arricchimento vengono rifiutati finché non modifichi questa impostazione.",
+    "offWarning": "L'IA è disattivata per ogni organizzazione di questo partner. Chat, Breeze Assist, componenti aggiuntivi di Office, agenti IA e arricchimento vengono rifiutati finché non modifichi questa impostazione.",
     "offConfirmTitle": "Disattivare l'IA per ogni organizzazione?",
-    "offConfirmMessage": "Ogni organizzazione di questo partner perde l'IA: chat, helper, componenti aggiuntivi di Office, agenti IA e arricchimento vengono rifiutati e le organizzazioni non possono riattivarla da sole. Non cambia nulla finché non salvi.",
+    "offConfirmMessage": "Ogni organizzazione di questo partner perde l'IA: chat, Breeze Assist, componenti aggiuntivi di Office, agenti IA e arricchimento vengono rifiutati e le organizzazioni non possono riattivarla da sole. Non cambia nulla finché non salvi.",
     "offConfirmAction": "Disattiva IA",
     "monthlyBudget": "Budget mensile ($)",
     "dailyBudget": "Budget giornaliero ($)",
@@ -408,7 +432,7 @@
     },
     "surfaces": {
       "chat": "Chat",
-      "helper": "Helper",
+      "helper": "Breeze Assist",
       "script_builder": "Generatore di script",
       "script_reviewer": "Revisore di script",
       "office_chat": "Chat del componente aggiuntivo di Office",
@@ -517,7 +541,8 @@
         "unverified": "Non verificato",
         "failed": "Verifica non riuscita",
         "failedWithSummary": "Verifica non riuscita: {{summary}}",
-        "stale": "Da riverificare: endpoint modificato"
+        "stale": "Da riverificare: endpoint modificato",
+        "invalid": "Record di verifica illeggibile: verifica di nuovo"
       },
       "setPriceToEnable": "Imposta un prezzo per attivarlo",
       "manual": {
@@ -587,12 +612,79 @@
       "verify": "Verifica",
       "verifyQueued": "Verifica del modello in coda",
       "verifyFailed": "Impossibile mettere in coda la verifica del modello.",
-      "verifyGatewayHint": "Esegue un breve test di chiamata degli strumenti sul tuo endpoint (usa alcune migliaia di token).",
+      "verifyGatewayHint": "Esegue un test di chiamata degli strumenti sul tuo endpoint. Vedi la nota sui costi qui sopra.",
       "remove": "Rimuovi modello",
       "removeTitle": "Rimuovere questo modello?",
       "removeMessage": "«{{model}}» verrà eliminato da questa connessione. La cronologia di utilizzo e costi viene conservata. Potrai aggiungerlo di nuovo in seguito.",
       "removed": "Modello rimosso",
-      "removeFailed": "Impossibile rimuovere il modello. Riprova."
+      "removeFailed": "Impossibile rimuovere il modello. Riprova.",
+      "tools": {
+        "title": "Strumenti e contesto",
+        "partnerOnly": "Impostato dal partner sul modello. Le organizzazioni scelgono i modelli; non possono modificarlo.",
+        "profileLabel": "Profilo strumenti",
+        "profile": {
+          "auto": "Auto (adatto alla finestra di contesto)",
+          "full": "Completo (tutti gli strumenti)",
+          "standard": "Standard",
+          "minimal": "Minimo (sola lettura)",
+          "custom": "Personalizzato"
+        },
+        "profileHint": {
+          "auto": "Breeze sceglie il profilo più ampio che rientra nella finestra di contesto nota del modello. Finché la finestra è sconosciuta, tutti gli strumenti restano disponibili.",
+          "full": "Tutti gli strumenti che ogni funzione offre oggi.",
+          "standard": "Strumenti di assistenza quotidiani e un prompt più breve (circa 40 strumenti nella chat, meno in Breeze Assist, nel generatore di script e in Office).",
+          "minimal": "Circa una dozzina di strumenti di sola lettura e un prompt breve, per i piccoli modelli locali.",
+          "custom": "Solo le aree di strumenti e gli strumenti che indichi, su ogni funzione che usa questo modello."
+        },
+        "appliesWhen": "Quando una modifica cambia ciò che usa una funzione, le conversazioni aperte su questo modello riavviano la sessione IA al messaggio successivo e chiedono all'utente di inviarlo di nuovo.",
+        "domainsLabel": "Aree di strumenti",
+        "domainCore": "Strumenti di contesto di base",
+        "toolsLabel": "Singoli strumenti",
+        "toolsHint": "Nomi degli strumenti, separati da virgole o a capo. Breeze controlla ogni nome al salvataggio.",
+        "droppedTools": "Questi strumenti non esistono più e vengono ignorati: {{tools}}.",
+        "underpowered": "Questa modifica toglierebbe strumenti di cui ha bisogno una funzione che usa questo modello:",
+        "underpoweredSurface": "{{surface}}: {{tools}}",
+        "capacityUnknown": "Capacità sconosciuta: nulla è limitato. Auto mantiene tutti gli strumenti finché l’endpoint non elenca o segnala una finestra di contesto, o finché non ne imposti una qui sotto.",
+        "windowNotLearned": "Breeze rileva le finestre di contesto solo sui tuoi endpoint compatibili con OpenAI, quindi Auto mantiene tutti gli strumenti su questo modello.",
+        "windowKnown": "Finestra di contesto: {{tokens}} token ({{source}}).",
+        "windowSource": {
+          "override": "impostata qui",
+          "discovered": "elencata dall'endpoint"
+        },
+        "windowObserved": "Finestra di contesto: {{tokens}} token (segnalata dall'endpoint {{age}}).",
+        "observedStale": "L'endpoint ha segnalato per l'ultima volta {{tokens}} token {{age}}. Una configurazione successiva dell'endpoint o l'elenco dei modelli ha sostituito quella segnalazione, quindi non limita più nulla.",
+        "overrideLabel": "Sostituzione della finestra di contesto (token)",
+        "overrideHint": "Solo per i modelli sul tuo endpoint compatibile con OpenAI. Lascia vuoto per usare ciò che l'endpoint elenca o segnala. Le nuove conversazioni usano il valore modificato; quelle aperte mantengono il limite attuale, a meno che cambi il profilo che usano.",
+        "surfacesTitle": "Cosa usa ora ogni funzione",
+        "reason": {
+          "explicit": "scelto qui",
+          "auto_window": "auto, in base alla finestra di contesto",
+          "auto_unknown_window": "auto, finestra sconosciuta",
+          "auto_unmeasured": "auto; questa funzione non è ancora limitata"
+        },
+        "missingRequired": "Rifiuta questo modello: gli mancherebbero {{tools}}.",
+        "tooSmall": "Finestra troppo piccola",
+        "tooSmallHint": "Nessun profilo rientra in questa finestra, quindi questa funzione rifiuta il modello.",
+        "fitSuggestion": "Con {{tokens}} token, Auto sceglierebbe qui {{profile}}; questo profilo potrebbe non rientrare.",
+        "readiness": {
+          "tokens": "{{tokens}} token di prompt",
+          "passed": "Ciclo completo degli strumenti superato.",
+          "failed": "Ciclo completo degli strumenti non riuscito, quindi questa funzione rifiuta il modello. {{summary}}",
+          "inconclusive": "Non conclusivo: è fallito l'endpoint, non il modello. Nulla viene rifiutato. {{summary}}",
+          "stale": "Non aggiornato: l'endpoint o il profilo strumenti è cambiato da allora. Riverifica per controllare di nuovo.",
+          "absent": "Ancora nessun ciclo completo degli strumenti. La verifica ne esegue uno per ogni funzione a cui è assegnato questo modello.",
+          "absentVerified": "Verificato (base). Riverifica per controllare un vero ciclo completo degli strumenti su {{surface}}.",
+          "officeNotChecked": "Non controllato: la verifica non esegue un ciclo completo di Office."
+        },
+        "verifyCost": "La verifica invia richieste reali al tuo endpoint, fatturate dal tuo provider: un controllo di base, poi un round trip di strumenti per ogni funzione a cui è assegnato questo modello. Un round trip può richiedere fino a 4 turni del modello, ognuno dei quali reinvia l’intero prompt: nella chat con il profilo Completo una richiesta è di circa 128.000 token, quindi un controllo della chat può avvicinarsi a 500.000.",
+        "invalidCustom": "Scegli almeno un'area di strumenti o uno strumento per un profilo personalizzato.",
+        "invalidWindow": "Inserisci un numero intero di token da {{min}} a {{max}}, oppure lascia vuoto.",
+        "ageMinutes": "{{n}} min fa",
+        "ageHours": "{{n}} h fa",
+        "ageDays": "{{n}} g fa",
+        "missingRequiredTroubleshooting": "Le esecuzioni di risoluzione dei problemi dei dispositivi rifiutano questo modello: mancherebbero loro {{tools}}. Le altre esecuzioni degli agenti non sono interessate.",
+        "underpoweredTooSmall": "{{surface}}: nessun profilo di strumenti rientra in questa finestra di contesto"
+      }
     },
     "defaults": {
       "title": "Predefiniti per funzionalità",
@@ -703,12 +795,14 @@
       "groupBy": {
         "model": "Modello",
         "surface": "Funzione",
-        "prompt_profile": "Famiglia di modelli"
+        "prompt_profile": "Famiglia di modelli",
+        "tool_profile": "Profilo strumenti"
       },
       "columns": {
         "conversations": "Conversazioni",
         "costPerConversation": "Costo / conversazione",
         "refusalRate": "Tasso di rifiuto",
+        "refusedToolBatches": "Chiamate a strumenti inutilizzabili",
         "failoverRate": "Tasso di failover",
         "flagRate": "Tasso di segnalazione",
         "leftRate": "Passate a un altro modello",
@@ -719,6 +813,7 @@
         "conversations": "Sessioni di chat ed esecuzioni agente la cui ultima chiamata al modello in questo periodo era su questa riga.",
         "costPerConversation": "Spesa media su questa riga per ogni conversazione che l'ha usata.",
         "refusalRate": "Chiamate al modello rifiutate dal modello, per chiamata.",
+        "refusedToolBatches": "Chiamate al modello in un turno in cui il modello ha chiesto di eseguire uno strumento in una forma che Breeze non poteva usare (uno strumento non offerto o input non conformi), per chiamata. Non è stato eseguito nulla.",
         "failoverRate": "Chiamate passate a un modello di riserva perché questo ha avuto un errore o non era disponibile.",
         "flagRate": "Sessioni segnalate da una persona. Le segnalazioni automatiche dopo un errore di strumento sono contate a parte.",
         "leftRate": "Conversazioni passate a un altro modello o proseguite in una nuova sessione su un altro modello.",
@@ -730,6 +825,12 @@
         "claude-standard": "Claude Standard",
         "claude-small": "Claude Small",
         "generic": "Altri modelli"
+      },
+      "toolProfiles": {
+        "full": "Completo",
+        "standard": "Intermedio",
+        "minimal": "Minimo",
+        "custom": "Personalizzato"
       },
       "unrecorded": "Non registrato",
       "unattributed": "Non attribuito a un modello",
@@ -743,6 +844,8 @@
       "leftBreakdown": "{{switched}} passate, {{continued}} proseguite",
       "resolvedCount_one": "{{count}} risolta",
       "resolvedCount_other": "{{count}} risolte",
+      "refusedToolBatchCount_one": "{{count}} rifiutata",
+      "refusedToolBatchCount_other": "{{count}} rifiutate",
       "loading": "Caricamento della qualità…",
       "empty": "Nessuna chiamata al modello in questo periodo.",
       "error": "Impossibile caricare la vista Qualità.",
@@ -851,6 +954,7 @@
     "country": "Paese",
     "contact": "Contatto",
     "contactDescription": "Contatto principale per il tuo MSP.",
+    "supportFallback": "Gli utenti vedono il numero di telefono e l’indirizzo email dell’assistenza sui loro dispositivi e nel portale clienti. Se un campo di assistenza è vuoto, i dispositivi mostrano il numero di telefono o l’indirizzo email aziendale per quel campo.",
     "contactName": "Nome contatto",
     "email": "email",
     "phone": "Telefono",
@@ -906,11 +1010,25 @@
     }
   },
   "partnerBranding": {
+    "trayIcon": "Icona di Assist nell’area di notifica",
+    "trayIconPreview": "Anteprima dell’icona nell’area di notifica",
+    "trayIconDefault": "Icona di Breeze",
+    "uploadTrayIcon": "Carica icona",
+    "removeTrayIcon": "Rimuovi icona dell’area di notifica",
+    "trayIconRule": "PNG, quadrata, da 64 a 1.024 px per lato, al massimo 64 KB.",
+    "trayIconHelp": "Assist mostra questa icona nell’area di notifica dei computer dei tuoi clienti. Si imposta qui, solo per il partner: il logo del portale di un cliente non diventa mai l’icona dell’area di notifica.",
+    "trayIconErrors": {
+      "not_png": "L’icona dell’area di notifica deve essere un file PNG.",
+      "not_square": "L’icona dell’area di notifica deve essere quadrata: stessa larghezza e altezza.",
+      "too_small": "L’icona dell’area di notifica deve essere di almeno 64 × 64 px.",
+      "too_large": "L’icona dell’area di notifica deve essere al massimo di 1.024 × 1.024 px e 64 KB."
+    },
     "notSet": "Non impostato - le organizzazioni configurano singolarmente",
     "imageTooLarge": "Immagine troppo grande dopo la codifica (max 400 KB). Prova con un'immagine più piccola o più semplice.",
     "readError": "Impossibile leggere l'immagine. Prova con un file diverso.",
     "blobError": "Gli URL blob sono temporanei e non possono essere salvati. Carica invece il file.",
     "urlError": "URL non supportato. Usa un URL https:// o carica un file.",
+    "colorError": "Inserisci un colore esadecimale come #2563eb (3 o 6 cifre) oppure svuota il campo.",
     "primaryColor": "Colore primario",
     "secondaryColor": "Colore secondario",
     "theme": "Tema",
@@ -924,6 +1042,7 @@
     "noLogo": "Nessun logo",
     "uploadImage": "Carica immagine",
     "imageHelp": "PNG, JPEG o WebP, fino a 400 KB dopo la codifica; le immagini grandi vengono ridotte a 800 px.",
+    "logoLowRes": "Questo logo è di {{width}} × {{height}} px. Report, preventivi e fatture lo stampano con una larghezza fino a circa 64 mm (2,5 in), quindi in stampa risulterà sfocato. Carica una versione di almeno 600 px sul lato più lungo.",
     "invalidSavedLogo": "I dati del logo salvato non sono validi. Rimuovilo o caricane uno nuovo.",
     "pasteUrl": "Oppure incolla un URL immagine",
     "customCss": "CSS personalizzato",
@@ -1872,6 +1991,7 @@
       "saved": "Policy di conservazione dell'audit salvata."
     },
     "unconfiguredWarning": "Per questa organizzazione non è ancora configurata una policy di conservazione — i log di audit non vengono mai eliminati finché non ne salvi una.",
+    "pendingReduction": "La conservazione verrà ridotta a {{pendingDays}} giorni il {{date}}. Fino ad allora restano validi {{currentDays}} giorni. Gli amministratori del partner vengono avvisati via email quando possibile.",
     "retentionDays": "Periodo di conservazione (giorni)",
     "readOnly": "Non hai il permesso di modificare questa impostazione.",
     "lastCleanup": "Ultima pulizia eseguita alle {{date}}",
@@ -1880,7 +2000,8 @@
     },
     "issues": {
       "range": "Inserisci un numero intero di giorni compreso tra 1 e 3650."
-    }
+    },
+    "aiStubsHelp": "Le conversazioni IA svuotate dalla conservazione delle trascrizioni mantengono un record di sessione ridotto (costo, modello, numero di turni) finché la loro ultima attività non è più vecchia di questo periodo. Un'organizzazione senza una policy di conservazione dell'audit salvata mantiene questi record."
   },
   "orgBrandingEditor": {
     "title": "Branding",
@@ -2303,6 +2424,8 @@
       "email": "email assistenza",
       "phone": "Telefono assistenza",
       "welcomeMessage": "Messaggio di benvenuto",
+      "deviceContact": "I dispositivi mostrano il contatto di assistenza di {{partnerName}} definito nelle impostazioni del partner.",
+      "deviceContactGeneric": "I dispositivi mostrano il contatto di assistenza definito nelle impostazioni del partner.",
       "welcomeMessageHelp": "Mostrato in cima alla pagina iniziale del cliente nel portale e nella pagina di accesso del portale quando l'organizzazione usa un dominio personalizzato verificato. Solo testo; gli a capo vengono mantenuti.",
       "footerText": "Testo footer",
       "footerTextHelp": "Mostrato in fondo al portale clienti e stampato su preventivi e fatture di questa organizzazione, al posto del piè di pagina dei documenti del partner. Lascia vuoto per stampare il piè di pagina del partner.",
@@ -2851,12 +2974,14 @@
       "noPatchAgent": "Nessun agente patch si applica a questa organizzazione.",
       "actRecipientsUnreachable": "I ruoli di notifica selezionati non hanno membri attivi, quindi nessuno potrebbe essere interpellato. Scegli un ruolo con membri prima di attivare la modalità Agire.",
       "invalidScriptIds": "Uno o più script non possono essere autorizzati per questo agente.",
+      "toolAllowlistTooLong": "Questo agente può avere al massimo {{max}} autorizzazioni per strumenti. Ne hai selezionate {{selected}}. Deseleziona le capacità che non servono a questo agente.",
       "scriptRejected": "Script {{id}}: {{reason}}",
       "scriptReject": {
         "not_found": "non è uno script visibile al proprietario di questo agente",
         "not_in_partner_baseline": "non presente nella baseline del partner",
         "run_script_not_allowed": "\"Esegui uno script\" non è consentito per questo agente"
-      }
+      },
+      "circuitOpen": "L'interruttore automatico di questo agente è scattato per questa organizzazione, quindi non è stata avviata alcuna esecuzione. Reimpostalo dalla riga dell'agente per eseguirlo di nuovo."
     },
     "actions": {
       "add": "Nuovo agente",
@@ -2947,7 +3072,6 @@
       "protectedServices": "Servizi protetti",
       "protectedPaths": "Percorsi protetti",
       "protectedRegistryKeys": "Chiavi di registro protette",
-      "maxDevicesPerRun": "Dispositivi max per esecuzione",
       "maxRunsPerHour": "Esecuzioni max per ora",
       "maxBudgetCentsPerDay": "Budget giornaliero (centesimi)",
       "wallClockSeconds": "Durata max dell’esecuzione (secondi)",
@@ -2976,6 +3100,12 @@
       "supervisedActionKeysFailed": "Impossibile caricare l'elenco delle azioni decidibili tramite policy, quindi l'autorizzazione non presidiata non può essere modificata al momento.",
       "ticketAutonomousWrites": "Scritture autonome dei ticket",
       "ticketAutonomousWritesHint": "Solo override a livello di organizzazione — le scritture autonome dei ticket richiedono la modalità azione e questa attivazione a livello di organizzazione",
+      "ticketWorkRuns": "Diagnostica i dispositivi dei ticket",
+      "ticketWorkRunsHint": "Solo override a livello di organizzazione. Quando il dispositivo di un ticket è confermato, l'agente helpdesk legge quel dispositivo e aggiunge una nota privata con i risultati. Non modifica nulla senza un'approvazione. Le sue note sono visibili a chiunque possa leggere le note private del ticket.",
+      "ticketReplyMode": "Risposte ai clienti",
+      "ticketReplyModeDraft": "Bozza che un tecnico invierà",
+      "ticketReplyModeReview": "Invia come assistente IA dopo l'approvazione di un tecnico",
+      "ticketReplyModeHint": "Solo organizzazione. Un tecnico approva ogni risposta. Il cliente viene informato che l'ha scritta un assistente IA.",
       "alertCategories": "Categorie di avvisi",
       "alertCategoriesHint": "Solo gli avvisi la cui categoria di modello è elencata qui attivano questo agente. Lasciare vuoto per qualsiasi categoria. Gli avvisi di patch portano \"patching\".",
       "alertCategoriesPlaceholder": "es. patching, monitor",
@@ -3047,6 +3177,7 @@
         "needs_attention": "Richiede attenzione",
         "partial": "Parziale",
         "no_action": "Nessuna azione necessaria",
+        "none": "Nessun verdetto",
         "pending": "In sospeso"
       },
       "triggers": {
@@ -3184,6 +3315,7 @@
           "blocked_by_app_rule": "Bloccato da una regola dell'app",
           "blocked_by_feature_update_policy": "Escluso dal criterio dell'anello per gli aggiornamenti delle funzionalità di Windows",
           "awaiting_manual_approval": "In attesa di approvazione manuale",
+          "awaiting_device_report": "In attesa di una nuova segnalazione del dispositivo",
           "explicitly_declined": "Rifiutato esplicitamente",
           "no_ring_resolved": "Il dispositivo non ha un anello di aggiornamento",
           "ring_reference_invalid": "L'anello di aggiornamento del criterio non è valido",
@@ -3261,7 +3393,8 @@
           "turnCount": "Turni",
           "summary": "Riepilogo",
           "computeCost": "Calcolo",
-          "computeEstimated": "(stimato)"
+          "computeEstimated": "(stimato)",
+          "scope": "Ambito"
         },
         "flags": {
           "budgetExceeded": "Budget superato",
@@ -3347,6 +3480,24 @@
           "partialNote": "Contabilizzazione parziale finché l'autorizzazione delle policy non presidiate è disattivata — l'esposizione reale potrebbe essere sottostimata.",
           "unavailable": "Nessuna policy agente attiva per l'organizzazione di questa esecuzione.",
           "loading": "Caricamento del budget…"
+        },
+        "scope": {
+          "org_one": "Intera organizzazione ({{count}} dispositivo all'avvio)",
+          "org_other": "Intera organizzazione ({{count}} dispositivi all'avvio)",
+          "site_one": "Sede {{name}} ({{count}} dispositivo all'avvio)",
+          "site_other": "Sede {{name}} ({{count}} dispositivi all'avvio)",
+          "siteUnnamed_one": "Una sede ({{count}} dispositivo all'avvio)",
+          "siteUnnamed_other": "Una sede ({{count}} dispositivi all'avvio)",
+          "devices_one": "{{count}} dispositivo selezionato",
+          "devices_other": "{{count}} dispositivi selezionati"
+        },
+        "chain": {
+          "title": "Questa indagine",
+          "description": "Ogni passaggio proseguiva da uno precedente e poteva usare i file prodotti dai passaggi precedenti.",
+          "step": "Passaggio {{step}}",
+          "current": "Questa esecuzione",
+          "open": "Apri esecuzione",
+          "noGoal": "Nessun obiettivo registrato"
         }
       },
       "triage": {
@@ -3552,6 +3703,228 @@
           "insufficientFollowup": "Questa finestra è troppo breve per osservare l'esito di un numero sufficiente di casi. Prova una finestra più lunga.",
           "insufficientAuthority": "Non disponi dell'autorizzazione sulle registrazioni di tempo necessaria per vedere i minuti tecnico registrati.",
           "siteRestricted": "Il confronto misurato non viene mostrato con accesso limitato per sede, perché aggrega dati di un'intera organizzazione."
+        }
+      },
+      "helpdesk": {
+        "title": "Bozze e approvazioni dell’helpdesk",
+        "loading": "Caricamento di bozze e approvazioni dell’helpdesk…",
+        "error": "Impossibile caricare bozze e approvazioni dell’helpdesk.",
+        "draftsHeading": "Bozze di risposta dell’IA per tipo",
+        "agent": "Agente",
+        "replyClass": "Tipo di risposta",
+        "acceptance": "Inviate senza modifiche",
+        "acceptanceHint": "Quota delle bozze su cui un tecnico ha deciso che sono state inviate senza modifiche. Gli invii dopo modifiche sono conteggiati a parte.",
+        "sentEdited": "Inviate dopo modifiche",
+        "discarded": "Scartate",
+        "superseded": "Sostituite da una bozza più recente",
+        "pending": "Non ancora decise",
+        "approvalsHeading": "Approvazioni nelle esecuzioni sui ticket",
+        "cardsPerTicket": "Approvazioni per ticket",
+        "minutesToDecision": "Minuti mediani fino alla decisione",
+        "expiredUndecided": "Scadute senza una decisione",
+        "agentFallback": "Agente helpdesk",
+        "omittedSiteRestricted": "Nascosto perché il tuo accesso è limitato ad alcuni siti.",
+        "empty": "Nessuna bozza dell’IA né approvazione dei ticket in questo periodo.",
+        "truncated": "Vengono mostrate le 100 righe più attive."
+      }
+    },
+    "wispTrust": {
+      "title": "Cosa ha proposto Wisp",
+      "intro": "Cosa ha proposto Wisp in questa organizzazione, chi lo ha accettato e se le correzioni hanno funzionato. Leggete questa sezione prima di lasciare che Wisp faccia di più in autonomia.",
+      "noOrg": "Scegliete un’organizzazione per vedere cosa ha proposto Wisp.",
+      "withheld": "Lo storico di Wisp è mostrato solo a chi può vedere l’intera organizzazione.",
+      "loading": "Caricamento dello storico di Wisp…",
+      "error": "Impossibile caricare lo storico di Wisp.",
+      "retry": "Riprova",
+      "empty": "In questo periodo Wisp non ha proposto nulla in questa organizzazione.",
+      "totals": "Tutti i tipi di correzione",
+      "pausedBadge": "In pausa",
+      "unclassified": "Proposte meno recenti che non è stato possibile classificare per tipo di correzione: {{n}}.",
+      "legacyOmitted": "Proposte meno recenti non conteggiate qui: {{n}}.",
+      "droppedOperations": "Tipi di correzione che non è stato possibile mostrare: {{n}}. I totali li contano comunque.",
+      "groups": {
+        "proposals": "Proposte",
+        "outcomes": "Cosa è successo",
+        "held": "Se le correzioni hanno funzionato"
+      },
+      "columns": {
+        "proposed": "Proposte",
+        "notSent": "Non inviate (solo registrazione o trattenute)",
+        "awaitingApproval": "In attesa di approvazione",
+        "acceptedByPerson": "Approvate da una persona",
+        "acceptedByPolicy": "Approvate da una policy",
+        "declined": "Rifiutate",
+        "expiredOrWithdrawn": "Scadute o ritirate",
+        "done": "Eseguite",
+        "failed": "Non riuscite dopo l’invio",
+        "indeterminate": "Potrebbe essere stato eseguito; nessun risultato ricevuto",
+        "notRunRunning": "Non eseguito: il servizio era in esecuzione",
+        "notRunUnconfirmed": "Non eseguito: impossibile confermare che il servizio fosse fermo",
+        "notRunOther": "Approvato, non eseguito per un altro motivo",
+        "held": "Hanno funzionato",
+        "didNotHold": "Non hanno funzionato",
+        "unknown": "Impossibile stabilire",
+        "checking": "Ancora in verifica",
+        "notChecked": "Non verificabili",
+        "notRunWithdrawn": "Ritirate da Wisp prima dell’invio",
+        "notRunNotDelivered": "Non inviate: il dispositivo non era raggiungibile"
+      },
+      "operation": {
+        "restartService": "Riavviare un servizio",
+        "other": "Altra correzione {{n}}"
+      },
+      "bar": {
+        "progress": "{{verified}} correzioni verificate su {{bar}}, dalle valutazioni di Wisp stesso, negli ultimi 30 giorni.",
+        "promoted": "Alcune persone hanno approvato questa correzione perché sia decisa da una policy.",
+        "blocked": {
+          "not_policy_decidable": "La policy non decide mai questo tipo di correzione.",
+          "needs_partner_baseline": "Prima serve una baseline impostata per ogni organizzazione.",
+          "has_failures": "Trattenuta: un tentativo recente non è riuscito o non ha funzionato.",
+          "below_assessment_threshold": "Non ci sono ancora abbastanza correzioni verificate.",
+          "too_recent": "La prima correzione verificata è troppo recente.",
+          "not_pilot": "Per ora si può promuovere solo il riavvio di un servizio."
+        }
+      },
+      "suspended": {
+        "heading": "Correzioni in pausa",
+        "label": "In pausa: una correzione eseguita da Wisp qui non è riuscita o non ha funzionato. Wisp non la applicherà in autonomia finché qualcuno non avrà esaminato gli errori.",
+        "failed": "Non riuscita dopo l’invio, su {{device}}, {{when}}",
+        "didNotHold": "Non ha funzionato, su {{device}}, {{when}}",
+        "unknownDevice": "un dispositivo non più presente nell’elenco",
+        "none": "Nessuna correzione è in pausa.",
+        "error": "Impossibile caricare le correzioni in pausa.",
+        "incomplete": "Alcune correzioni in pausa non sono state mostrate. Riprovate prima di decidere.",
+        "more": "Mostra altro",
+        "moreError": "Impossibile caricare altro. Riprovate.",
+        "unconfirmed": "Impossibile confermare se è stato eseguito, su {{device}}, {{when}}.",
+        "lateCompleted": "Da allora il dispositivo ha segnalato che è stato eseguito.",
+        "lateFailed": "Da allora il dispositivo ha segnalato che non è riuscito."
+      },
+      "ack": {
+        "button": "Prendi in carico {{n}} selezionati",
+        "max": "Potete prendere in carico al massimo {{max}} elementi alla volta.",
+        "title": "Prendi in carico gli errori",
+        "body": "Prendendo in carico questi errori, la policy di Wisp potrà considerare di nuovo questa correzione. Ora non viene applicato nulla. Indicate cosa avete verificato.",
+        "listHeading": "State prendendo in carico:",
+        "reasonLabel": "Cosa avete verificato",
+        "code": "Codice della vostra app di autenticazione",
+        "passkey": "Breeze chiederà la vostra passkey alla conferma.",
+        "noFactor": "Prendere in carico gli errori richiede un secondo fattore. Impostatene prima uno.",
+        "profileLink": "Apri il profilo",
+        "confirm": "Prendi in carico",
+        "confirming": "Presa in carico…",
+        "cancel": "Annulla",
+        "success": "Errori presi in carico.",
+        "failed": "Impossibile prendere in carico questi errori.",
+        "stepUp": "Breeze deve verificare di nuovo che siate voi. Riprovate.",
+        "changed": "Qualcosa è cambiato da quando avete aperto questo elenco. Ricaricate e controllate di nuovo.",
+        "reload": "Ricarica l’elenco",
+        "invalidCode": "Quel codice non ha funzionato. Inseritene uno nuovo.",
+        "stepUpUnavailable": "Breeze non ha potuto confermare che siate voi. Riprovate.",
+        "done": "Presi in carico: {{n}}.",
+        "sentUnread": "Inviato. L’elenco qui sotto è ciò che Breeze conserva ora.",
+        "alreadyAcknowledged": "Qualcun altro ne aveva già presi in carico {{n}}.",
+        "stillSuspended": "Questa correzione resta in pausa: altri errori richiedono ancora un esame.",
+        "twoFactorOff": "Prendere in carico gli errori richiede l’autenticazione a due fattori, che non è disponibile su questo server.",
+        "reasonCount": "{{n}} di {{max}} caratteri",
+        "noWrite": "Solo chi può gestire gli agenti IA può prendere in carico questi errori.",
+        "systemScope": "Gli errori si prendono in carico da una sessione di organizzazione o di partner, non da una sessione di sistema."
+      },
+      "promotion": {
+        "heading": "Promozione",
+        "intro": "Una promozione registra che due persone si fidano di Wisp per riavviare i servizi qui. Non consente ancora a Wisp di agire in autonomia.",
+        "progress": "Riavvii comprovati: {{n}} su {{bar}}.",
+        "earliest": "Primo riavvio comprovato: {{date}}.",
+        "blocked": {
+          "not_pilot": "Per ora si può promuovere solo il riavvio di un servizio.",
+          "has_failures": "Ora non è possibile richiedere una promozione: una correzione di questo periodo non è riuscita o non ha funzionato.",
+          "below_assessment_threshold": "Non ci sono ancora abbastanza riavvii comprovati per richiedere una promozione.",
+          "too_recent": "Il primo riavvio comprovato risale a meno di {{days}} giorni fa, quindi non è ancora possibile richiedere una promozione.",
+          "already_promoted": "Questa correzione è già promossa."
+        },
+        "secondPerson": "Una seconda persona deve approvare la promozione. Una persona da sola non può promuovere questa correzione.",
+        "request": "Richiedi promozione",
+        "requesting": "Richiesta in corso…",
+        "requested": "Promozione richiesta. È in attesa dell’approvazione di una seconda persona.",
+        "pending": "{{requestedBy}} ha richiesto una promozione il {{date}}. È in attesa dell’approvazione di una seconda persona.",
+        "evidenceOff": "La raccolta delle prove è disattivata su questo server. I nuovi riavvii non vengono comprovati, quindi non è possibile richiedere una promozione.",
+        "removeFirst": "Rimuovi questa promozione prima di richiederne una nuova.",
+        "baselineOff": "Puoi richiedere una promozione solo mentre l’agente di triage del tuo partner è attivo ed è quello usato da questa organizzazione.",
+        "noSecondPerson": "Qui nessun’altra persona può approvare una promozione, quindi non puoi richiederne una.",
+        "requestFailed": "Impossibile richiedere la promozione.",
+        "current": "Promossa da {{requestedBy}} e {{approvedBy}} il {{date}}. L’azione senza supervisione è disattivata.",
+        "ended": "Promossa da {{requestedBy}} e {{approvedBy}} il {{date}}. Questa promozione non conta più.",
+        "endedBy": {
+          "revoked": "È stata rimossa.",
+          "adverse_after": "Un errore successivo alla promozione l’ha terminata.",
+          "baseline_replaced": "L’agente a cui era stata concessa è stato sostituito."
+        },
+        "noWrite": "Solo chi può gestire gli agenti IA può richiedere o rimuovere una promozione.",
+        "remove": "Rimuovi promozione",
+        "removeTitle": "Rimuovere questa promozione?",
+        "removeBody": "I riavvii di Wisp qui non conteranno più come promossi. Una nuova promozione richiede di nuovo abbastanza riavvii comprovati e due persone. Nessun dispositivo viene modificato.",
+        "removeReasonLabel": "Motivo (facoltativo)",
+        "removeConfirm": "Rimuovi",
+        "removing": "Rimozione in corso…",
+        "removeCancel": "Annulla",
+        "removed": "Promozione rimossa.",
+        "removeFailed": "Impossibile rimuovere la promozione.",
+        "errors": {
+          "disabled": "Le promozioni sono disattivate su questo server.",
+          "noPromotion": "Quella promozione non esiste più. Il registro qui sotto mostra lo stato attuale.",
+          "alreadyRevoked": "Qualcuno ha già rimosso questa promozione.",
+          "personRequired": "Solo una persona che ha effettuato l’accesso può rimuovere una promozione.",
+          "notAccepted": "Il server non ha accettato questa richiesta. Potrebbe usare una versione meno recente di Breeze.",
+          "noSecondApprover": "Qui nessuna seconda persona può approvare questa promozione, quindi non è stata richiesta."
+        }
+      },
+      "unattended": {
+        "heading": "Azione in autonomia",
+        "notAvailable": "L’azione in autonomia non è disponibile qui.",
+        "blocked": "Wisp è sospeso dall’agire in autonomia qui finché qualcuno non esamina un tentativo precedente.",
+        "on": "Wisp può riavviare in autonomia un servizio fermo qui, secondo la vostra policy.",
+        "off": "Wisp non agisce ancora in autonomia qui.",
+        "needPolicy": "La policy dell’agente IA non lo ha consentito.",
+        "needPromotion": "Questo tipo di riavvio non è stato promosso.",
+        "needLevel": "Il livello di Wisp è inferiore ad agire entro la policy.",
+        "numberUnavailable": "non disponibile",
+        "ofTotal": "{{value}} su {{total}}",
+        "missing": "({{n}} non è stato possibile conteggiarli)",
+        "canaryUnavailable": "I numeri relativi all’azione in autonomia non sono disponibili.",
+        "canaryIntro": "Tentativi autorizzati dalla policy di Wisp in questo periodo: {{n}}.",
+        "suspensions": "Pause in attesa di una persona: {{open}}. Esaminate troppo lentamente: {{breaches}}.",
+        "unattributed": "Conteggiati per questa organizzazione e questo tipo di riavvio nel periodo, ma non collegati a questa autorizzazione: {{proposals}} proposte, {{candidates}} idonee, {{askRows}} inviate a una persona.",
+        "rows": {
+          "provenHolds": "Riavvii dimostrati efficaci, rispetto alla soglia di {{bar}}",
+          "authorized": "Autorizzati dalla policy",
+          "claimed": "Riservati per l’invio",
+          "deviceResult": "Il dispositivo ha segnalato un risultato",
+          "provenHold": "Hanno funzionato, come dimostrato in seguito",
+          "failedResults": "Il dispositivo ha segnalato un errore",
+          "didNotHold": "Non ha retto, come dimostrato in seguito",
+          "socketAccepted": "Accettati dalla connessione al dispositivo",
+          "notSent": "Autorizzati ma mai inviati",
+          "couldNotConfirm": "Impossibile confermare se sono stati eseguiti",
+          "withdrawn": "Ritirati prima dell’invio",
+          "deviceTimeouts": "Il dispositivo non ha risposto in tempo",
+          "handedToPerson": "Passati invece a una persona",
+          "lateFailureRevocations": "Promozioni terminate da un errore tardivo",
+          "proposedAnyway": "Proposti anche se Wisp non poteva agire",
+          "exposureUsed": "Quanta parte dell’esposizione consentita è stata usata",
+          "auditComplete": "Tentativi con registrazione completa"
+        },
+        "unavailable": {
+          "not_persisted": "non registrato",
+          "stored_as_failed": "registrato come errore",
+          "external": "misurato al di fuori di Breeze"
+        },
+        "caveat": {
+          "different_population": "conta un gruppo diverso",
+          "point_in_time": "ad oggi",
+          "external": "misurato al di fuori di Breeze",
+          "first_gate_only": "solo il primo controllo",
+          "individually_eligible_when_sampled": "ciascuno era idoneo al momento del campionamento",
+          "claim_not_write": "conteggiato alla prenotazione, non alla scrittura"
         }
       }
     },
@@ -3925,7 +4298,6 @@
         "manage_processes": "Gestire i processi",
         "manage_quotes": "Gestire i preventivi",
         "manage_recovery_keys": "Gestire le chiavi di ripristino",
-        "manage_saved_filters": "Gestire i filtri salvati",
         "manage_scheduled_tasks": "Gestire le attività pianificate",
         "manage_security_policies": "Gestire le policy di sicurezza",
         "manage_security_recommendations": "Gestire i consigli di sicurezza",
@@ -4503,12 +4875,6 @@
           "list": "Elencare le chiavi di ripristino",
           "rotate": "Ruotare una chiave di ripristino"
         },
-        "manage_saved_filters": {
-          "create": "Creare un filtro salvato",
-          "delete": "Eliminare un filtro salvato",
-          "get": "Dettagli del filtro salvato",
-          "list": "Elencare i filtri salvati"
-        },
         "manage_scheduled_tasks": {
           "disable": "Disabilitare un'attività pianificata",
           "enable": "Abilitare un'attività pianificata",
@@ -4821,6 +5187,14 @@
       "operationsCount_other": "{{selected}} di {{total}} operazioni",
       "capabilityCount_one": "{{count}} capacità",
       "capabilityCount_other": "{{count}} capacità",
+      "allowlistCapRefused_one": "Verrebbe aggiunta {{count}} autorizzazione per strumenti, ma questo agente ha spazio solo per altre {{left}}. Un agente può avere al massimo {{max}} autorizzazioni per strumenti. Deseleziona prima le capacità che non gli servono.",
+      "allowlistCapRefused_other": "Verrebbero aggiunte {{count}} autorizzazioni per strumenti, ma questo agente ha spazio solo per altre {{left}}. Un agente può avere al massimo {{max}} autorizzazioni per strumenti. Deseleziona prima le capacità che non gli servono.",
+      "highImpactConfirm": {
+        "title": "Concedere le operazioni di {{capability}}?",
+        "message_one": "{{capability}} è una capacità a impatto elevato. Così si aggiunge {{count}} operazione che questo agente può usare.",
+        "message_other": "{{capability}} è una capacità a impatto elevato. Così si aggiungono {{count}} operazioni che questo agente può usare.",
+        "confirm": "Concedi"
+      },
       "summary": {
         "shadow_one": "Legge i dati di dispositivi, avvisi e flotta; può proporre {{operations}} operazione in {{capabilityPhrase}} ({{breakdown}}); non esegue nulla senza supervisione.",
         "shadow_other": "Legge i dati di dispositivi, avvisi e flotta; può proporre {{operations}} operazioni in {{capabilityPhrase}} ({{breakdown}}); non esegue nulla senza supervisione.",
@@ -4865,7 +5239,8 @@
         "patch": "Si esegue secondo una pianificazione, o quando avviato manualmente, per verificare le patch mancanti.",
         "helpdesk": "Si esegue quando un ticket viene creato, riceve la prima risposta o viene contrassegnato come risolto.",
         "maintenanceWindows": "Attende la fine delle finestre di manutenzione.",
-        "ticketWrites": "Scrive aggiornamenti del ticket senza attendere un tecnico."
+        "ticketWrites": "Scrive aggiornamenti del ticket senza attendere un tecnico.",
+        "ticketReplyReview": "Le risposte ai clienti vengono inviate come assistente IA dopo l'approvazione di un tecnico"
       },
       "canRead": "Dati di dispositivi, avvisi e flotta per {{scope}}: inventario, metriche, log, patch, backup, ticket e cronologia di controllo ({{count}} strumenti di sola lettura, sempre attivi).",
       "mayProposeNone": "Questo agente non propone ancora alcuna operazione.",
@@ -4875,7 +5250,7 @@
       "executesUnattendedList": "Esegue {{list}} senza attendere l'approvazione di un tecnico.",
       "preauthorizedNote": "Alcune di queste sono operazioni preautorizzate, concesse in anticipo tramite il processo di revisione a quattro occhi.",
       "neverTouchesEmpty": "Non è ancora protetto nulla.",
-      "limits": "Fino a {{devices}} per esecuzione, {{runs}}, {{minutes}} per esecuzione, un budget giornaliero di {{budget}}, non più del {{fleetPercent}} della flotta al giorno, e {{cooldown}} tra un'esecuzione e l'altra sullo stesso dispositivo.",
+      "limits": "Ogni scansione può agire senza intervento umano su un massimo di {{sweepDevices}}, {{runs}}, {{minutes}} per esecuzione, un budget giornaliero di {{budget}}, non più del {{fleetPercent}} della flotta al giorno, e {{cooldown}} tra un'esecuzione e l'altra sullo stesso dispositivo.",
       "approversNone": "Non sono ancora stati configurati ruoli, quindi nessuno verrà notificato.",
       "mayPropose_one": "{{count}} operazione distribuita su {{capabilityPhrase}}: {{breakdown}}.",
       "mayPropose_other": "{{count}} operazioni distribuite su {{capabilityPhrase}}: {{breakdown}}.",
@@ -5011,6 +5386,32 @@
           "hint": "Limite di spesa totale al giorno per tutte le esecuzioni di questo agente."
         }
       }
+    },
+    "circuit": {
+      "badge": "Interruttore scattato",
+      "openedSince": "In pausa in {{org}} dal {{at}}.",
+      "opened": "In pausa in {{org}}.",
+      "reason": "Motivo: {{reason}}",
+      "reset": "Reimposta",
+      "dialog": {
+        "title": "Reimpostare l'interruttore automatico?",
+        "message": "{{agent}} tornerà a essere eseguito in {{org}}. Se la causa degli errori non è risolta, si rimetterà in pausa dopo lo stesso numero di errori.",
+        "reasonLabel": "Motivo (salvato nel registro di controllo)",
+        "reasonPlaceholder": "Ad esempio: il gateway del modello è di nuovo attivo",
+        "confirm": "Reimposta interruttore"
+      },
+      "toasts": {
+        "reset": "Interruttore reimpostato. L'agente può essere eseguito di nuovo.",
+        "resetFailed": "Impossibile reimpostare l'interruttore."
+      },
+      "errors": {
+        "mfaRequired": "Per reimpostare l'interruttore serve una sessione con autenticazione a due fattori. Accedi di nuovo con il secondo fattore."
+      }
+    },
+    "spendToday": {
+      "split": "Speso oggi in {{org}}: {{total}} (verdetti sugli avvisi {{verdict}}, triage degli avvisi {{alertTriage}}, valutazioni di Wisp {{assessment}}, altre esecuzioni {{other}}).",
+      "total": "Speso oggi in {{org}}: {{total}}.",
+      "shareRule": "I verdetti sugli avvisi, il triage degli avvisi e le valutazioni di Wisp possono usare ciascuno fino al {{percent}}% del budget giornaliero. Quando uno raggiunge la propria quota, viene rifiutato solo quel tipo; le altre esecuzioni continuano finché il budget giornaliero non è esaurito."
     }
   },
   "apiKeyForm": {
@@ -5142,7 +5543,7 @@
     "deviceRevoked": "Dispositivo revocato",
     "deviceRenamed": "Dispositivo rinominato",
     "approvalSecurity": "Sicurezza approvazioni",
-    "theseDevicesCanConfirmHighRiskApprovalsPrivilegedAccessA": "Questi dispositivi possono confermare approvazioni ad alto rischio (accesso privilegiàto, azioni IA) con una biometria. Il telefono si registra automaticamente quando accedi all'app mobile Breeze; puòi anche registrare questo browser con Windows Hello o Touch ID. Tutto questo è opzionale — le approvazioni funzionano comunque senza.",
+    "theseDevicesCanConfirmHighRiskApprovalsPrivilegedAccessA": "Questi dispositivi possono confermare approvazioni ad alto rischio (accesso privilegiàto, azioni IA) con una biometria. Il telefono si registra automaticamente quando accedi all'app mobile Breeze; puòi anche registrare questo browser con Windows Hello o Touch ID. Per approvare una richiesta a rischio alto o critico serve uno di questi dispositivi, a meno che la policy di approvazione del tuo partner non lo disattivi. Le altre approvazioni funzionano anche senza.",
     "loadingApproverDevices": "Caricamento dispositivi approvatori…",
     "tryAgain": "Riprova",
     "noApproverDevicesRegisteredYetSignInToTheBreezeMobileApp": "Nessun dispositivo approvatore ancora registrato. Accedi all'app mobile Breeze sul telefono e apparirà qui automaticamente, oppure registra questo browser qui sotto per approvare con una biometria.",
@@ -5179,7 +5580,9 @@
     "useYourPasskeyOrAuthenticatorCodeInstead": "Usa invece la passkey o il codice authenticator — ricarica la pagina per aggiornare le opzioni.",
     "pendingActivatesOnFirstApproval": "In sospeso — si attiva alla prima approvazione",
     "sessionExpiredReloadAndTryAgain": "Sessione scaduta — ricarica la pagina e riprova.",
-    "registrationCancelled": "Registrazione annullata."
+    "registrationCancelled": "Registrazione annullata.",
+    "ssoVerificationExpired": "La verifica con il tuo provider di identità è scaduta o è già stata usata. Verifica di nuovo per registrare questo dispositivo.",
+    "signInOptionsChanged": "Le tue opzioni di accesso sono cambiate. Ricarica la pagina e riprova."
   },
   "cannedResponsesCard": {
     "cannedResponses": "Risposte predefinite",
@@ -5438,7 +5841,12 @@
     "networkError": "Errore di rete",
     "networkErrorDuringRevoke": "Errore di rete durante la revoca",
     "revoking": "Revoca in corso…",
-    "revoke": "Revoca"
+    "revoke": "Revoca",
+    "toolListFull": "Elenco degli strumenti: Completo",
+    "toolListProgressive": "Elenco degli strumenti: Progressivo",
+    "toolListDefault": "Elenco degli strumenti: predefinito della distribuzione",
+    "toolListMixed": "Elenco degli strumenti: varia in base alla connessione",
+    "toolListHint": "Ogni persona lo imposta per la propria connessione in Account → App connesse."
   },
   "mFASettings": {
     "saveRecoveryCodesDescription": "Conserva questi codici in un luogo sicuro. Ogni codice può essere usato una sola volta. Non possono essere mostrati di nuovo.",
@@ -5779,14 +6187,11 @@
     "failedToDeleteRole": "Impossibile eliminare il ruolo",
     "anErrorOccurred": "Si è verificato un errore"
   },
-  "savedFiltersPage": {
-    "savedFilters": "Filtri salvati",
-    "createAndManageReusableFiltersForDevicesTheseFiltersCanB": "Crea e gestisci filtri riutilizzabili per i dispositivi. Questi filtri possono essere usati in elenchi dispositivi, gruppi dinamici e targeting delle distribuzioni."
-  },
   "settingsSectionNav": {
     "settingsSection": "Sezione impostazioni",
     "settingsSections": "Sezioni impostazioni",
-    "unsavedChanges": "{{label}} (modifiche non salvate)"
+    "unsavedChanges": "{{label}} (modifiche non salvate)",
+    "withStatus": "{{name}}, {{status}}"
   },
   "ssoProviderForm": {
     "providerNameIsRequired": "Il nome del provider è obbligatorio",
@@ -5942,6 +6347,30 @@
     "providerDeleted": "Provider eliminato",
     "providerEnabled": "Provider abilitato",
     "providerDisabled": "Provider disabilitato"
+  },
+  "ssoCallbackAddress": {
+    "title": "URI di reindirizzamento",
+    "registerOwnOnly": "Registra questo URI di reindirizzamento presso il tuo provider di identità. Gli accessi di questo provider tornano solo a questo indirizzo.",
+    "registerBeforeSwitch": "Questo provider ha un proprio URI di reindirizzamento. Registralo presso il tuo provider di identità, esegui un accesso di prova, quindi passa il provider a questo URI.",
+    "stillOnShared": "Gli accessi di questo provider tornano attualmente all'URI di reindirizzamento condiviso:",
+    "afterSwitch": "Dopo il passaggio, l'URI di reindirizzamento condiviso non completa più gli accessi di questo provider e non potrai tornare indietro.",
+    "sharedStopsOn": "L'URI di reindirizzamento condiviso smetterà di funzionare il {{date}}.",
+    "testSignIn": "Accesso di prova",
+    "testing": "Avvio del test…",
+    "testExplainer": "Un accesso di prova usa l'URI di reindirizzamento proprio di questo provider. Verifica il percorso con il tuo provider di identità, non ti fa accedere e non modifica alcun account.",
+    "switch": "Passa a questo URI di reindirizzamento",
+    "confirmTitle": "Passare all'URI di reindirizzamento di questo provider?",
+    "confirmBody": "Conferma che l'URI di reindirizzamento sopra è registrato presso il tuo provider di identità. Gli accessi in corso dovranno ricominciare.",
+    "repointMoves": "Se modifichi l'emittente o il tipo, al salvataggio questo provider passa al proprio URI di reindirizzamento. L'URI di reindirizzamento condiviso non completerà più i suoi accessi e non potrai tornare indietro. URI di reindirizzamento di questo provider:",
+    "confirmSwitch": "Passa",
+    "switched": "Il provider ora usa il proprio URI di reindirizzamento",
+    "switchFailed": "Impossibile cambiare l'URI di reindirizzamento",
+    "testFailedToStart": "Impossibile avviare l'accesso di prova",
+    "copyFailed": "Impossibile copiare l'URI di reindirizzamento",
+    "testPassed": "Accesso di prova riuscito. Il tuo provider di identità ha accettato l'URI di reindirizzamento di questo provider.",
+    "testFailed": "Accesso di prova non riuscito. Verifica che l'URI di reindirizzamento sia registrato presso il tuo provider di identità, poi riprova.",
+    "newProviderNote": "Ogni provider riceve un proprio URI di reindirizzamento. Viene mostrato quando modifichi il provider dopo averlo creato. Registralo presso il tuo provider di identità.",
+    "sharedBadge": "URI di reindirizzamento condiviso"
   },
   "tdSynnexCatalogPanel": {
     "marginUnavailableCostIn": "Costo in {{currency}} — margine non disponibile",
@@ -6106,7 +6535,17 @@
     "tDSYNNEXPriceFileSyncQueued": "Sincronizzazione file prezzi TD SYNNEX accodata",
     "tDSYNNEXPriceFileSyncCouldNotBeQueued": "Impossibile accodare la sincronizzazione del file prezzi TD SYNNEX.",
     "tDSYNNEXPriceFileSearchFailed": "Ricerca file prezzi TD SYNNEX non riuscita.",
-    "tDSYNNEXPriceFileSearchFailedInvalidResponse": "Ricerca file prezzi TD SYNNEX non riuscita (risposta non valida)."
+    "tDSYNNEXPriceFileSearchFailedInvalidResponse": "Ricerca file prezzi TD SYNNEX non riuscita (risposta non valida).",
+    "serverKey": "Chiave del server (SHA256)",
+    "serverKeyPinnedOnFirstConnection": "Fissata alla prima connessione riuscita",
+    "serverKeyChanged": "Il server SFTP ha presentato una chiave diversa da quella fissata. Le connessioni vengono rifiutate finché un amministratore non accetta la nuova chiave.",
+    "serverKeyPinned": "Fissata:",
+    "serverKeyPresented": "Presentata:",
+    "serverKeyAcceptOnlyIfConfirmed": "Accetta la nuova chiave solo se TD SYNNEX ha confermato che la chiave del server è cambiata.",
+    "serverKeyAccept": "Accetta nuova chiave",
+    "serverKeyAccepting": "Accettazione...",
+    "serverKeyAccepted": "Chiave del server TD SYNNEX accettata.",
+    "serverKeyCouldNotBeAccepted": "Impossibile accettare la chiave del server TD SYNNEX."
   },
   "themingSettings": {
     "light": "Chiaro",
@@ -7130,7 +7569,7 @@
   },
   "orgDomains": {
     "title": "Domini",
-    "description": "Domini email che appartengono a questo cliente. Un dominio dichiarato instrada la posta in arrivo verso questa organizzazione. Un dominio verificato è la prova che il cliente ne è il proprietario, e su di essa si basano l’autoregistrazione al portale e l’accesso con Google.",
+    "description": "Domini email che appartengono a questo cliente. Un dominio dichiarato instrada la posta in arrivo verso questa organizzazione. Un dominio verificato è la prova che il cliente ne è il proprietario, e su di essa si basano funzionalità come l’autoregistrazione al portale.",
     "forbidden": "La gestione dei domini dei clienti richiede un ruolo di amministratore con accesso a tutte le organizzazioni.",
     "partnerOnly": "I domini dei clienti sono gestiti dal tuo fornitore di servizi.",
     "checkingAccess": "Verifica dell’accesso in corso…",
@@ -7212,6 +7651,7 @@
     },
     "verify": {
       "methodLegend": "Metodo di verifica",
+      "panelTitle": "Verifica {{domain}}",
       "methodLocked": "Per cambiare metodo, rimuovi prima la verifica attuale.",
       "openPortalTab": "Dimostra il tenant in Portale clienti › Accesso e registrazione.",
       "dnsStartHint": "Ottieni un record TXT da far pubblicare all’amministratore DNS del cliente.",
@@ -7231,7 +7671,7 @@
       "resultUnavailable": "Il controllo non è stato completato. {{reason}}",
       "removeVerification": "Rimuovi verifica",
       "removeTitle": "Rimuovere la verifica di {{domain}}?",
-      "removeMessage": "Il dominio resta in questa organizzazione per l’instradamento della posta. L’autoregistrazione e l’accesso con Google non si fidano più di esso finché non viene verificato di nuovo."
+      "removeMessage": "Il dominio resta in questa organizzazione per l’instradamento della posta. Le funzionalità che si basano su domini verificati, come l’autoregistrazione, non si fidano più di esso finché non viene verificato di nuovo."
     },
     "actions": {
       "verify": "Verifica",
@@ -7545,7 +7985,10 @@
     "authenticatorCode": "Codice authenticator",
     "confirmYourPassword": "Conferma la password",
     "switchToAuthenticatorCode": "Usa invece l’app di autenticazione",
-    "usePasskeyInstead": "Usa invece la tua passkey"
+    "usePasskeyInstead": "Usa invece la tua passkey",
+    "ssoVerifyFirst": "Questo account accede tramite il tuo provider di identità e non ha una password. Verifica prima con il tuo provider, poi registra questo dispositivo.",
+    "ssoVerifyButton": "Verifica con il tuo provider di identità",
+    "ssoVerified": "Identità verificata. Registra questo dispositivo entro 5 minuti."
   },
   "tenantVariablesPage": {
     "orgOwnedNote": "Le variabili appartenenti a un’organizzazione sono elencate nella rispettiva organizzazione.",
@@ -7782,6 +8225,14 @@
         "invite": "Impossibile concedere l’accesso al portale.",
         "bulkInvite": "Impossibile concedere l’accesso al portale ai contatti selezionati."
       }
+    },
+    "requesterConfirm": {
+      "badge": "Non confermato",
+      "confirm": "Conferma",
+      "confirmSelected": "Conferma {{count}} selezionati",
+      "confirmed": "Contatto confermato",
+      "hint": "Si applica ai nuovi ticket di questo contatto.",
+      "failed": "Impossibile confermare il contatto."
     }
   },
   "bulkContactImport": {
@@ -7957,7 +8408,18 @@
     "saved": "Impostazioni di creazione script salvate.",
     "saveFailed": "Non è stato possibile salvare queste impostazioni.",
     "loading": "Caricamento…",
-    "loadFailed": "Non è stato possibile caricare le impostazioni di creazione script."
+    "loadFailed": "Non è stato possibile caricare le impostazioni di creazione script.",
+    "mcpCeiling": {
+      "title": "Esecuzioni di script MCP non presidiate",
+      "description": "Il rischio valutato più alto con cui un principal MCP elencato in MCP_UNATTENDED_TIER3_PRINCIPALS può eseguire uno script proposto dall'IA senza approvazione umana, fino a Medio. L'esecuzione deve inoltre rispettare le regole della corsia degli script non presidiati per l'organizzazione del dispositivo: adesione, classi di impatto consentite, risorse protette, interruttore di sicurezza e limite orario. Oltre il limite, ogni esecuzione richiede un'approvazione.",
+      "label": "Esegui senza approvazione fino a",
+      "options": {
+        "none": "Mai (richiedi sempre l’approvazione)",
+        "low": "Basso",
+        "medium": "Medio"
+      },
+      "stepUpBody": "Alzare questo limite richiede un nuovo controllo di sicurezza. Conferma, poi seleziona di nuovo Salva."
+    }
   },
   "ticketingHubPage": {
     "heading": "Impostazioni ticket",
@@ -8201,6 +8663,10 @@
     "heading": "Piano e funzionalità",
     "description": "Cosa include il tuo piano. Le funzionalità bloccate restano visibili, così puoi vedere cosa aggiunge un upgrade.",
     "currentPlan": "Piano attuale",
+    "changePlan": "Cambia piano",
+    "enrollmentPaused": "La registrazione di nuovi dispositivi è sospesa: {{active}} di {{limit}} dispositivi.",
+    "enrollmentPausedNoCounts": "La registrazione di nuovi dispositivi è sospesa perché il tuo account ha raggiunto il limite di dispositivi.",
+    "enrollmentPausedChangePlan": "Cambia il tuo piano per aggiungerne altri.",
     "plans": {
       "free": "Gratuito",
       "starter": "Starter",
@@ -8245,7 +8711,13 @@
       }
     },
     "loadError": "Impossibile caricare il tuo piano.",
-    "retry": "Riprova"
+    "retry": "Riprova",
+    "previews": {
+      "heading": "Funzionalità in anteprima",
+      "description": "Un amministratore della piattaforma ha attivato queste funzionalità per il tuo account prima che fossero complete.",
+      "unsupported": "Anteprima non supportata: potrebbe non funzionare e potrebbe cambiare.",
+      "since": "Dal {{date}}"
+    }
   },
   "ticketRouting": {
     "title": "Instradamento dei ticket",
@@ -8295,7 +8767,8 @@
       "alert": "Avviso",
       "manual": "Manuale",
       "api": "API",
-      "ai": "IA"
+      "ai": "IA",
+      "assist": "Da Breeze Assist"
     },
     "priorities": {
       "low": "Bassa",
@@ -8406,6 +8879,7 @@
       "updated": "Aggiornato",
       "actions": "Azioni"
     },
+    "expired": "Scaduta",
     "statusValue": {
       "unconfirmed": "Non confermato",
       "confirmed": "Confermato",
@@ -8435,6 +8909,7 @@
     "pickUser": "Seleziona un tecnico",
     "pickPrompt": "Scegli un’opzione sopra per vedere la sua memoria.",
     "showContent": "Mostra contenuto",
+    "subjectFallback": "Istruzione permanente",
     "hideContent": "Nascondi contenuto",
     "conversationUnavailable": "Questa conversazione non è più disponibile.",
     "usersLoadFailed": "Impossibile caricare i tecnici."
@@ -8469,15 +8944,28 @@
       "label": "Accesso con Microsoft"
     },
     "google": {
-      "label": "Accesso con Google"
+      "label": "Accesso con Google",
+      "domainNotVerified": "Verifica uno dei domini di questa organizzazione in Organizzazione › Domini prima di attivare l’accesso con Google.",
+      "domains": {
+        "verified": "Domini verificati: {{domains}}",
+        "none": "Nessun dominio verificato —",
+        "verify": "verificane uno in Organizzazione › Domini",
+        "partner": "Attivo ovunque sia verificato un dominio"
+      }
     },
     "password": {
       "label": "Accesso con password",
       "allowed": "Consentito",
       "ssoOnly": "Disattivato — solo Microsoft/Google",
-      "ssoOnlyNeedsSso": "Disponibile dopo l’attivazione dell’accesso con Microsoft o Google."
+      "ssoOnlyMicrosoft": "Disattivato — solo Microsoft",
+      "ssoOnlyGoogle": "Disattivato — solo Google",
+      "ssoOnlyNeedsSso": "Disponibile dopo l’attivazione dell’accesso con Microsoft o Google.",
+      "ssoOnlyNeedsSsoMicrosoft": "Disponibile dopo l’attivazione dell’accesso con Microsoft.",
+      "ssoOnlyNeedsSsoGoogle": "Disponibile dopo l’attivazione dell’accesso con Google."
     },
     "fallback": "L’accesso con password è attivo perché non è abilitato alcun accesso con Microsoft o Google.",
+    "fallbackMicrosoft": "L’accesso con password è attivo perché l’accesso con Microsoft non è abilitato.",
+    "fallbackGoogle": "L’accesso con password è attivo perché l’accesso con Google non è abilitato.",
     "invites": {
       "label": "Inviti dall’MSP",
       "value": "Sempre attivi"
@@ -8486,10 +8974,14 @@
       "label": "Autoregistrazione",
       "off": "Disattivata",
       "approval": "Richiede approvazione",
-      "instant": "Immediata"
+      "instant": "Immediata",
+      "noVerifiedDomain": "Nessun dominio verificato: nessuno può registrarsi finché non ne verifichi uno.",
+      "verifyDomain": "Verifica un dominio"
     },
     "ssoNewPerson": {
       "label": "Primo accesso con Microsoft / Google",
+      "labelMicrosoft": "Primo accesso con Microsoft",
+      "labelGoogle": "Primo accesso con Google",
       "invitedOnly": "Solo persone invitate",
       "approval": "Richiede approvazione",
       "instant": "Immediato"
@@ -8500,6 +8992,8 @@
       "save": "Impossibile salvare le impostazioni di accesso.",
       "methodUnavailable": "Questo metodo di accesso non è ancora disponibile in questa distribuzione di Breeze.",
       "ssoOnlyNeedsSso": "Attiva l’accesso con Microsoft o Google prima di disattivare l’accesso con password.",
+      "ssoOnlyNeedsSsoMicrosoft": "Attiva l’accesso con Microsoft prima di disattivare l’accesso con password.",
+      "ssoOnlyNeedsSsoGoogle": "Attiva l’accesso con Google prima di disattivare l’accesso con password.",
       "tenantNotProven": "Dimostra il tenant Microsoft di questa organizzazione prima di attivare l’accesso con Microsoft.",
       "sessionHours": "Inserisci un numero intero di ore da 1 a 168."
     },
@@ -8508,7 +9002,11 @@
     },
     "sessionHours": {
       "label": "Durata della sessione Microsoft / Google (ore)",
-      "help": "Gli accessi con Microsoft e Google terminano dopo questo numero di ore, indipendentemente da quanto sia attiva la persona. Da 1 a 168."
+      "labelMicrosoft": "Durata della sessione Microsoft (ore)",
+      "labelGoogle": "Durata della sessione Google (ore)",
+      "help": "Gli accessi con Microsoft e Google terminano dopo questo numero di ore, indipendentemente da quanto sia attiva la persona. Da 1 a 168.",
+      "helpMicrosoft": "Gli accessi con Microsoft terminano dopo questo numero di ore, indipendentemente da quanto sia attiva la persona. Da 1 a 168.",
+      "helpGoogle": "Gli accessi con Google terminano dopo questo numero di ore, indipendentemente da quanto sia attiva la persona. Da 1 a 168."
     },
     "entraTenant": {
       "title": "Tenant Microsoft",
@@ -8557,11 +9055,33 @@
         "protectedOrg": "Questa organizzazione non può essere collegata a un tenant Microsoft."
       }
     },
+    "passwordFallbackNotice": {
+      "title": "L’accesso al portale è tornato alla password",
+      "body": "L’accesso con Microsoft è disattivato per il portale di questa organizzazione, quindi gli utenti accedono con una password finché il tenant non viene dimostrato di nuovo.",
+      "tenant": "(Tenant interessato: {{tenantId}}.)",
+      "causes": {
+        "tenant_removed": "Il collegamento al tenant Microsoft è stato rimosso il {{date}}.",
+        "ai_for_office_mapping_removed": "La mappatura del tenant di AI for Office, che conteneva la dimostrazione, è stata rimossa il {{date}}.",
+        "ai_for_office_mapping_changed": "La mappatura del tenant di AI for Office è stata cambiata con un altro tenant il {{date}}, annullando la dimostrazione.",
+        "tenant_displaced": "Un’altra organizzazione ha dimostrato questo tenant Microsoft il {{date}}.",
+        "unknown": "La dimostrazione del tenant Microsoft è andata persa il {{date}}."
+      },
+      "rerun": "Ripeti la dimostrazione del tenant",
+      "dismiss": "Ignora",
+      "toasts": {
+        "dismissed": "Avviso ignorato."
+      },
+      "errors": {
+        "dismiss": "Impossibile ignorare l’avviso."
+      }
+    },
     "ssoOnlyConfirm": {
       "title": "Disattivare l’accesso con password?",
       "intro": "Il salvataggio disattiva l’accesso con password per le organizzazioni seguenti.",
       "partnerIntro": "Il salvataggio di questo valore predefinito del partner disattiva l’accesso con password per queste organizzazioni. La pagina di ogni organizzazione elenca gli account che non possono ancora accedere.",
       "explain": "Le persone già collegate a Microsoft perdono la password e vengono disconnesse. Le persone senza un collegamento a Microsoft non possono accedere finché non accettano un invito all’accesso con Microsoft.",
+      "explainGoogle": "Le persone già collegate a Google perdono la password e vengono disconnesse. Le persone senza un collegamento a Google non possono accedere finché non accettano un invito all’accesso con Google.",
+      "explainBoth": "Le persone già collegate a Microsoft o Google perdono la password e vengono disconnesse. Le persone senza un collegamento a Microsoft o Google non possono accedere finché non accettano un invito all’accesso.",
       "columns": {
         "org": "Organizzazione",
         "passwordsToClear": "Password rimosse",
@@ -8572,24 +9092,38 @@
       "strandedMore": "e altri {{count}}",
       "strandedLoadError": "Impossibile caricare i nomi di questi account.",
       "sendInvites": "Dopo il salvataggio, invia a questi account inviti all’accesso con Microsoft",
+      "sendInvitesGoogle": "Dopo il salvataggio, invia a questi account inviti all’accesso con Google",
+      "sendInvitesBoth": "Dopo il salvataggio, invia a questi account inviti all’accesso",
       "confirm": "Disattiva l’accesso con password",
       "changed": "L’impatto è cambiato da quando hai aperto questa finestra. Controlla i nuovi numeri."
     },
     "stranded": {
       "title": "Non possono ancora accedere ({{count}})",
       "description": "Questi account non hanno un collegamento a Microsoft, quindi non possono accedere mentre l’accesso con password è disattivato. Invia a ciascuno un invito all’accesso con Microsoft.",
+      "descriptionGoogle": "Questi account non hanno un collegamento a Google, quindi non possono accedere mentre l’accesso con password è disattivato. Invia a ciascuno un invito all’accesso con Google.",
+      "descriptionBoth": "Questi account non hanno un collegamento a Microsoft o Google, quindi non possono accedere mentre l’accesso con password è disattivato. Invia a ciascuno un invito all’accesso.",
       "loadError": "Impossibile caricare gli account che non possono accedere.",
       "invite": "Invia invito all’accesso con Microsoft",
+      "inviteGoogle": "Invia invito all’accesso con Google",
+      "inviteBoth": "Invia invito all’accesso",
       "inviteAll": "Invita tutti",
       "more": "Visualizzati {{shown}} di {{count}}.",
       "toasts": {
         "invited": "Inviti all’accesso con Microsoft inviati: {{count}}.",
+        "invitedGoogle": "Inviti all’accesso con Google inviati: {{count}}.",
+        "invitedBoth": "Inviti all’accesso inviati: {{count}}.",
         "partial": "Inviti all’accesso con Microsoft inviati: {{invited}} su {{total}}. Gli altri erano già collegati o non è stato possibile invitarli.",
+        "partialGoogle": "Inviti all’accesso con Google inviati: {{invited}} su {{total}}. Gli altri erano già collegati o non è stato possibile invitarli.",
+        "partialBoth": "Inviti all’accesso inviati: {{invited}} su {{total}}. Gli altri erano già collegati o non è stato possibile invitarli.",
         "emailFailed": "{{count}} account sono passati a invitato, ma non è stato possibile inviare l'email di invito. Usa Invia di nuovo nell'elenco degli utenti del portale."
       },
       "errors": {
         "invite": "Impossibile inviare gli inviti all’accesso con Microsoft.",
-        "unavailable": "L’accesso con Microsoft non è disponibile per questa organizzazione, quindi non c’è nulla con cui invitare."
+        "inviteGoogle": "Impossibile inviare gli inviti all’accesso con Google.",
+        "inviteBoth": "Impossibile inviare gli inviti all’accesso.",
+        "unavailable": "L’accesso con Microsoft non è disponibile per questa organizzazione, quindi non c’è nulla con cui invitare.",
+        "unavailableGoogle": "L’accesso con Google non è disponibile per questa organizzazione, quindi non c’è nulla con cui invitare.",
+        "unavailableBoth": "Né l’accesso con Microsoft né quello con Google sono attivi per questa organizzazione, quindi non c’è nulla con cui invitare."
       }
     },
     "domains": {
@@ -8611,11 +9145,14 @@
       "self": "Autoregistrazione",
       "entra": "Accesso con Microsoft",
       "google": "Accesso con Google",
+      "googleWithDomain": "Google · dominio {{domain}}",
       "addin_user": "Componente aggiuntivo AI for Office"
     },
     "selectAll": "Seleziona tutte le richieste",
     "selectOne": "Seleziona la richiesta di {{email}}",
     "accountExists": "Ha già un account — Rifiuta per chiudere la richiesta",
+    "domainUnverified": "Dominio non più verificato",
+    "domainUnverifiedReason": "Impossibile approvare: invita direttamente questa persona se deve avere accesso.",
     "actions": {
       "approve": "Approva",
       "deny": "Rifiuta",
@@ -8628,7 +9165,9 @@
       "notFound": "Richiesta non trovata",
       "identityLinked": "Accesso già collegato a un altro account",
       "failed": "Impossibile decidere su questa richiesta",
-      "entraTenantNotProven": "Il tenant Microsoft di questa organizzazione non è più dimostrato"
+      "entraTenantNotProven": "Il tenant Microsoft di questa organizzazione non è più dimostrato",
+      "domainNotVerified": "Dominio email non più verificato",
+      "googleDomainNotVerified": "Dominio Google Workspace non più verificato"
     },
     "denyDialog": {
       "title": "Rifiuta richiesta di accesso",
@@ -8646,7 +9185,9 @@
     "errors": {
       "load": "Impossibile caricare le richieste di accesso.",
       "action": "Impossibile aggiornare la richiesta di accesso.",
-      "bulk": "Impossibile decidere sulle richieste selezionate."
+      "bulk": "Impossibile decidere sulle richieste selezionate.",
+      "domainNotVerified": "Il dominio email di questa persona non è più verificato per questa organizzazione. Invitala direttamente se deve avere accesso.",
+      "googleDomainNotVerified": "Il dominio Google Workspace di questa richiesta non è più verificato per questa organizzazione. Verificalo di nuovo o invita direttamente la persona."
     },
     "summary": {
       "title": "Richieste di accesso in sospeso",
@@ -8659,5 +9200,184 @@
     },
     "refreshFailed": "Impossibile aggiornare le richieste di accesso: questo elenco potrebbe non essere aggiornato.",
     "more": "Vengono mostrate le prime {{count}} richieste. Decidi su queste per vedere le altre."
+  },
+  "portalDirectory": {
+    "title": "Deprovisioning dalla directory",
+    "descriptionMicrosoft": "Quando il cliente disabilita o elimina qualcuno in Microsoft Entra, l’accesso con Microsoft di quella persona viene disattivato qui. Contano solo le letture complete della directory.",
+    "descriptionGoogle": "Quando il cliente sospende o elimina qualcuno in Google Workspace, l’accesso con Google di quella persona viene disattivato qui. Contano solo le letture complete della directory.",
+    "descriptionBoth": "Quando il cliente disabilita, sospende o elimina qualcuno in Microsoft Entra o Google Workspace, l’accesso tramite directory di quella persona viene disattivato qui. Contano solo le letture complete della directory.",
+    "loading": "Caricamento del deprovisioning dalla directory…",
+    "empty": "La directory non segnala nessuno.",
+    "mode": {
+      "report": "Solo report: per ora nessuno viene disabilitato automaticamente. L’elenco qui sotto mostra cosa accadrebbe.",
+      "enforce": "Attivo: le persone che la directory disabilita o rimuove perdono l’accesso tramite directory. Il primo batch di ogni directory attende la tua decisione."
+    },
+    "sources": {
+      "entra": "Microsoft",
+      "google": "Google"
+    },
+    "source": {
+      "never": "Nessuna lettura della directory finora.",
+      "lastRead": "Ultima lettura {{when}}",
+      "evaluated_one": "Lettura completa: {{count}} persona nella directory.",
+      "evaluated_other": "Lettura completa: {{count}} persone nella directory.",
+      "suspectShrink": "La directory si è ridotta drasticamente dalla lettura precedente, quindi non è stato modificato nulla. Prima deve confermarlo una seconda lettura.",
+      "nothingChanged": "Nulla è cambiato.",
+      "tenantLink": "Verifica il tuo tenant Microsoft"
+    },
+    "runReasons": {
+      "tenant_not_proven": "Il tenant Microsoft di questa organizzazione non è verificato.",
+      "tenant_mismatch": "La connessione Microsoft 365 legge un tenant diverso da quello verificato per questa organizzazione.",
+      "connection_inactive": "La connessione alla directory non è attiva.",
+      "org_inactive": "Questa organizzazione o il suo partner non è attivo.",
+      "sync_incomplete": "L’ultima lettura della directory era incompleta, quindi non è stato modificato nulla.",
+      "directory_too_large": "Questa directory supera il limite di sincronizzazione; il deprovisioning non è disponibile. Usa invece il provisioning SCIM quando sarà disponibile.",
+      "scope_missing": "Alla delega a livello di dominio della connessione Google manca l’ambito admin.directory.user.",
+      "access_denied": "Google ha negato l’accesso alla directory.",
+      "unavailable": "Impossibile raggiungere la directory.",
+      "connection_invalid": "Non è stato possibile usare le credenziali della connessione Google.",
+      "admin_not_admin": "L’account amministratore della connessione Google non è più un amministratore attivo.",
+      "mixed_customer": "L’elenco di Google mescolava utenti di un altro Workspace.",
+      "malformed": "La directory ha restituito utenti che non è stato possibile leggere.",
+      "unknown": "La lettura non è stata utilizzata."
+    },
+    "holdReasons": {
+      "first_enforcement": "prima volta per questa directory",
+      "threshold": "più persone del solito"
+    },
+    "held": {
+      "summary_one": "{{source}}: {{count}} persona attende la tua decisione.",
+      "summary_other": "{{source}}: {{count}} persone attendono la tua decisione.",
+      "because": "In sospeso: {{reason}}.",
+      "apply": "Applica",
+      "dismiss": "Ignora"
+    },
+    "confirm": {
+      "applyTitle": "Disattivare questi accessi?",
+      "applyMessage_one": "Questa azione disattiva l’accesso tramite directory di {{count}} persona e disabilita il suo account se non ha altri modi per accedere. In sospeso: {{reason}}. Puoi ripristinare ciascuna persona dall’elenco utenti.",
+      "applyMessage_other": "Questa azione disattiva l’accesso tramite directory di {{count}} persone e disabilita ogni account che non ha altri modi per accedere. In sospeso: {{reason}}. Puoi ripristinare ciascuna persona dall’elenco utenti.",
+      "dismissTitle": "Ignorare questo batch?",
+      "dismissMessage_one": "Nessuno viene modificato. {{count}} persona resta esente finché una lettura più recente della directory non la mostra abilitata. In sospeso: {{reason}}.",
+      "dismissMessage_other": "Nessuno viene modificato. {{count}} persone restano esenti finché una lettura più recente della directory non le mostra abilitate. In sospeso: {{reason}}."
+    },
+    "columns": {
+      "person": "Persona",
+      "provider": "Directory utenti",
+      "reason": "Cosa dice la directory",
+      "effect": "Effetto"
+    },
+    "actionReasons": {
+      "account_disabled": "Disabilitata nella directory",
+      "absent": "Rimossa dalla directory",
+      "suspended": "Sospesa nella directory",
+      "archived": "Archiviata nella directory"
+    },
+    "effects": {
+      "identity_and_account": "Disabilita l’account",
+      "identityEntra": "Disattiva solo l’accesso con Microsoft",
+      "identityGoogle": "Disattiva solo l’accesso con Google"
+    },
+    "tags": {
+      "keepsPassword": "Mantiene l’accesso con password",
+      "rearmed": "Ripristinata o ignorata dal tuo team; la directory continua a segnalare questa persona come disabilitata"
+    },
+    "blockers": {
+      "entra_directory": "directory Microsoft",
+      "google_directory": "directory Google",
+      "scim": "provisioning SCIM",
+      "msp": "il tuo team",
+      "unknown": "un’altra fonte"
+    },
+    "users": {
+      "disabledEntra": "Accesso con Microsoft disattivato da {{blockers}}",
+      "disabledGoogle": "Accesso con Google disattivato da {{blockers}}",
+      "restore": "Ripristina",
+      "remove": "Rimuovi accesso",
+      "disabledBy": {
+        "msp": "Disattivato dal tuo team",
+        "directory": "Disattivato dalla directory",
+        "scim": "Disattivato dal provisioning SCIM"
+      }
+    },
+    "restore": {
+      "title": "Ripristinare questo metodo di accesso?",
+      "message": "Riattiva l’accesso con {{provider}} per {{email}} e rimuove ogni blocco: {{blockers}}.",
+      "rearmNote": "La directory non lo disattiverà di nuovo finché una lettura più recente della directory non mostra questa persona come abilitata.",
+      "reactivate": "Riabilita anche l’account",
+      "confirmMsp": "Il tuo team ha disabilitato questo account. Voglio riabilitarlo."
+    },
+    "remove": {
+      "title": "Rimuovere questo metodo di accesso?",
+      "message": "Rimuove l’accesso {{provider}} disattivato da {{email}}. Usalo quando la persona è stata eliminata e ricreata nella directory. Se era il suo unico metodo di accesso, riattiva l’account e invia un invito."
+    },
+    "toasts": {
+      "applying": "Applicazione del batch in corso. Le modifiche appariranno qui a breve.",
+      "dismissed": "Batch ignorato",
+      "restored": "Metodo di accesso ripristinato",
+      "removed": "Metodo di accesso rimosso"
+    },
+    "errors": {
+      "load": "Impossibile caricare il deprovisioning dalla directory.",
+      "decide": "Impossibile salvare la tua decisione.",
+      "stale": "Questo batch è cambiato da quando lo hai aperto. Controlla l’elenco aggiornato e riprova.",
+      "notHeld": "Questo batch non è più in attesa di una decisione.",
+      "enforcementOff": "Il deprovisioning è in modalità solo report su questo server, quindi non c’è nulla da applicare."
+    }
+  },
+  "portalScim": {
+    "title": "Provisioning Microsoft Entra (SCIM)",
+    "description": "Lascia che il tenant Entra del cliente crei gli account del portale per le persone assegnate all’app Breeze Portal e li disabiliti quando se ne vanno.",
+    "loading": "Caricamento del provisioning…",
+    "retry": "Riprova",
+    "refreshFailed": "Impossibile aggiornare. Ciò che vedi potrebbe non essere aggiornato.",
+    "needsTenant": "Dimostra qui sopra il tenant Microsoft di questa organizzazione prima di configurare il provisioning.",
+    "tenantUrl": "URL tenant",
+    "noBaseUrl": "L’indirizzo pubblico dell’API non è configurato, quindi l’URL tenant non può essere mostrato. Chiedi al tuo amministratore di impostare PUBLIC_API_URL.",
+    "counts": "{{provisioned}} con provisioning · {{deactivated}} disattivati dalla directory",
+    "secretOnce": "Copia ora questo token e incollalo nel campo Token segreto dell’app Entra. Non verrà mostrato di nuovo.",
+    "secretToken": "Token segreto",
+    "secretDone": "L’ho copiato",
+    "lastUsed": "Ultimo utilizzo {{date}}",
+    "neverUsed": "Non ancora utilizzato",
+    "notWorking": "Non funziona: il tenant dimostrato di questa organizzazione è cambiato",
+    "revoke": "Revoca",
+    "label": "Nome del token",
+    "create": "Crea token di provisioning",
+    "createSubmit": "Crea",
+    "cancel": "Annulla",
+    "copy": "Copia",
+    "copied": "Copiato",
+    "copyFailed": "Impossibile copiare negli appunti.",
+    "revokeConfirm": {
+      "title": "Revocare questo token di provisioning?",
+      "message": "Entra smette subito di eseguire il provisioning con \"{{label}}\". Le persone già provisionate mantengono i propri account."
+    },
+    "toasts": {
+      "created": "Token di provisioning creato.",
+      "revoked": "Token di provisioning revocato."
+    },
+    "errors": {
+      "load": "Impossibile caricare il provisioning.",
+      "create": "Impossibile creare il token di provisioning.",
+      "revoke": "Impossibile revocare il token di provisioning.",
+      "tenantNotProven": "Dimostra il tenant Microsoft di questa organizzazione prima di creare un token di provisioning.",
+      "limit": "Questa organizzazione ha già due token di provisioning attivi. Revocane prima uno.",
+      "notFound": "Quel token di provisioning non esiste più."
+    }
+  },
+  "ticketing": {
+    "aiReplyDisclosure": {
+      "title": "Informativa sulle risposte IA",
+      "description": "Ogni risposta inviata come assistente IA termina con questa riga. Il prefisso è fisso, così i clienti sanno sempre che ha risposto un assistente IA.",
+      "label": "Frase dell'informativa",
+      "placeholder": "La tua azienda usa un assistente IA per rispondere alle richieste di routine. Rispondi a questo messaggio per contattare il nostro team.",
+      "orgNote": "Si applica a ogni organizzazione",
+      "save": "Salva",
+      "lockedPrefix": "Assistente IA ·",
+      "invalid": "Inserisci una frase semplice di 20-250 caratteri, senza link né parentesi graffe doppie.",
+      "saved": "Informativa salvata",
+      "saveError": "Impossibile salvare l'informativa",
+      "loadFailed": "Impossibile caricare l'informativa"
+    }
   }
 }

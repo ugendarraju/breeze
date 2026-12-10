@@ -88,6 +88,7 @@ export const CONNECTION_REGISTRY: readonly ConnectionEntry[] = [
       { name: 'SMTP_HOST', secret: false },
       { name: 'SMTP_PORT', secret: false },
       { name: 'SMTP_SECURE', secret: false },
+      { name: 'SMTP_REQUIRE_TLS', secret: false },
       { name: 'SMTP_TIMEOUT_MS', secret: false },
       { name: 'SMTP_USER' },
       { name: 'SMTP_PASS' },
@@ -98,6 +99,7 @@ export const CONNECTION_REGISTRY: readonly ConnectionEntry[] = [
       { name: 'MAILGUN_BASE_URL', secret: false },
       { name: 'MAILGUN_TIMEOUT_MS', secret: false },
       { name: 'EMAIL_SUPPORT_ADDRESS', secret: false },
+      { name: 'EMAIL_REPLY_TO', secret: false },
     ],
     status: { kind: 'custom', fn: emailStatus },
   }),
@@ -274,6 +276,10 @@ export const CONNECTION_REGISTRY: readonly ConnectionEntry[] = [
     label: 'Wisp (hosted)',
     vars: [
       { name: 'BREEZE_WISP_ENABLED', secret: false },
+      { name: 'BREEZE_WISP_EVIDENCE_ENABLED', secret: false },
+      { name: 'BREEZE_WISP_ASSESSMENT_ACT_ENABLED', secret: false },
+      // Organization ids are tenant data: shown as set/unset, never as values.
+      { name: 'BREEZE_WISP_ACT_ORG_IDS', secret: true },
     ],
     status: {
       kind: 'flags',
@@ -284,7 +290,7 @@ export const CONNECTION_REGISTRY: readonly ConnectionEntry[] = [
   defineEntry({
     id: 'workspace-extension',
     group: 'ai',
-    label: 'Wisp knowledge connector (pgvector)',
+    label: 'Knowledge connector (pgvector)',
     vars: [
       { name: 'BREEZE_WORKSPACE_ENABLED', secret: false },
       // Wisp W08 alias; either one enables the connector (builtinRegistry.ts enableEnvAliases).
@@ -530,6 +536,7 @@ export const CONNECTION_REGISTRY: readonly ConnectionEntry[] = [
       { name: 'SSO_ENCRYPTION_KEY' },
       { name: 'SESSION_SECRET' },
       { name: 'PARTNER_API_CURSOR_SIGNING_KEY' },
+      { name: 'NETWORK_ISOLATION_TOKEN_SIGNING_KEY' },
       { name: 'ENROLLMENT_KEY_PEPPER' },
       { name: 'MFA_RECOVERY_CODE_PEPPER' },
     ],
@@ -581,6 +588,17 @@ export const CONNECTION_REGISTRY: readonly ConnectionEntry[] = [
       { name: 'PORTAL_ENTRA_CLIENT_ID', secret: false, required: true },
       { name: 'PORTAL_ENTRA_CLIENT_SECRET', required: true },
       { name: 'PORTAL_ENTRA_CALLBACK_BASE_URL' },
+    ],
+  }),
+  defineEntry({
+    id: 'portal-google',
+    group: 'identity-sso',
+    label: 'Customer portal: Sign in with Google (OAuth client)',
+    docsUrl: '/deploy/environment/',
+    vars: [
+      { name: 'PORTAL_GOOGLE_CLIENT_ID', secret: false, required: true },
+      { name: 'PORTAL_GOOGLE_CLIENT_SECRET', required: true },
+      { name: 'PORTAL_GOOGLE_CALLBACK_BASE_URL' },
     ],
   }),
   defineEntry({
@@ -727,6 +745,7 @@ export const CONNECTION_REGISTRY: readonly ConnectionEntry[] = [
       { name: 'TRUST_CF_CONNECTING_IP', secret: false },
       { name: 'INTERNAL_SERVICE_CIDRS', secret: false },
       { name: 'INTERNAL_API_HOSTS', secret: false },
+      { name: 'PORTAL_SSR_RELAY_HOSTS', secret: false },
     ],
     status: { kind: 'custom', fn: transportSecurityStatus },
   }),
@@ -761,6 +780,11 @@ export const CONNECTION_REGISTRY: readonly ConnectionEntry[] = [
     vars: [
       { name: 'IP_CLASSIFY_PROVIDER', secret: false, required: true },
       { name: 'IP_CLASSIFY_API_KEY' },
+      // Offline baseline sources (#11698); unset uses the public defaults.
+      // Left secret: a private mirror URL can carry credentials.
+      { name: 'IP_CLASSIFY_TOR_LIST_URL' },
+      { name: 'IP_CLASSIFY_HOSTING_ASN_URL' },
+      { name: 'IP_CLASSIFY_ASN_DB_URL' },
     ],
   }),
   defineEntry({

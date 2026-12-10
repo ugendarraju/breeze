@@ -11,7 +11,7 @@ import { Hono } from 'hono';
 const h = vi.hoisted(() => {
   const store = { orgs: [] as Array<{ id: string; partnerId: string }> };
   const db = {
-    select: vi.fn(() => ({
+    select: vi.fn(() => (ctx.readDepths.push(ctx.authDepth), {
       from: () => ({
         where: () => {
           const rows = store.orgs.map((r) => ({ ...r }));
@@ -20,7 +20,7 @@ const h = vi.hoisted(() => {
       }),
     })),
   };
-  const ctx = { outsideDepth: 0 };
+  const ctx = { outsideDepth: 0, authDepth: 0, readDepths: [] as number[] };
   return {
     store,
     db,
@@ -42,6 +42,8 @@ const h = vi.hoisted(() => {
   };
 });
 
+const managedOrgRefusalMock = vi.hoisted(() => vi.fn(async (_orgId: string) => null as null | { error: string; code: string }));
+vi.mock('../services/unassignedPool/protectedOrg', () => ({ managedOrgRefusal: managedOrgRefusalMock }));
 vi.mock('../middleware/auth', () => ({
   authMiddleware: vi.fn(async (c: any, next: any) => {
     if (!h.authRef.current) return c.json({ error: 'Not authenticated' }, 401);
@@ -57,6 +59,10 @@ vi.mock('../middleware/auth', () => ({
     const perms: string[] | undefined = c.get('auth').perms;
     if (perms && !perms.includes(`${resource}:${action}`)) return c.json({ error: 'Permission denied' }, 403);
     await next();
+  },
+  withAuthDbAccessContext: async (_auth: unknown, fn: () => Promise<unknown>) => {
+    h.ctx.authDepth += 1;
+    try { return await fn(); } finally { h.ctx.authDepth -= 1; }
   },
 }));
 
@@ -165,6 +171,26 @@ beforeEach(() => {
   h.crud.updateCustomerEmailDomain.mockResolvedValue(view(DOMAIN_ID, { isActive: false }));
   h.crud.deleteCustomerEmailDomain.mockResolvedValue(undefined);
   h.rate.mockResolvedValue({ allowed: true, retryAfterSeconds: 0 });
+});
+
+describe('a Breeze-managed org (the partner\'s Quick Support org)', () => {
+  it('refuses adding, editing and verifying a domain with 409, and still allows removing one', async () => {
+    const app = makeApp();
+    managedOrgRefusalMock.mockResolvedValue({ error: 'managed by Breeze', code: 'ORG_PROTECTED' });
+    try {
+      for (const [method, path, body] of ALL_ROUTES) {
+        const res = await app.request(path, json(method, body));
+        const writes = method !== 'GET' && method !== 'DELETE';
+        expect(res.status, `${method} ${path}`).toBe(writes ? 409 : method === 'DELETE' && path.endsWith('/verification') ? 200 : method === 'DELETE' ? 204 : 200);
+      }
+      expect(h.crud.createCustomerEmailDomain).not.toHaveBeenCalled();
+      expect(h.crud.updateCustomerEmailDomain).not.toHaveBeenCalled();
+      expect(h.svc.startDnsVerification).not.toHaveBeenCalled();
+      expect(h.svc.verifyCustomerDomain).not.toHaveBeenCalled();
+    } finally {
+      managedOrgRefusalMock.mockResolvedValue(null);
+    }
+  });
 });
 
 describe('governance', () => {
@@ -313,6 +339,22 @@ describe('verification', () => {
     expect(h.svc.verifyCustomerDomain).toHaveBeenCalledWith({
       orgId: ORG_ID, partnerId: PARTNER_ID, domainId: DOMAIN_ID, method: 'dns_txt', actorUserId: USER_ID,
     });
+  });
+
+  it('verification/check reads in a short caller-scoped context and checks DNS with none held', async () => {
+    h.ctx.readDepths.length = 0;
+    let lookupDepth = -1;
+    let checkDepth = -1;
+    h.svc.listOrgCustomerDomains.mockImplementation(async () => { lookupDepth = h.ctx.authDepth; return [view(DOMAIN_ID)]; });
+    h.svc.verifyCustomerDomain.mockImplementation(async () => {
+      checkDepth = h.ctx.authDepth;
+      return { result: 'verified', method: 'dns_txt', displacedOrgId: null };
+    });
+    const res = await makeApp().request(`${BASE}/${DOMAIN_ID}/verification/check`, json('POST', { method: 'dns_txt' }));
+    expect(res.status).toBe(200);
+    expect(h.ctx.readDepths).toEqual([1]);
+    expect(lookupDepth).toBe(1);
+    expect(checkDepth).toBe(0);
   });
 
   it('verification/check returns 200 result failed/unavailable without a 4xx', async () => {

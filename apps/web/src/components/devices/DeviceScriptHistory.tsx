@@ -27,7 +27,7 @@ import {
 } from '../scripts/executionStatus';
 import type { Script } from '../scripts/ScriptList';
 import type { ScriptParameter } from '../scripts/ScriptForm';
-import type { CancelState, ExecutionStatus } from '@breeze/shared';
+import { isCancelledBeforeDelivery, type CancelState, type ExecutionStatus } from '@breeze/shared';
 import { RunContextChip, type RunContextValue } from '../common/RunContext';
 import { AiInitiatorChip } from '../common/AiInitiatorChip';
 import type { AiInitiatorKind, AiOriginSummaryDto } from '@breeze/shared';
@@ -47,6 +47,8 @@ type ScriptExecution = {
   exitCode?: number;
   stdout?: string;
   stderr?: string;
+  // #4342 W2 — set once the retention job removed stdout/stderr (ISO).
+  outputPurgedAt?: string | null;
   errorMessage?: string;
   startedAt?: string;
   completedAt?: string;
@@ -66,6 +68,8 @@ type ScriptExecution = {
   // ("your stop request arrived too late" / "stop failed"). Absent/null means
   // no cancel was ever requested.
   cancelState?: CancelState | null;
+  // #13159 — status held when the stop was requested; pending/queued + cancelled = never delivered.
+  cancelPrevStatus?: ExecutionStatus | null;
   // #5022 W02 — who DECIDED this run, projected by GET /devices/:id/scripts.
   // null/absent means "AI initiation not recorded", never "a human did this".
   aiInitiatorKind?: AiInitiatorKind | null;
@@ -162,13 +166,15 @@ function OutputSection({
   content,
   icon: Icon,
   defaultOpen = true,
-  variant = 'default'
+  variant = 'default',
+  purgedNote
 }: {
   title: string;
   content?: string;
   icon: typeof Terminal;
   defaultOpen?: boolean;
   variant?: 'default' | 'error';
+  purgedNote?: string;
 }) {
   const { t } = useTranslation('devices');
   const [isOpen, setIsOpen] = useState(defaultOpen);
@@ -247,7 +253,7 @@ function OutputSection({
       {isOpen && (
         <div className="p-4">
           {isEmpty ? (
-            <p className="text-sm text-muted-foreground italic">{t('deviceScriptHistory.noOutput')}</p>
+            <p className="text-sm text-muted-foreground italic">{purgedNote ?? t('deviceScriptHistory.noOutput')}</p>
           ) : (
             <pre className={cn(
               'max-h-80 overflow-auto rounded-md p-4 text-sm font-mono whitespace-pre-wrap wrap-break-word',
@@ -432,13 +438,15 @@ export default function DeviceScriptHistory({ deviceId, orgId, timezone, highlig
         name: item.scriptName ?? item.name ?? t('deviceScriptHistory.unnamedScript'),
         status,
         executionStatus,
-        startedAt: formatDateTime(item.startedAt ?? item.createdAt, effectiveTimezone),
+        startedAt: isCancelledBeforeDelivery(status, item.cancelPrevStatus) ? '—' : formatDateTime(item.startedAt ?? item.createdAt, effectiveTimezone),
         completedAt: formatDateTime(item.completedAt, effectiveTimezone),
-        duration: formatDuration(item.durationMs, item.durationSeconds ?? duration),
+        duration: isCancelledBeforeDelivery(status, item.cancelPrevStatus)
+          ? tScripts('executionDetails.fields.durationNotRun')
+          : formatDuration(item.durationMs, item.durationSeconds ?? duration),
         raw: item,
       };
     });
-  }, [executions, effectiveTimezone]);
+  }, [executions, effectiveTimezone, tScripts]);
 
   // #7413 — one entry per script (latest run + full history), as formatted rows.
   const scriptGroups = useMemo(() => {
@@ -464,6 +472,13 @@ export default function DeviceScriptHistory({ deviceId, orgId, timezone, highlig
     autoOpenedHighlightRef.current = highlightExecutionId;
     setSelectedExecution(match);
   }, [highlightExecutionId, executions]);
+
+  // Closing drops the post-run `#scripts/<executionId>` hash; left in place it
+  // reopens this dialog every time the operator comes back to the device.
+  const closeExecution = () => {
+    setSelectedExecution(null);
+    if (highlightExecutionId && selectedExecution?.id === highlightExecutionId) window.location.replace(`#${deviceScriptsViewHash(view)}`);
+  };
 
   // #5318 — one cancel path shared with ScriptExecutionsPage; the API
   // re-checks scripts:execute, so `canCancel` above is UX only.
@@ -492,7 +507,7 @@ export default function DeviceScriptHistory({ deviceId, orgId, timezone, highlig
   // open it pre-filled with this device and the execution's runtime values.
   const handleRunAgain = async (execution: ScriptExecution) => {
     if (!execution.scriptId) return;
-    setSelectedExecution(null);
+    closeExecution();
     setRunAgainLoading(true);
     try {
       const response = await fetchWithAuth(`/scripts/${execution.scriptId}`);
@@ -793,6 +808,10 @@ export default function DeviceScriptHistory({ deviceId, orgId, timezone, highlig
       {/* Execution Details Modal */}
       {selectedExecution && (() => {
         const selectedStatus = toExecutionStatus(selectedExecution.status) ?? 'pending';
+        const neverRan = isCancelledBeforeDelivery(selectedStatus, selectedExecution.cancelPrevStatus);
+        const purgedNote = selectedExecution.outputPurgedAt
+          ? tScripts('executionDetails.output.purged', { date: formatDateTime(selectedExecution.outputPurgedAt, effectiveTimezone) })
+          : undefined;
         const config = executionDetailStatusConfig[selectedStatus];
         const StatusIcon = config.icon;
         const showStop = canCancel && !!selectedExecution.id
@@ -808,7 +827,7 @@ export default function DeviceScriptHistory({ deviceId, orgId, timezone, highlig
               </div>
               <button
                 type="button"
-                onClick={() => setSelectedExecution(null)}
+                onClick={closeExecution}
                 className="flex h-8 w-8 items-center justify-center rounded-md hover:bg-muted"
               >
                 <X className="h-5 w-5" />
@@ -832,7 +851,7 @@ export default function DeviceScriptHistory({ deviceId, orgId, timezone, highlig
                     <p className="text-sm text-muted-foreground">
                       {selectedStatus === 'failed' && selectedExecution.errorMessage
                         ? selectedExecution.errorMessage
-                        : tScripts(/* i18n-dynamic */ `executionDetails.${resolveExecutionStatusDescription(selectedStatus, deviceStatus)}`)}
+                        : tScripts(/* i18n-dynamic */ `executionDetails.${resolveExecutionStatusDescription(selectedStatus, deviceStatus, selectedExecution.cancelPrevStatus)}`)}
                     </p>
                   </div>
                 </div>
@@ -843,7 +862,7 @@ export default function DeviceScriptHistory({ deviceId, orgId, timezone, highlig
                 <div className="rounded-md border bg-muted/20 p-4">
                   <p className="text-xs font-medium text-muted-foreground">{t('deviceScriptHistory.metadata.startedAt')}</p>
                   <p className="text-sm font-medium mt-1">
-                    {formatDateTime(selectedExecution.startedAt ?? selectedExecution.createdAt, effectiveTimezone)}
+                    {neverRan ? '—' : formatDateTime(selectedExecution.startedAt ?? selectedExecution.createdAt, effectiveTimezone)}
                   </p>
                 </div>
                 <div className="rounded-md border bg-muted/20 p-4">
@@ -855,7 +874,9 @@ export default function DeviceScriptHistory({ deviceId, orgId, timezone, highlig
                 <div className="rounded-md border bg-muted/20 p-4">
                   <p className="text-xs font-medium text-muted-foreground">{t('deviceScriptHistory.metadata.duration')}</p>
                   <p className="text-sm font-medium mt-1">
-                    {selectedStatus === 'running' ? (
+                    {neverRan ? (
+                      tScripts('executionDetails.fields.durationNotRun')
+                    ) : selectedStatus === 'running' ? (
                       <span className="flex items-center gap-1">
                         <Loader2 className="h-3 w-3 animate-spin" />
                         {t('deviceScriptHistory.running')}
@@ -871,7 +892,7 @@ export default function DeviceScriptHistory({ deviceId, orgId, timezone, highlig
                 <div className="rounded-md border bg-muted/20 p-4">
                   <p className="text-xs font-medium text-muted-foreground">{t('deviceScriptHistory.metadata.exitCode')}</p>
                   <p className="text-sm font-medium mt-1">
-                    {selectedExecution.exitCode !== undefined && selectedExecution.exitCode !== null ? (
+                    {!neverRan && selectedExecution.exitCode !== undefined && selectedExecution.exitCode !== null ? (
                       <span className={cn(
                         'inline-flex items-center rounded px-2 py-0.5 font-mono',
                         selectedExecution.exitCode === 0
@@ -914,6 +935,7 @@ export default function DeviceScriptHistory({ deviceId, orgId, timezone, highlig
                   content={selectedExecution.stdout}
                   icon={Terminal}
                   defaultOpen={true}
+                  purgedNote={purgedNote}
                 />
                 <OutputSection
                   title={t('deviceScriptHistory.stderr')}
@@ -921,6 +943,7 @@ export default function DeviceScriptHistory({ deviceId, orgId, timezone, highlig
                   icon={AlertOctagon}
                   defaultOpen={!!selectedExecution.stderr}
                   variant="error"
+                  purgedNote={purgedNote}
                 />
               </div>
             </div>
@@ -961,7 +984,7 @@ export default function DeviceScriptHistory({ deviceId, orgId, timezone, highlig
               )}
               <button
                 type="button"
-                onClick={() => setSelectedExecution(null)}
+                onClick={closeExecution}
                 className="h-10 rounded-md border px-4 text-sm font-medium text-muted-foreground transition hover:text-foreground"
               >
                 {t('common:actions.close')}

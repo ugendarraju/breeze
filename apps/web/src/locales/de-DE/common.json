@@ -17,12 +17,12 @@
     "dashboard": "Dashboard",
     "devices": "Geräte & Assets",
     "alerts": "Warnungen",
-    "approvals": "Genehmigungen",
+    "approvals": "Aktionsfreigaben",
     "pendingApprovals": "{{count}} ausstehende Genehmigungen",
     "pendingApprovals_one": "{{count}} ausstehende Genehmigung",
     "pendingApprovals_other": "{{count}} ausstehende Genehmigungen",
     "tickets": "Tickets",
-    "incidents": "Sicherheitsvorfälle",
+    "incidents": "Sicherheitsreaktion",
     "remoteAccess": "Fernzugriff",
     "scripts": "Skripte",
     "patches": "Patches",
@@ -30,8 +30,12 @@
     "oneDrive": "OneDrive",
     "aiForOffice": "Breeze AI for Office",
     "networkMonitor": "Netzwerk",
+    "printers": "Drucker",
     "jobs": "Aufträge",
     "flows": "Abläufe",
+    "previewTag": "Vorschau",
+    "automations": "Automatisierungen",
+    "automationsSections": "Abschnitte der Automatisierungen",
     "monitoring": "Überwachung",
     "networkDiscovery": "Netzwerkerkennung",
     "edr": "EDR",
@@ -68,7 +72,6 @@
     "toolSources": "Tool-Quellen",
     "aiAgents": "KI-Agenten",
     "customFields": "Benutzerdefinierte Felder",
-    "savedFilters": "Gespeicherte Filter",
     "moreSettings": "Weitere Einstellungen",
     "users": "Benutzer",
     "roles": "Rollen",
@@ -97,7 +100,7 @@
     "softwareInventory": "Software-Inventar",
     "softwarePolicies": "Software-Richtlinien",
     "securityOverview": "Übersicht",
-    "aiRisk": "KI-Risiko",
+    "aiRisk": "KI-Governance",
     "deviceBackup": "Gerätesicherung",
     "sectionServiceDesk": "Service-Desk",
     "serviceManagement": "Service-Management",
@@ -106,6 +109,7 @@
     "securityScans": "IOC-Scans",
     "system": "System",
     "monitorConversion": "Monitor-Konvertierung",
+    "previewFeatures": "Vorschaufunktionen",
     "timeSync": "Zeitsynchronisierung",
     "aiModels": "KI-Modelle",
     "autopay": "Autopay",
@@ -113,7 +117,7 @@
     "ticketsIncidents": "Störungen",
     "ticketsServiceRequests": "Serviceanfragen",
     "ticketsProblems": "Probleme",
-    "ticketsChanges": "Änderungen",
+    "ticketsChanges": "Änderungsanfragen",
     "endpointMessages": "Nachrichten",
     "securityDetectionRules": "Erkennungsregeln",
     "planAndFeatures": "Tarif & Funktionen",
@@ -238,10 +242,6 @@
     },
     "help": "Hilfe",
     "more": "Mehr",
-    "alpha": {
-      "label": "Alpha",
-      "disclaimer": "Diese Funktion befindet sich im Early Access. Der Funktionsumfang kann sich ändern und einige Vorgänge funktionieren möglicherweise nicht wie erwartet. Ohne vorherige Tests wird der Einsatz in Produktionsumgebungen nicht empfohlen."
-    },
     "mcp": {
       "connecting": "Möchten Sie einen KI-Agenten verbinden?",
       "title": "KI-Agenten hierher weiterleiten",
@@ -495,28 +495,6 @@
       "any": "Mindestens eine (ODER)",
       "remove": "Gruppe entfernen"
     },
-    "saved": {
-      "title": "Gespeicherte Filter",
-      "edit": "Filter bearbeiten",
-      "create": "Filter erstellen",
-      "new": "Neuer Filter",
-      "nameRequired": "Der Name ist erforderlich",
-      "namePlaceholder": "z. B. Windows-Server",
-      "description": "Beschreibung (optional)",
-      "descriptionPlaceholder": "Beschreiben Sie, welche Elemente dieser Filter erfasst",
-      "conditions": "Bedingungen",
-      "saveChanges": "Änderungen speichern",
-      "search": "Filter suchen…",
-      "noMatches": "Keine Filter entsprechen der Suche",
-      "empty": "Noch keine Filter gespeichert. Erstellen Sie einen Filter zur Wiederverwendung in Gruppen und Bereitstellungen.",
-      "createFirst": "Ersten Filter erstellen",
-      "created": "Erstellt am {{date}}",
-      "deleteConfirm": "Diesen Filter löschen?",
-      "duplicate": "Duplizieren",
-      "saveFailed": "Filter konnte nicht gespeichert werden",
-      "deleteFailed": "Filter konnte nicht gelöscht werden",
-      "ownerOrgHint": "Gespeicherte Filter gehören zu einer Organisation. Wählen Sie die Organisation aus, der dieser Filter gehört."
-    },
     "targets": {
       "modes": {
         "all": "Alle Geräte",
@@ -532,10 +510,11 @@
       "selectedGroups": "{{count}} Gruppen ausgewählt",
       "noGroups": "Keine Gerätegruppen verfügbar",
       "deviceCount": "{{count}} Geräte",
-      "loadSaved": "Gespeicherten Filter laden:",
-      "select": "Auswählen",
       "dynamic": "Dynamisch",
-      "refusedGroup": "Als Ziel nicht verfügbar: Die Regeln dieser Gruppe beruhen auf Feldern, die ein Gerät selbst meldet ({{fields}})."
+      "refusedGroup": "Als Ziel nicht verfügbar: Die Regeln dieser Gruppe beruhen auf Feldern, die ein Gerät selbst meldet ({{fields}}).",
+      "savedGroupNotSelected": "„{{name}}“ wurde als Gerätegruppe gespeichert, aber nicht ausgewählt: Das Ziel ist weiterhin dieser Filter.",
+      "unavailableGroup": "Hier nicht als Ziel verfügbar (Gruppe {{id}}). Entfernen Sie das Häkchen, um sie zu entfernen.",
+      "savedGroupNotPartnerWide": "Hier können nur partnerweite Gerätegruppen Ziele sein."
     },
     "preview": {
       "title": "Übereinstimmende Geräte",
@@ -722,7 +701,8 @@
         "switched": "Zu {{name}} gewechselt",
         "linkedOrgUnavailable": "Die verlinkte Organisation ist nicht verfügbar. Stattdessen wird Ihre aktuelle Auswahl angezeigt."
       },
-      "fleetView": "Flottenansicht · {{count}} Organisationen",
+      "fleetView_one": "Flottenansicht \u00b7 {{count}} Organisation",
+      "fleetView_other": "Flottenansicht \u00b7 {{count}} Organisationen",
       "noSelection": "Organisation auswählen",
       "searchOrganizations": "Organisationen durchsuchen…",
       "noMatches": "Keine passenden Organisationen",
@@ -804,6 +784,7 @@
         "devices": "Geräte",
         "scripts": "Skripte",
         "alerts": "Warnmeldungen",
+        "pages": "Seiten",
         "users": "Benutzer",
         "settings": "Einstellungen",
         "recent-devices": "Zuletzt geöffnete Geräte",
@@ -823,7 +804,9 @@
         "wispHome": "Wisp öffnen",
         "wispHomeDescription": "Zu Ihrer Wisp-Startseite wechseln"
       },
-      "numberHint": "{{mod}}1–9 zum Öffnen"
+      "numberHint": "{{mod}}1–9 zum Öffnen",
+      "thisCustomerOnly": "Nur dieser Kunde",
+      "partnerWide": "Partnerweit"
     },
     "notifications": {
       "title": "Benachrichtigungen",
@@ -835,6 +818,8 @@
       "unread_other": "{{count}} ungelesen",
       "markAllRead": "Alle als gelesen markieren",
       "markAllUnread": "Alle als ungelesen markieren",
+      "muteSound": "Genehmigungston stummschalten",
+      "unmuteSound": "Genehmigungston einschalten",
       "confirmClear": "Leeren bestätigen",
       "clearAll": "Alle löschen",
       "loading": "Benachrichtigungen werden geladen…",
@@ -910,12 +895,13 @@
       "queue": {
         "next": "Nächstes Ticket",
         "previous": "Vorheriges Ticket",
-        "open": "Ticket als ganze Seite öffnen",
+        "open": "Ticket öffnen (nach dem Lösen: das angebotene nächste)",
         "toggleBulk": "Zur Mehrfachauswahl hinzufügen oder daraus entfernen",
         "assignMe": "Mir zuweisen",
         "reply": "Antwort schreiben",
         "internal": "Internen Hinweis schreiben",
-        "resolve": "Mit Notiz lösen"
+        "resolve": "Mit Notiz lösen",
+        "back": "Zurück zur Liste"
       }
     }
   },
@@ -1251,11 +1237,7 @@
         "sections": {
           "basicInformation": "Grundlegende Informationen",
           "connectionDetails": "Verbindungsdetails",
-          "credentials": "Zugangsdaten",
-          "syncSettings": "Ticket-Synchronisierung"
-        },
-        "sync": {
-          "unavailable": "Die Ticket-Synchronisierung ist noch nicht verfügbar. Verbindungen können getestet und zum Importieren von Unternehmen als Organisationen verwendet werden; es werden keine Ticketdaten zwischen Breeze und Ihrem PSA ausgetauscht."
+          "credentials": "Zugangsdaten"
         },
         "testDirtyHint": "Zuerst speichern – der Test prüft die gespeicherten Zugangsdaten, nicht Ihre ungespeicherten Änderungen.",
         "validation": {
@@ -1343,7 +1325,7 @@
           "successTitle": "Verbindung erfolgreich",
           "testing": "{{name}} wird getestet",
           "title": "Ergebnis des Verbindungstests",
-          "verifyHelp": "Prüfen Sie die Zugangsdaten und API-Berechtigungen für diese Verbindung."
+          "verifyHelp": "Prüfen Sie die Serveradresse, die Zugangsdaten und die API-Berechtigungen dieser Verbindung."
         },
         "title": "PSA-Integrationen"
       },
@@ -1461,6 +1443,10 @@
           "deviceOnline": {
             "description": "Wird ausgelöst, wenn ein Gerät eine Verbindung herstellt.",
             "label": "Gerät online"
+          },
+          "deviceReinstallSuspected": {
+            "description": "Wird ausgelöst, wenn ein neu registriertes Gerät wie eine Neuinstallation eines bestehenden, inaktiven Gerätedatensatzes aussieht.",
+            "label": "Mögliche Neuinstallation"
           },
           "deviceReinstalled": {
             "description": "Wird ausgelöst, wenn ein neu installierter Rechner wieder mit seinem bestehenden Gerätedatensatz verknüpft wird.",
@@ -2384,7 +2370,7 @@
         },
         "loading": "Vorfälle werden geladen...",
         "tryAgain": "Versuchen Sie es erneut",
-        "title": "Sicherheitsvorfälle",
+        "title": "Sicherheitsreaktion",
         "description": "Verfolgen Sie Vorfälle und EDR-Befunde in all Ihren Organisationen.",
         "filters": {
           "tracked": "Verfolgt",
@@ -2408,6 +2394,8 @@
           "closed": "geschlossen"
         },
         "viewInSource": "Ansicht in {{source}}",
+        "disconnectedIntegration": "Getrennte Integration",
+        "disconnectedIntegrationTooltip": "Von einer Integration synchronisiert, die nicht mehr verbunden ist",
         "promoteFromEdr": "Aus EDR-Ansicht übernehmen",
         "pagination": "Seite {{page}} von {{totalPages}} ({{total}} insgesamt)",
         "previous": "Zurück",
@@ -2466,6 +2454,7 @@
           "invalidTimeRange": "Die Startzeit muss vor der Endzeit liegen.",
           "searchFailed": "Protokolle konnten nicht durchsucht werden",
           "saveFailed": "Abfrage konnte nicht gespeichert werden",
+          "savedQueriesFailed": "Gespeicherte Abfragen konnten nicht geladen werden.",
           "noRowsExport": "Keine Zeilen zum Exportieren."
         },
         "savePrompt": "Benennen Sie diese gespeicherte Abfrage:",
@@ -2485,10 +2474,14 @@
         },
         "searchFleetLogs": "Flottenprotokolle durchsuchen",
         "saveQuery": "Abfrage speichern",
+        "usingSavedFilters": "Diese Suche verwendet die gespeicherten Filter.",
+        "customSearch": "Benutzerdefinierte Suche",
+        "savedQueries": "Gespeicherte Abfragen",
         "exportCsv": "CSV exportieren",
         "resultsTitle": "Suchergebnisse",
         "loading": "Laden...",
         "resultsCount": "{{shown}} angezeigt von {{total}} insgesamt",
+        "resultsCountWithoutTotal": "{{shown}} angezeigt",
         "table": {
           "timestamp": "Zeitstempel",
           "level": "Ebene",
@@ -2498,6 +2491,7 @@
         "unknownSite": "Unbekannte Seite",
         "empty": "Keine Protokolle stimmten mit den aktuellen Filtern überein.",
         "pageCount": "Seite {{page}} von {{totalPages}}",
+        "currentPage": "Seite {{page}}",
         "previous": "Zurück"
       }
     },
@@ -2506,7 +2500,8 @@
         "errors": {
           "requestFailed": "Anfrage fehlgeschlagen ({{status}})",
           "submissionFailed": "Übermittlung fehlgeschlagen ({{status}})",
-          "network": "Netzwerkfehler"
+          "network": "Netzwerkfehler",
+          "notThisBrowser": "Diese Autorisierungsanfrage kann in diesem Browser nicht abgeschlossen werden. Sie wurde in einem anderen Browser gestartet, durch eine neuere Anfrage in diesem Browser ersetzt, oder die Sitzung, in der sie gestartet wurde, ist beendet oder hat sich geändert. Starten Sie die Verbindung in diesem Browser erneut."
         },
         "loading": "Autorisierungsanfrage wird geladen…",
         "signInTitle": "Melden Sie sich an, um fortzufahren",
@@ -2530,6 +2525,8 @@
         "approving": "Genehmigen…",
         "approve": "Genehmigen",
         "deny": "Ablehnen",
+        "mfaNextStep": "Melden Sie sich zum Genehmigen erneut mit Ihrem zweiten Faktor an oder richten Sie zuerst einen ein:",
+        "mfaSetupAction": "Zweiten Faktor einrichten",
         "revokeHint": "Sie können diesen Zugriff jederzeit über Einstellungen → Verbundene Apps widerrufen.",
         "scopeIntro": "Dadurch kann die App:",
         "scopes": {
@@ -2845,6 +2842,27 @@
         "admin": "Verwaltung",
         "ai": "KI-Agenten"
       }
+    },
+    "mcpToolListMode": {
+      "label": "MCP-Werkzeugliste",
+      "inherit": "Übernehmen (Standard der Bereitstellung: {{mode}})",
+      "full": "Vollständig",
+      "progressive": "Progressiv",
+      "mixed": "Mehrere Werte",
+      "effective": "Aktuell angezeigt: {{mode}} — {{source}}",
+      "effectiveUnsaved": "Wird angezeigt: {{mode}} — {{source}}",
+      "sourceKey": "für diesen Schlüssel festgelegt",
+      "sourceConnection": "für diese Verbindung festgelegt",
+      "sourceDeploymentDefault": "Standard der Bereitstellung",
+      "hint": "„Vollständig“ listet jedes Werkzeug auf. „Progressiv“ listet einen kleinen Kern plus die Werkzeugsuche auf, für Clients ohne eigene Werkzeugsuche. Das ändert, was aufgelistet wird, nie, was erlaubt ist.",
+      "perKey": "Wird pro Schlüssel festgelegt. Organisationen können es nicht überschreiben.",
+      "perConnection": "Wird pro Verbindung festgelegt. Organisationen können es nicht überschreiben.",
+      "allConnections": "Gilt für alle Ihre aktiven Verbindungen zu dieser App, über alle Partner hinweg.",
+      "mixedHelp": "Ihre Verbindungen zu dieser App haben unterschiedliche Werte. Wählen Sie einen Wert, der für alle gelten soll.",
+      "save": "Werkzeugliste speichern",
+      "saving": "Wird gespeichert …",
+      "saved": "MCP-Werkzeugliste gespeichert",
+      "saveFailed": "Die MCP-Werkzeugliste konnte nicht gespeichert werden"
     }
   },
   "whatsNew": {

@@ -41,6 +41,8 @@ export const CONFIG_FEATURE_TYPES = [
   // #11065 — vendor (Dell, Surface, HP, Lenovo) update schedule and categories,
   // inline-only, partner-wide
   'oem_updates',
+  // #10838 — Wake-on-LAN: wake button visibility mode, inline-only, partner-wide
+  'wake_on_lan',
 ] as const;
 
 export type ConfigFeatureType = typeof CONFIG_FEATURE_TYPES[number];
@@ -161,6 +163,8 @@ export const CONFIG_POLICY_FEATURE_TRUST_TIER: Record<ConfigFeatureType, 'protec
   // content, so it grants nothing. Gating would be unsafe: dropping a group override that turns BIOS off
   // could expose a broader policy that turns it on. Arming is gated at write time (devices.execute + MFA).
   oem_updates: 'protective',
+  // #10838: gates the wake button only; writes arrive in W03/W04 and are gated at write time in W06.
+  wake_on_lan: 'protective',
 };
 
 export const EXECUTION_GATED_FEATURE_TYPES: ReadonlySet<ConfigFeatureType> = new Set(
@@ -169,4 +173,34 @@ export const EXECUTION_GATED_FEATURE_TYPES: ReadonlySet<ConfigFeatureType> = new
 
 export function isExecutionGatedFeatureType(featureType: ConfigFeatureType): boolean {
   return CONFIG_POLICY_FEATURE_TRUST_TIER[featureType] === 'execution_gated';
+}
+
+/**
+ * Execution-gated feature types whose ABSENCE widens what the device allows.
+ * With no resolved `remote_access` row a device falls back to the next
+ * assignment, or to a baseline that allows every remote capability, so simply
+ * dropping a row from a group keyed on fields the device reports about itself
+ * could only ever loosen it. For these types the resolver keeps such a row as
+ * a restriction: the device gets, setting by setting, the stricter of that row
+ * and what it otherwise resolves to. Membership decided by the device's own
+ * report may restrict a device but never grant it anything.
+ *
+ * `containment` follows the same rule: a dropped row could fall back to a
+ * winner with more permits while isolated, or to one that does not require a
+ * signed release token. Its own resolver (`resolveContainmentPolicy`) applies
+ * the stricter settings; the shared resolver returns the row so the views can
+ * show it.
+ *
+ * The other execution-gated types keep the plain drop in the shared resolver.
+ * One exception lives in its own resolver: the `helper` permission level
+ * (`helperPermissions.ts`) is applied as a ceiling the same way, because its
+ * levels are ordered and a dropped lower level would raise the device.
+ */
+export const SELF_REPORTED_GROUP_RESTRICT_ONLY_FEATURE_TYPES: ReadonlySet<ConfigFeatureType> = new Set<ConfigFeatureType>([
+  'remote_access',
+  'containment',
+]);
+
+export function isRestrictOnlyFromSelfReportedGroup(featureType: ConfigFeatureType): boolean {
+  return SELF_REPORTED_GROUP_RESTRICT_ONLY_FEATURE_TYPES.has(featureType);
 }

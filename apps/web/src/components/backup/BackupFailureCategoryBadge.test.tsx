@@ -1,6 +1,6 @@
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
-import { BACKUP_FAILURE_CATEGORIES, type BackupFailureCategory } from '@breeze/shared';
+import { BACKUP_FAILURE_CATEGORIES, BACKUP_FAILURE_CAUSES, type BackupFailureCategory } from '@breeze/shared';
 
 import BackupFailureCategoryBadge from './BackupFailureCategoryBadge';
 
@@ -16,6 +16,10 @@ const EN_COPY: Record<BackupFailureCategory, { label: string; hint: string }> = 
   storage: {
     label: 'Storage problem',
     hint: 'Breeze could not write to the backup destination, or the upload authorization expired. Test the storage configuration and check its credentials and free space.',
+  },
+  staging_volume_low: {
+    label: 'Staging drive low on space',
+    hint: 'The Hyper-V host ran out of room for the temporary copy it makes of each VM before uploading. Free up space on the volume named in the message, or move staging to a volume with more room (see the Hyper-V backup docs).',
   },
   agent: {
     label: 'Agent problem',
@@ -72,5 +76,72 @@ describe('BackupFailureCategoryBadge (#11027)', () => {
     const { container } = render(<BackupFailureCategoryBadge category={category} showHint />);
 
     expect(container.firstChild).toBeNull();
+  });
+});
+
+describe('BackupFailureCategoryBadge cause (#11768)', () => {
+  it.each([...BACKUP_FAILURE_CAUSES])('shows a translated hint, not the key, for cause %s', (cause) => {
+    render(<BackupFailureCategoryBadge category="storage" cause={cause} showHint />);
+
+    const badge = screen.getByTestId('backup-failure-category');
+    // The badge keeps the category label; the cause only replaces the hint.
+    expect(badge.textContent).toBe(EN_COPY.storage.label);
+    expect(badge.getAttribute('data-cause')).toBe(cause);
+    const hint = badge.getAttribute('title') ?? '';
+    expect(hint).not.toContain('failureCause.');
+    expect(hint).not.toBe(EN_COPY.storage.hint);
+    expect(hint.length).toBeGreaterThan(20);
+  });
+
+  it('replaces the category hint with the cause hint', () => {
+    render(<BackupFailureCategoryBadge category="storage" cause="storage_access_denied" showHint />);
+
+    expect(screen.getByText(/refused the request/)).toBeTruthy();
+    expect(screen.queryByText(EN_COPY.storage.hint)).toBeNull();
+  });
+
+  it('points a provider cap at the provider account, not at the key or bucket (#12623)', () => {
+    render(<BackupFailureCategoryBadge category="storage" cause="storage_cap_exceeded" showHint />);
+
+    const text = document.body.textContent ?? '';
+    expect(text).toMatch(/account cap or quota was reached/);
+    expect(text).not.toMatch(/bucket policy|access key/i);
+  });
+
+  it('never tells the user their bucket is at fault for a provider-side operation failure', () => {
+    render(<BackupFailureCategoryBadge category="storage" cause="storage_operation_failed" showHint />);
+
+    const text = document.body.textContent ?? '';
+    expect(text).toMatch(/usually temporary/);
+    expect(text).not.toMatch(/bucket policy|access key/i);
+  });
+
+  it('falls back to the category hint when there is no cause', () => {
+    render(<BackupFailureCategoryBadge category="storage" cause={null} showHint />);
+
+    expect(screen.getByText(EN_COPY.storage.hint)).toBeTruthy();
+  });
+});
+
+
+describe('BackupFailureCategoryBadge skipped', () => {
+  it('shows a neutral Skipped badge with its own explanation instead of the Cancelled copy', () => {
+    render(<BackupFailureCategoryBadge category="cancelled" skipped showHint />);
+
+    const badge = screen.getByTestId('backup-failure-category');
+    expect(badge.textContent).toBe('Skipped');
+    expect(badge.getAttribute('data-category')).toBe('skipped');
+    expect(badge.className).not.toContain('destructive');
+    expect(
+      screen.getByText(/A previous backup of this selection was still running, so this scheduled run was skipped\. Nothing failed\./),
+    ).toBeTruthy();
+    expect(document.body.textContent).not.toContain('Stopped by a user');
+  });
+
+  it('keeps the plain Cancelled presentation without the skipped flag', () => {
+    render(<BackupFailureCategoryBadge category="cancelled" showHint />);
+
+    expect(screen.getByTestId('backup-failure-category').textContent).toBe('Cancelled');
+    expect(screen.getByText(EN_COPY.cancelled.hint)).toBeTruthy();
   });
 });

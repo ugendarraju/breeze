@@ -34,7 +34,7 @@ vi.mock('../routes/agentWs', () => ({
 }));
 
 import { createInstrumentedQueue } from './bullmqQueue';
-import { __resetRelayRedisFailureLogForTests, relayShardOwnerKey } from './agentCommandRelay';
+import { __resetRelayRedisFailureLogForTests, relayShardOwnerKey, sealRelayAck } from './agentCommandRelay';
 import {
   acquireRelayShard,
   drainRelayQueue,
@@ -127,8 +127,8 @@ describe('shard owner key (the second-consumer guard)', () => {
 describe('drainRelayQueue', () => {
   it('pauses, acks every never-started job owner_mismatch, then obliterates and closes the handle', async () => {
     const queue = fakeQueue([
-      { data: { relayId: 'r-1' } },
-      { data: { relayId: 'r-2' } },
+      { data: { relayId: 'relay-1' } },
+      { data: { relayId: 'relay-2' } },
       { data: {} },
       undefined,
     ]);
@@ -142,16 +142,65 @@ describe('drainRelayQueue', () => {
     expect(queue.pause.mock.invocationCallOrder[0]).toBeLessThan(queue.getJobs.mock.invocationCallOrder[0]!);
     // Bounded, and active jobs are NOT read: one may be mid-send.
     expect(queue.getJobs).toHaveBeenCalledWith(['waiting', 'prioritized', 'paused', 'delayed'], 0, RELAY_DRAIN_MAX_ACKS - 1);
-    const ack = JSON.stringify({ status: 'owner_mismatch' });
-    expect(redisMock.set).toHaveBeenCalledWith('agent-relay-ack:r-1', ack, 'PX', 30_000);
-    expect(redisMock.set).toHaveBeenCalledWith('agent-relay-ack:r-2', ack, 'PX', 30_000);
-    expect(redisMock.set).toHaveBeenCalledTimes(2);
+    const ack = { status: 'owner_mismatch' };
+    expect(redisMock.set).toHaveBeenCalledWith('agent-relay-ack:v1:relay-1', sealRelayAck('relay-1', ack), 'PX', 30_000);
+    expect(redisMock.set).toHaveBeenCalledWith('agent-relay-ack:v1:relay-2', sealRelayAck('relay-2', ack), 'PX', 30_000);
+    // Each ack is written sealed plus a plain copy for a previous-release producer.
+    expect(redisMock.set).toHaveBeenCalledWith('agent-relay-ack:relay-1', JSON.stringify(ack), 'PX', 30_000);
+    expect(redisMock.set).toHaveBeenCalledTimes(4);
     expect(queue.obliterate).toHaveBeenCalledWith({ force: true });
     expect(queue.obliterate.mock.invocationCallOrder[0])
       .toBeGreaterThan(Math.max(...redisMock.set.mock.invocationCallOrder));
     expect(queue.close).toHaveBeenCalledTimes(1);
     // The shutdown drain does not ask about consumers: its own just closed.
     expect(queue.getWorkersCount).not.toHaveBeenCalled();
+  });
+
+  it('acks a waiting relay-evict job with an owner_mismatch outcome per entry (#4142)', async () => {
+    const queue = fakeQueue([
+      {
+        name: 'relay-evict',
+        data: {
+          relayId: 'r-e', targetInstanceId: 'inst-1', expiresAt: 1, awaitAck: true,
+          entries: [
+            { agentId: 'a-1', connectionToken: 't-1', code: 4001, reason: 'Tenant suspended' },
+            { agentId: 'a-2', connectionToken: 't-2', code: 4001, reason: 'Tenant suspended' },
+          ],
+        },
+      },
+      // Nobody waits on a queued eviction: no ack to write.
+      {
+        name: 'relay-evict',
+        data: { relayId: 'r-q', targetInstanceId: 'inst-1', expiresAt: 1, awaitAck: false, entries: [] },
+      },
+      { name: 'relay-send', data: { relayId: 'r-s' } },
+    ]);
+    vi.mocked(createInstrumentedQueue).mockReturnValue(queue as never);
+
+    await expect(drainRelayQueue('agent-command-relay-inst-1')).resolves.toEqual({ removed: true, acked: 2 });
+
+    expect(redisMock.set).toHaveBeenCalledWith(
+      'agent-relay-ack:v1:r-e',
+      sealRelayAck('r-e', { kind: 'evict', outcomes: { 'a-1': { status: 'owner_mismatch' }, 'a-2': { status: 'owner_mismatch' } } }),
+      'PX',
+      30_000,
+    );
+    expect(redisMock.set).toHaveBeenCalledWith('agent-relay-ack:v1:r-s', sealRelayAck('r-s', { status: 'owner_mismatch' }), 'PX', 30_000);
+    expect(redisMock.set).not.toHaveBeenCalledWith('agent-relay-ack:v1:r-q', expect.anything(), 'PX', 30_000);
+    expect(redisMock.set).not.toHaveBeenCalledWith('agent-relay-ack:r-q', expect.anything(), 'PX', 30_000);
+    // Two acks, each sealed plus its plain copy for a previous-release producer.
+    expect(redisMock.set).toHaveBeenCalledTimes(4);
+    // Nobody waits on the queued one, so the drain is the only record that it never ran.
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('1 queued relay-evict job(s) on agent-command-relay-inst-1 dropped unrun'));
+  });
+
+  it('an evict job this build cannot read gets the scalar answer (its producer reads indeterminate)', async () => {
+    const queue = fakeQueue([{ name: 'relay-evict', data: { relayId: 'r-bad', entries: 'nope' } }]);
+    vi.mocked(createInstrumentedQueue).mockReturnValue(queue as never);
+
+    await expect(drainRelayQueue('agent-command-relay-inst-1')).resolves.toEqual({ removed: true, acked: 1 });
+
+    expect(redisMock.set).toHaveBeenCalledWith('agent-relay-ack:v1:r-bad', sealRelayAck('r-bad', { status: 'owner_mismatch' }), 'PX', 30_000);
   });
 
   it('a failed ack write is counted out and logged, and the queue is still removed', async () => {

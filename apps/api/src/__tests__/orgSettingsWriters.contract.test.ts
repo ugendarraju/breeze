@@ -30,6 +30,7 @@ type Classification = { sites: number } & (
 const WRITERS: Record<string, Classification> = {
   'scripts/seed-topology-demo.ts': { sites: 2, kind: 'invalidates', via: 'invalidateAgentOrgSettingsCaches' },
   'src/jobs/partnerTrustJobs.ts': { sites: 2, kind: 'no-agent-settings', reason: 'partners signup-IP classification columns only' },
+  'src/jobs/ipClassifyBackfill.ts': { sites: 1, kind: 'no-agent-settings', reason: 'partners signup-IP classification columns only (one-off backfill, #11698)' },
   'src/modules/mcpInvites/tools/configureDefaults.ts': { sites: 1, kind: 'no-agent-settings', reason: 'partners.settings.riskProfile only (read-modify-write)' },
   'src/routes/admin/abuse.ts': { sites: 2, kind: 'no-agent-settings', reason: 'partners.status only' },
   'src/routes/admin/autopayRollout.ts': { sites: 1, kind: 'no-agent-settings', reason: 'partners.autopayEnabled only' },
@@ -40,7 +41,8 @@ const WRITERS: Record<string, Classification> = {
   'src/routes/alerts/lifecycleDefaults.ts': { sites: 2, kind: 'no-agent-settings', reason: 'alert_* lifecycle columns only (#10765); the agent caches read none of them' },
   'src/routes/connectionHealthSettings.ts': { sites: 2, kind: 'no-agent-settings', reason: 'settings.connectionHealth.customerAdminsNotified only (path-level jsonb_set)' },
   'src/routes/flowLimits.ts': { sites: 2, kind: 'no-agent-settings', reason: 'settings.flows.<limit> only (path-level jsonb_set; Tool Catalog W05 #5220)' },
-  'src/routes/orgs.ts': { sites: 6, kind: 'invalidates', via: 'invalidateAgentOrgSettingsCaches' },
+  // 7th site: a reactivated partner's slug, written after its restore (slug only).
+  'src/routes/orgs.ts': { sites: 7, kind: 'invalidates', via: 'invalidateAgentOrgSettingsCaches' },
   'src/routes/partnerTrust.ts': { sites: 1, kind: 'no-agent-settings', reason: 'partners.trustReviewRequestedAt only' },
   'src/services/accounting/accountingMappingService.ts': { sites: 1, kind: 'no-agent-settings', reason: 'organizations billing address columns only' },
   'src/services/aiAgents/impactWeights.ts': { sites: 1, kind: 'no-agent-settings', reason: 'partners.aiImpactWeights only' },
@@ -59,6 +61,8 @@ const WRITERS: Record<string, Classification> = {
   'src/services/orgOrdering.ts': { sites: 1, kind: 'no-agent-settings', reason: 'partners.settings.organizationOrder only (read-modify-write)' },
   'src/services/partnerActivation.ts': { sites: 1, kind: 'no-agent-settings', reason: 'partners status and settings.statusMessage/statusAction* only' },
   'src/services/partnerTrust.repo.ts': { sites: 1, kind: 'no-agent-settings', reason: 'partners trust-state columns only' },
+  'src/services/partnerTrust.ts': { sites: 1, kind: 'no-agent-settings', reason: 'partners.probationEnrollments counter only (device trust admission)' },
+  'src/services/quickSupportOrg.ts': { sites: 1, kind: 'no-agent-settings', reason: 'reactivates the hidden Quick Support org (organizations status/deletedAt) only' },
   'src/services/softwareDownloadPolicy.ts': { sites: 1, kind: 'no-agent-settings', reason: 'organizations.settings.softwareDownloadPolicy only (read-modify-write)' },
   'src/services/tenantCascade.ts': { sites: 3, kind: 'no-agent-settings', reason: 'partners service_management_mode/psa connection reset only' },
   'src/services/tenantOffboarding.ts': { sites: 14, kind: 'no-agent-settings', reason: 'offboarding lifecycle columns and settings archive/merge markers only' },

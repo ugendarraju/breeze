@@ -11,8 +11,11 @@ import { partnerAbuseSignals, abuseScriptHosts } from '../../db/schema/abuseSign
 import { automations, automationRuns } from '../../db/schema/automations';
 import { configurationPolicies } from '../../db/schema/configurationPolicies';
 import { scripts, scriptExecutionBatches, scriptTags, scriptToTags, scriptVersions } from '../../db/schema/scripts';
-import { unifiIntegrations, unifiDevices } from '../../db/schema/unifi';
+import { unifiIntegrations, unifiIntegrationKeys, unifiDevices } from '../../db/schema/unifi';
 import { oauthRevocationRetries } from '../../db/schema/oauth';
+import { portalUsers, portalUserIdentities } from '../../db/schema/portal';
+import { portalDirectoryActions, portalDirectoryRuns } from '../../db/schema/portalDirectory';
+import { portalScimTokens } from '../../db/schema/portalScim';
 import {
   coveredCommands,
   predicateCoversOrgAxis,
@@ -67,7 +70,9 @@ const EXEMPT_TABLES: ReadonlySet<string> = new Set<string>([
   'partner_abuse_signals',
   'abuse_script_hosts',
   'abuse_sweep_state',
+  'system_one_time_tasks',
   'abuse_endpoint_fingerprints',
+  'partner_billing_fraud_flags',
   'ai_kill_state',
   'trust_signing_keys',
 ]);
@@ -117,7 +122,9 @@ const INTENTIONAL_UNSCOPED: ReadonlySet<string> = new Set<string>([
   'partner_abuse_signals', // Operator abuse signals ABOUT partners. Forced RLS, system-only policy — partners must never see their own risk signals.
   'abuse_script_hosts', // Cross-partner download-host corpus for the script-content abuse detector. Carries partner_id but is deliberately operator-only (mirrors partner_abuse_signals). Forced RLS, system-only policy.
   'abuse_sweep_state', // Abuse-sweep scan state (incremental execution-scan high-water mark). No tenant column. Forced RLS, system-only policy.
+  'system_one_time_tasks', // One row per finished one-time maintenance step (first: sealing cached invites). No tenant column, so no cascade, merge or export registration. Forced RLS, system-only policy, mirrors abuse_sweep_state.
   'abuse_endpoint_fingerprints', // Cross-partner endpoint-fingerprint corpus for the recidivist-endpoint abuse detector. Carries partner_id but is deliberately operator-only (mirrors abuse_script_hosts). Forced RLS, system-only policy.
+  'partner_billing_fraud_flags', // Core's ledger of billing fraud flags it acted on (billing#51). Carries partner_id but is operator-only (mirrors partner_abuse_signals): partners must never read why they were restricted. Forced RLS, system-only policy; lockout forged in partnerTrustFraudFlags.integration.test.ts. No org_id, so no org cascade/merge/export registration; partner_id cascades on partner delete.
   'ai_kill_state', // Wave 5 Part A (#3827): system-scoped, single-row (id='global'), epoch'd AI-agent kill switch. Mirrors abuse_sweep_state verbatim — no tenant column, forced RLS, single system-only policy. Flipped only via SQL by ops (or a future admin route); no org/partner/user axis applies.
   'sso_sessions', // Pre-auth SSO CSRF/PKCE transaction store (state/nonce/code_verifier + link binding). No tenant column; written/consumed only by unauthenticated callback + system-context routes. Forced RLS, system-only policy → only system context.
   'auth_browser_transitions', // Browser/native authentication transition state. Forced RLS, one system-only ALL policy; raw bindings are never stored and tenants cannot read browser-to-account correlation.
@@ -128,6 +135,7 @@ const INTENTIONAL_UNSCOPED: ReadonlySet<string> = new Set<string>([
   'backup_erasure_manifests', // Org-erasure backup fence record (2026-12-11-100000): one row per erased org. Platform evidence that must OUTLIVE the org, so deliberately no org_id column and no FK to organizations (subject_org_id / subject_partner_id instead) — no tenant axis, no cascade/merge/export registration applies. Forced RLS, single system-only policy; breeze_app holds SELECT/INSERT only (UPDATE/DELETE/TRUNCATE revoked, re-revoked at boot by ensureAppRole). Written by cascadeDeleteOrg in system scope.
   'backup_erasure_targets', // Org-erasure backup fence targets (2026-12-11-100000): one row per snapshot prefix / recovery-media object key an erased org owned; storage GC never reclaims a fenced target. Same shape as backup_erasure_manifests: no org_id, no tenant axis, forced RLS + single system-only policy, append-only for breeze_app (re-revoked by ensureAppRole). Written by cascadeDeleteOrg, read by storage GC, both in system scope.
   'backup_erasure_fence_refs', // Cache of the keys an erasure-fenced snapshot's manifest references outside its own prefix, per storage identity (2026-12-11-100000). snapshot id / identity / object keys / retry state only — no org_id, no tenant axis, no cascade/merge/export registration. Forced RLS, single system-only policy; breeze_app SELECT/INSERT/UPDATE (a cache: a lost row only means a re-read), DELETE/TRUNCATE revoked and re-revoked by ensureAppRole. Read and written by storage GC in system scope.
+  'org_job_requests', // Request records for organization erasure and merge jobs (2027-02-15-120000): the producer writes one after its own checks, the worker claims it before any destructive step. Must OUTLIVE the org the erasure deletes, so deliberately no org_id column and no FK to organizations/partners (subject_org_id / survivor_org_id / subject_partner_id instead) — no tenant axis, no cascade/merge/export registration. Forced RLS, single system-only policy; breeze_app SELECT/INSERT/UPDATE (the claim is an UPDATE), DELETE/TRUNCATE revoked and re-revoked by ensureAppRole. Proven by orgJobRequests.integration.test.ts.
   'portal_session_revocations', // Customer-portal sessions ended at logout (2026-11-11-110000). SHA-256 token digest, portal_user_id (FK ON DELETE CASCADE, so org erasure removes rows through portal_users), timestamps — no org_id, so no cascade/merge/export registration applies. Written by portal logout and read by the pre-auth portal session lookup, both in system scope. Forced RLS, single system-only policy → tenant contexts can neither read nor forge records.
   'email_provider_domain_releases', // Provider-side "delete this domain" outbox (spec 2026-09-17 partner sending domains §3.3). Deliberately carries NO partner_id: cascadeDeletePartner deletes from every table that has one, which would erase the provider handle this table exists to keep across the partner's deletion. No tenant axis. Forced RLS, single system-only policy → only system context. Not in EXEMPT_TABLES: with no org_id and no shape-list entry, no offender scan reaches it.
 ]);
@@ -303,6 +311,8 @@ const PARTNER_TENANT_TABLES: ReadonlyMap<string, string> = new Map<string, strin
   // partner_entitlements (Partner Entitlements W1, Wisp W01 #9907): shape 3,
   // no org_id — partner-axis only, so this is its ONLY registration list.
   ['partner_entitlements', 'partner_id'],
+  // partner_feature_previews (#13604): shape 3, no org_id — this is its ONLY registration list.
+  ['partner_feature_previews', 'partner_id'],
   // ai_memory_blocks (Wisp W03 #9909): partner-axis anchor (tenant_partner_id)
   // with owner sub-axes — owner_kind user | org | partner, each owner bound to
   // the anchor by a DEFERRABLE composite FK (users / organizations (id,
@@ -441,6 +451,9 @@ const PARTNER_TENANT_TABLES: ReadonlyMap<string, string> = new Map<string, strin
   // partner_id for fast filtering. unifi_site_mappings and unifi_devices
   // are direct org_id (Shape 1) and are auto-discovered — not listed here.
   ['unifi_integrations', 'partner_id'],
+  // One encrypted Site Manager API key per row (#11808); partner_id is
+  // denormalized and pinned to the integration's by a composite FK.
+  ['unifi_integration_keys', 'partner_id'],
   ['unifi_sync_runs', 'partner_id'],
   // partner_login_branding (#2183): login-page branding for the MSP's own
   // technician login. Deliberately partner-ONLY (no org axis) — see
@@ -483,6 +496,14 @@ const PARTNER_TENANT_TABLES: ReadonlyMap<string, string> = new Map<string, strin
   // scope on top of the partner-axis policy asserted here.
   // Functional proof: devicePoolAssignmentEventsRls.integration.test.ts.
   ['device_pool_assignment_events', 'partner_id'],
+  // partner_deploy_keys (#8318 wave D-1, 2027-02-02-110000): holding-area
+  // deploy keys, managed by full partner admins only. Partner-axis (Shape 3),
+  // no org_id column, so no cascade / export / merge registration. Same
+  // RESTRICTIVE system-only policy as the ledger above on top of the
+  // partner-axis policy asserted here. GRANT includes DELETE for
+  // cascadeDeletePartner's dynamic partner_id sweep.
+  // Functional proof: partnerDeployKeysRls.integration.test.ts.
+  ['partner_deploy_keys', 'partner_id'],
   // #8318 wave 1b (reattach, spec §4.3/§4.4). Both partner-axis (Shape 3) with
   // no org_id column — source/target org ids are authorization snapshots, not
   // tenancy keys — so no cascade / export / merge registration; the intents'
@@ -1268,6 +1289,8 @@ const PARENT_FK_JOIN_POLICY_TABLES: ReadonlyMap<string, readonly string[]> = new
   ['config_policy_monitors', ['configuration_policies']],
   ['ai_messages', ['ai_sessions']],
   ['ai_tool_executions', ['ai_sessions']],
+  // #12421 W01: tool-discovery telemetry, session-keyed like ai_tool_executions.
+  ['ai_tool_search_events', ['ai_sessions']],
   // NOTE: script_execution_batches is NOT here — it carries a denormalized
   // org_id column (2026-05-31 migration) and is auto-discovered as an ordinary
   // org-tenant table, because a nested-RLS join through its nullable-org parent
@@ -1341,6 +1364,8 @@ const PARENT_FK_JOIN_POLICY_TABLES: ReadonlyMap<string, readonly string[]> = new
   ['dashboard_widgets', ['analytics_dashboards']],
   ['backup_snapshot_files', ['backup_snapshots']],
   ['backup_snapshot_origins', ['backup_snapshots']],
+  // #11736 step 2: snapshot file index checkpoint entries, under their header.
+  ['backup_tree_checkpoint_entries', ['backup_tree_checkpoints']],
   // psa_ticket_mappings already shipped a correct single-table-join policy
   // (2026-04-11-bucket-c-dead-cleanup-rls.sql) but had no org_id column and was
   // never allowlisted, so the contract test couldn't see it. Register it so a
@@ -4922,6 +4947,128 @@ describe('unifi_integrations RLS — cross-partner forge enforcement (Shape 3)',
 });
 
 // ===========================================================================
+// unifi_integration_keys — partner-axis forge test (Shape 3, #11808)
+//
+// Each row holds one encrypted UniFi Site Manager API key. Partner A's context
+// must not insert, select, update or delete partner B's keys. Fixtures are
+// seeded in system context and torn down in afterAll (no TRUNCATE dependency).
+// ===========================================================================
+describe('unifi_integration_keys RLS: cross-partner forge enforcement (Shape 3)', () => {
+  const runSuffix = Math.random().toString(36).slice(2, 8);
+  let partnerAId = '';
+  let partnerBId = '';
+  let integrationAId = '';
+  let integrationBId = '';
+  let keyBId = '';
+
+  function partnerContext(partnerId: string) {
+    return { scope: 'partner' as const, orgId: null, accessibleOrgIds: [], accessiblePartnerIds: [partnerId], userId: null };
+  }
+
+  async function ensureFixtures(): Promise<void> {
+    if (partnerAId) return;
+    await withSystemDbAccessContext(async () => {
+      const [a, b] = await db.insert(partners).values([
+        { name: `RLS UniFi Keys A ${runSuffix}`, slug: `rls-unifi-keys-a-${runSuffix}`, type: 'msp', plan: 'pro', status: 'active' },
+        { name: `RLS UniFi Keys B ${runSuffix}`, slug: `rls-unifi-keys-b-${runSuffix}`, type: 'msp', plan: 'pro', status: 'active' },
+      ]).returning({ id: partners.id });
+      if (!a || !b) throw new Error('failed to seed partners for unifi_integration_keys forge test');
+      partnerAId = a.id;
+      partnerBId = b.id;
+      const [ia, ib] = await db.insert(unifiIntegrations).values([
+        { partnerId: partnerAId, apiKeyEncrypted: 'rls-forge-not-a-real-key' },
+        { partnerId: partnerBId, apiKeyEncrypted: 'rls-forge-not-a-real-key' },
+      ]).returning({ id: unifiIntegrations.id });
+      integrationAId = ia!.id;
+      integrationBId = ib!.id;
+      const [kb] = await db.insert(unifiIntegrationKeys).values({
+        integrationId: integrationBId,
+        partnerId: partnerBId,
+        label: 'B key',
+        apiKeyEncrypted: 'rls-forge-not-a-real-key',
+      }).returning({ id: unifiIntegrationKeys.id });
+      keyBId = kb!.id;
+    });
+  }
+
+  afterAll(async () => {
+    await withSystemDbAccessContext(async () => {
+      for (const id of [partnerAId, partnerBId].filter(Boolean)) {
+        await db.delete(unifiIntegrations).where(eq(unifiIntegrations.partnerId, id));
+        await db.delete(partners).where(eq(partners.id, id));
+      }
+    });
+  });
+
+  function rlsMessage(err: unknown): string {
+    const e = err as { cause?: { message?: string }; message?: string } | undefined;
+    return e?.cause?.message ?? e?.message ?? '';
+  }
+
+  it.runIf(!!process.env.DATABASE_URL)('partner A INSERT of a key with partner_id=B is rejected by RLS', async () => {
+    await ensureFixtures();
+    let caught: unknown;
+    try {
+      await withDbAccessContext(partnerContext(partnerAId), () =>
+        db.insert(unifiIntegrationKeys).values({
+          integrationId: integrationBId,
+          partnerId: partnerBId,
+          label: 'forged',
+          apiKeyEncrypted: 'rls-forge-not-a-real-key',
+        }),
+      );
+    } catch (err) { caught = err; }
+    expect(caught).toBeDefined();
+    expect(rlsMessage(caught)).toMatch(/row-level security/i);
+  });
+
+  it.runIf(!!process.env.DATABASE_URL)("partner A cannot SELECT, UPDATE or DELETE partner B's key", async () => {
+    await ensureFixtures();
+    const visible = await withDbAccessContext(partnerContext(partnerAId), () =>
+      db.select({ id: unifiIntegrationKeys.id }).from(unifiIntegrationKeys).where(eq(unifiIntegrationKeys.id, keyBId)),
+    );
+    expect(visible).toHaveLength(0);
+
+    const updated = await withDbAccessContext(partnerContext(partnerAId), () =>
+      db.update(unifiIntegrationKeys).set({ label: 'hijacked' }).where(eq(unifiIntegrationKeys.id, keyBId))
+        .returning({ id: unifiIntegrationKeys.id }),
+    );
+    expect(updated).toHaveLength(0);
+
+    const deleted = await withDbAccessContext(partnerContext(partnerAId), () =>
+      db.delete(unifiIntegrationKeys).where(eq(unifiIntegrationKeys.id, keyBId)).returning({ id: unifiIntegrationKeys.id }),
+    );
+    expect(deleted).toHaveLength(0);
+
+    const [still] = await withSystemDbAccessContext(() =>
+      db.select({ label: unifiIntegrationKeys.label }).from(unifiIntegrationKeys).where(eq(unifiIntegrationKeys.id, keyBId)),
+    );
+    expect(still?.label).toBe('B key');
+  });
+
+  it.runIf(!!process.env.DATABASE_URL)('partner A cannot move its own key onto partner B', async () => {
+    await ensureFixtures();
+    const [keyA] = await withSystemDbAccessContext(() =>
+      db.insert(unifiIntegrationKeys).values({
+        integrationId: integrationAId,
+        partnerId: partnerAId,
+        label: 'A key',
+        apiKeyEncrypted: 'rls-forge-not-a-real-key',
+      }).returning({ id: unifiIntegrationKeys.id }),
+    );
+    let caught: unknown;
+    try {
+      await withDbAccessContext(partnerContext(partnerAId), () =>
+        db.update(unifiIntegrationKeys).set({ partnerId: partnerBId, integrationId: integrationBId })
+          .where(eq(unifiIntegrationKeys.id, keyA!.id)),
+      );
+    } catch (err) { caught = err; }
+    expect(caught).toBeDefined();
+    expect(rlsMessage(caught)).toMatch(/row-level security/i);
+  });
+});
+
+// ===========================================================================
 // unifi_devices — org-axis forge test (Shape 1)
 //
 // unifi_devices carries a direct org_id column (Shape 1, auto-discovered).
@@ -5220,6 +5367,255 @@ describe('fleet evidence RLS — direct-org auto-discovery (Shape 1)', () => {
       expect(rows[0]?.covered_cmds).toEqual(['DELETE', 'INSERT', 'SELECT', 'UPDATE']);
     },
   );
+});
+
+/**
+ * Portal registration W8 (#11385, plan D12): portal_directory_runs and
+ * portal_directory_actions are shape 1 (direct org_id). Auto-discovery already
+ * covers them; this block pins forced RLS + four-command coverage by name and
+ * proves cross-org invisibility as breeze_app, so a dropped policy or a table
+ * moved into an allowlist reds here by name.
+ */
+describe('portal directory deprovisioning RLS (shape 1, W8)', () => {
+  const runSuffix = Math.random().toString(36).slice(2, 8);
+  let orgAId = '';
+  let orgBId = '';
+  let runAId = '';
+  let actionAId = '';
+
+  function orgContext(orgId: string) {
+    return { scope: 'organization' as const, orgId, accessibleOrgIds: [orgId], accessiblePartnerIds: [], userId: null };
+  }
+
+  async function ensureFixtures(): Promise<void> {
+    if (orgAId) return;
+    await withSystemDbAccessContext(async () => {
+      const [partner] = await db.insert(partners).values({
+        name: `RLS Portal Directory Partner ${runSuffix}`, slug: `rls-portal-dir-${runSuffix}`,
+        type: 'msp', plan: 'pro', status: 'active',
+      }).returning({ id: partners.id });
+      if (!partner) throw new Error('failed to seed partner for portal directory RLS');
+      const [orgA, orgB] = await db.insert(organizations).values([
+        { currencyCode: 'USD', partnerId: partner.id, name: 'RLS Portal Directory Org A', slug: `rls-pdir-a-${runSuffix}` },
+        { currencyCode: 'USD', partnerId: partner.id, name: 'RLS Portal Directory Org B', slug: `rls-pdir-b-${runSuffix}` },
+      ]).returning({ id: organizations.id });
+      if (!orgA || !orgB) throw new Error('failed to seed orgs for portal directory RLS');
+      orgAId = orgA.id; orgBId = orgB.id;
+
+      const [account] = await db.insert(portalUsers).values({
+        orgId: orgAId, email: `pdir-${runSuffix}@rls.example.com`, authMethod: 'google', status: 'active', browserAccess: 'granted',
+      }).returning({ id: portalUsers.id });
+      const [identity] = await db.insert(portalUserIdentities).values({
+        orgId: orgAId, portalUserId: account!.id, provider: 'google', issuer: 'https://accounts.google.com',
+        subject: `pdir-sub-${runSuffix}`, linkedVia: 'jit',
+      }).returning({ id: portalUserIdentities.id });
+      const [run] = await db.insert(portalDirectoryRuns).values({
+        orgId: orgAId, source: 'google', chainKey: `${orgAId}:conn`, snapshotKey: `conn-${runSuffix}:2027-01-24`,
+        snapshotAt: new Date(), outcome: 'evaluated', mode: 'report', disposition: 'reported',
+      }).returning({ id: portalDirectoryRuns.id });
+      const [action] = await db.insert(portalDirectoryActions).values({
+        orgId: orgAId, runId: run!.id, identityId: identity!.id, portalUserId: account!.id,
+        provider: 'google', reason: 'suspended', effect: 'identity', status: 'reported',
+      }).returning({ id: portalDirectoryActions.id });
+      runAId = run!.id;
+      actionAId = action!.id;
+    });
+  }
+
+  it.each(['portal_directory_runs', 'portal_directory_actions'])(
+    '%s is direct-org and has forced four-command policy coverage',
+    async (tableName) => {
+      expect(ORG_ID_KEYED_TENANT_TABLES.has(tableName)).toBe(false);
+      expect(PARTNER_TENANT_TABLES.has(tableName)).toBe(false);
+      expect(ORG_AXIS_POLICY_EXCLUDED_TABLES.has(tableName)).toBe(false);
+      expect(EXEMPT_TABLES.has(tableName)).toBe(false);
+      expect(INTENTIONAL_UNSCOPED.has(tableName)).toBe(false);
+
+      const rows = (await db.execute(sql`
+        SELECT c.relrowsecurity AS rls_on, c.relforcerowsecurity AS rls_forced,
+               ARRAY(
+                 SELECT DISTINCT p.cmd
+                 FROM pg_policies p
+                 WHERE p.schemaname = 'public'
+                   AND p.tablename = ${tableName}
+                   AND (
+                     COALESCE(p.qual, '') LIKE '%breeze_has_org_access%'
+                     OR COALESCE(p.with_check, '') LIKE '%breeze_has_org_access%'
+                   )
+                 ORDER BY 1
+               ) AS covered_cmds
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname = ${tableName}
+      `)) as unknown as Array<{ rls_on: boolean; rls_forced: boolean; covered_cmds: string[] }>;
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.rls_on).toBe(true);
+      expect(rows[0]?.rls_forced).toBe(true);
+      expect(rows[0]?.covered_cmds).toEqual(['DELETE', 'INSERT', 'SELECT', 'UPDATE']);
+    },
+  );
+
+  it.runIf(!!process.env.DATABASE_URL)("both tables are invisible across orgs as breeze_app (org B cannot see org A's run or action)", async () => {
+    await ensureFixtures();
+    const asB = await withDbAccessContext(orgContext(orgBId), async () => ({
+      runs: await db.select({ id: portalDirectoryRuns.id }).from(portalDirectoryRuns).where(eq(portalDirectoryRuns.id, runAId)),
+      actions: await db.select({ id: portalDirectoryActions.id }).from(portalDirectoryActions).where(eq(portalDirectoryActions.id, actionAId)),
+    }));
+    expect(asB.runs).toHaveLength(0);
+    expect(asB.actions).toHaveLength(0);
+    const asA = await withDbAccessContext(orgContext(orgAId), async () => ({
+      runs: await db.select({ id: portalDirectoryRuns.id }).from(portalDirectoryRuns).where(eq(portalDirectoryRuns.id, runAId)),
+      actions: await db.select({ id: portalDirectoryActions.id }).from(portalDirectoryActions).where(eq(portalDirectoryActions.id, actionAId)),
+    }));
+    expect(asA.runs).toHaveLength(1);
+    expect(asA.actions).toHaveLength(1);
+  });
+
+  it.runIf(!!process.env.DATABASE_URL)("org B INSERT of a run carrying org A's org_id is rejected by WITH CHECK", async () => {
+    await ensureFixtures();
+    let caught: unknown;
+    try {
+      await withDbAccessContext(orgContext(orgBId), async () =>
+        db.insert(portalDirectoryRuns).values({
+          orgId: orgAId, source: 'entra', snapshotKey: `forged-${runSuffix}`, snapshotAt: new Date(),
+          outcome: 'skipped', reason: 'tenant_not_proven', mode: 'report', disposition: 'none',
+        }),
+      );
+    } catch (err) { caught = err; }
+    expect(caught).toBeDefined();
+    const cause = caught as { cause?: { message?: string }; message?: string } | undefined;
+    const message = cause?.cause?.message ?? cause?.message ?? '';
+    expect(message).toMatch(/new row violates row-level security policy for table "portal_directory_runs"/);
+  });
+
+  it.runIf(!!process.env.DATABASE_URL)("org B UPDATE/DELETE on org A's action affect 0 rows", async () => {
+    await ensureFixtures();
+    const result = await withDbAccessContext(orgContext(orgBId), async () => ({
+      updated: await db.update(portalDirectoryActions).set({ skipReason: 'forged' })
+        .where(eq(portalDirectoryActions.id, actionAId)).returning({ id: portalDirectoryActions.id }),
+      deleted: await db.delete(portalDirectoryActions)
+        .where(eq(portalDirectoryActions.id, actionAId)).returning({ id: portalDirectoryActions.id }),
+    }));
+    expect(result.updated).toHaveLength(0);
+    expect(result.deleted).toHaveLength(0);
+    const [row] = await withSystemDbAccessContext(async () =>
+      db.select({ skipReason: portalDirectoryActions.skipReason }).from(portalDirectoryActions).where(eq(portalDirectoryActions.id, actionAId)),
+    );
+    expect(row).toEqual({ skipReason: null });
+  });
+});
+
+/**
+ * Portal registration W9 (#11386, plan D1): portal_scim_tokens is shape 1
+ * (direct org_id). Auto-discovery covers it; this block pins forced RLS +
+ * four-command coverage by name and proves cross-org invisibility as
+ * breeze_app — a SCIM credential of org A must never be readable, forgeable or
+ * revocable from org B's context.
+ */
+describe('portal SCIM tokens RLS (shape 1, W9)', () => {
+  const runSuffix = Math.random().toString(36).slice(2, 8);
+  const TENANT = '11111111-2222-4333-8444-555555555555';
+  let orgAId = '';
+  let orgBId = '';
+  let tokenAId = '';
+
+  function orgContext(orgId: string) {
+    return { scope: 'organization' as const, orgId, accessibleOrgIds: [orgId], accessiblePartnerIds: [], userId: null };
+  }
+
+  async function ensureFixtures(): Promise<void> {
+    if (orgAId) return;
+    await withSystemDbAccessContext(async () => {
+      const [partner] = await db.insert(partners).values({
+        name: `RLS Portal SCIM Partner ${runSuffix}`, slug: `rls-portal-scim-${runSuffix}`,
+        type: 'msp', plan: 'pro', status: 'active',
+      }).returning({ id: partners.id });
+      if (!partner) throw new Error('failed to seed partner for portal SCIM RLS');
+      const [orgA, orgB] = await db.insert(organizations).values([
+        { currencyCode: 'USD', partnerId: partner.id, name: 'RLS Portal SCIM Org A', slug: `rls-pscim-a-${runSuffix}` },
+        { currencyCode: 'USD', partnerId: partner.id, name: 'RLS Portal SCIM Org B', slug: `rls-pscim-b-${runSuffix}` },
+      ]).returning({ id: organizations.id });
+      if (!orgA || !orgB) throw new Error('failed to seed orgs for portal SCIM RLS');
+      orgAId = orgA.id; orgBId = orgB.id;
+      const [token] = await db.insert(portalScimTokens).values({
+        orgId: orgAId, entraTenantId: TENANT, label: 'Entra', secretHash: 'a'.repeat(64), secretHint: 'abcd',
+      }).returning({ id: portalScimTokens.id });
+      tokenAId = token!.id;
+    });
+  }
+
+  it('portal_scim_tokens is direct-org and has forced four-command policy coverage', async () => {
+    const tableName = 'portal_scim_tokens';
+    expect(ORG_ID_KEYED_TENANT_TABLES.has(tableName)).toBe(false);
+    expect(PARTNER_TENANT_TABLES.has(tableName)).toBe(false);
+    expect(ORG_AXIS_POLICY_EXCLUDED_TABLES.has(tableName)).toBe(false);
+    expect(EXEMPT_TABLES.has(tableName)).toBe(false);
+    expect(INTENTIONAL_UNSCOPED.has(tableName)).toBe(false);
+
+    const rows = (await db.execute(sql`
+      SELECT c.relrowsecurity AS rls_on, c.relforcerowsecurity AS rls_forced,
+             ARRAY(
+               SELECT DISTINCT p.cmd
+               FROM pg_policies p
+               WHERE p.schemaname = 'public'
+                 AND p.tablename = ${tableName}
+                 AND (
+                   COALESCE(p.qual, '') LIKE '%breeze_has_org_access%'
+                   OR COALESCE(p.with_check, '') LIKE '%breeze_has_org_access%'
+                 )
+               ORDER BY 1
+             ) AS covered_cmds
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname = ${tableName}
+    `)) as unknown as Array<{ rls_on: boolean; rls_forced: boolean; covered_cmds: string[] }>;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.rls_on).toBe(true);
+    expect(rows[0]?.rls_forced).toBe(true);
+    expect(rows[0]?.covered_cmds).toEqual(['DELETE', 'INSERT', 'SELECT', 'UPDATE']);
+  });
+
+  it.runIf(!!process.env.DATABASE_URL)("org B cannot see org A's token; org A can", async () => {
+    await ensureFixtures();
+    const asB = await withDbAccessContext(orgContext(orgBId), async () =>
+      db.select({ id: portalScimTokens.id }).from(portalScimTokens).where(eq(portalScimTokens.id, tokenAId)));
+    expect(asB).toHaveLength(0);
+    const asA = await withDbAccessContext(orgContext(orgAId), async () =>
+      db.select({ id: portalScimTokens.id }).from(portalScimTokens).where(eq(portalScimTokens.id, tokenAId)));
+    expect(asA).toHaveLength(1);
+  });
+
+  it.runIf(!!process.env.DATABASE_URL)("org B INSERT of a token carrying org A's org_id is rejected by WITH CHECK", async () => {
+    await ensureFixtures();
+    let caught: unknown;
+    try {
+      await withDbAccessContext(orgContext(orgBId), async () =>
+        db.insert(portalScimTokens).values({
+          orgId: orgAId, entraTenantId: TENANT, label: 'forged', secretHash: 'b'.repeat(64), secretHint: 'efgh',
+        }),
+      );
+    } catch (err) { caught = err; }
+    expect(caught).toBeDefined();
+    const cause = caught as { cause?: { message?: string }; message?: string } | undefined;
+    const message = cause?.cause?.message ?? cause?.message ?? '';
+    expect(message).toMatch(/new row violates row-level security policy for table "portal_scim_tokens"/);
+  });
+
+  it.runIf(!!process.env.DATABASE_URL)("org B UPDATE (revoke) / DELETE of org A's token affect 0 rows", async () => {
+    await ensureFixtures();
+    const result = await withDbAccessContext(orgContext(orgBId), async () => ({
+      updated: await db.update(portalScimTokens).set({ revokedAt: new Date() })
+        .where(eq(portalScimTokens.id, tokenAId)).returning({ id: portalScimTokens.id }),
+      deleted: await db.delete(portalScimTokens)
+        .where(eq(portalScimTokens.id, tokenAId)).returning({ id: portalScimTokens.id }),
+    }));
+    expect(result.updated).toHaveLength(0);
+    expect(result.deleted).toHaveLength(0);
+    const [row] = await withSystemDbAccessContext(async () =>
+      db.select({ revokedAt: portalScimTokens.revokedAt }).from(portalScimTokens).where(eq(portalScimTokens.id, tokenAId)),
+    );
+    expect(row).toEqual({ revokedAt: null });
+  });
 });
 
 /**

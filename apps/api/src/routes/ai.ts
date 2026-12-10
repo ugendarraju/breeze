@@ -25,13 +25,14 @@ import {
   listSessions,
   closeSession,
   getSessionMessages,
-  handleApproval,
   isIntentBackedExecution,
   getDecidedExecutionOutcome,
   searchSessions,
   listM365Connections,
   sanitizeErrorForClient,
+  rejectChatToolExecution,
 } from '../services/aiAgent';
+import { APPROVAL_REQUEST_MISSING_BODY, decideChatToolExecution } from '../services/approvals/chatToolApproval';
 import { InvalidSessionModelError } from '../services/aiModels/invalidSessionModelError';
 import { runPreFlightChecks, abortActivePlan, settleBlockedTurnForNewMessage } from '../services/aiAgentSdk';
 import { sanitizeThrownToolError } from '../services/aiToolErrors';
@@ -39,6 +40,7 @@ import { redactPersistedToolInput } from '../services/aiToolOutput';
 import { streamingSessionManager } from '../services/streamingSessionManager';
 import { exitPreStreamTiming, timePreStreamPhase, withPreStreamTiming } from '../services/aiPreStreamTiming';
 import { registerAiAttachRoute } from './aiAttach';
+import { registerAiToolDiscoveryRoute } from './aiToolDiscovery';
 import { drainPendingRunResults } from '../services/workspace/chatRunBridge';
 import {
   checkBudgetDetailed,
@@ -58,9 +60,9 @@ import {
   toolRateLimitMultiplierSchema,
 } from '../services/aiToolRateLimits';
 import { normalizeAlertThresholds, evaluateAiBudgetThresholds } from '../services/aiBudgetAlerts';
-import { db, withDbTransaction } from '../db';
+import { db, runAfterDbContextCommit, withDbTransaction } from '../db';
 import { aiSessions, aiMessages, aiToolExecutions, auditLogs, organizations, devices, actionIntents, scriptProposals, scriptExecutions, aiScriptLaneState } from '../db/schema';
-import { eq, and, desc, gte, lte, count, avg, isNotNull, isNull, ne, notExists, notInArray, or, sql as drizzleSql, type SQL } from 'drizzle-orm';
+import { eq, and, desc, gte, inArray, lte, count, avg, sql as drizzleSql, type SQL } from 'drizzle-orm';
 import { REVEAL_WINDOW_DAYS } from '../services/actionIntents/resultSecrets';
 import { PERMISSIONS } from '../services/permissions';
 import {
@@ -100,9 +102,11 @@ import { resolveSessionTurn } from '../services/aiModels/sessionModel';
 import { loadContinuationSummary, withContinuationContext } from '../services/aiModels/continuation';
 // A leaf module (db + sanitizer): it does not load the Wisp graph.
 import { loadFiredCheckIns, markCheckInsConsumed, renderCheckInBlock, type FiredCheckIn } from '../services/wisp/checkInTurn';
+import type { SpecialistResultsTurn } from '../services/wisp/specialistResultsTurn';
 import { AI_NOT_CONFIGURED_BODY, LlmNotConfiguredError } from '../services/llm/llmAvailability';
 import type { ResolvedModel } from '../services/aiModels/resolveModel';
-import { liveQueryKey, turnBindingFrom, withCarriedRates } from '../services/aiModels/turnBinding';
+import { turnBindingFrom, withCarriedRates } from '../services/aiModels/turnBinding';
+import { resolvedLiveQueryKey, toolExposureRefusal } from '../services/aiModels/sessionToolExposure';
 import { continuationMessage, planModelTransition, planTransitionWithFailover, readPreviousTurn, readSessionOfferingId } from '../services/aiModels/modelTransition';
 import { lastTurnModelOf, turnDisplayFrom } from '../services/aiModels/turnModel';
 import { TopologyAiSessionError } from '../services/topology/aiToolGate';
@@ -114,34 +118,18 @@ const loadTopologyTurn = () => import('./aiTopologyTurn');
 const loadSessionContinuation = () => import('./aiSessionContinue');
 // #10426: the Wisp standing-state block, only for a Wisp session (it loads the Wisp graph).
 const loadStandingStateTurn = () => import('../services/wisp/standingStateTurn');
+// #11671: settled specialist hand-offs of a Wisp session, read from the run rows.
+const loadSpecialistResultsTurn = () => import('../services/wisp/specialistResultsTurn');
 /** Topology sessions get a fixed title: no model or evidence text ever names a session. */
 const TOPOLOGY_SESSION_TITLE = 'Topology investigation';
 import {
   resolveTopologySessionVisibility,
+  topologyAuditSessionCondition,
   topologySessionCondition,
-  type TopologySessionVisibility,
 } from '../services/topology/aiSessionAccess';
 
-/**
- * M4-D2 for audit rows: an `ai_session` audit row (tool calls, authority
- * changes, injection flags) names its session and carries the tool input, so a
- * row about a topology session pinned to a site the caller cannot read is
- * withheld exactly like the session itself. Applied in SQL before LIMIT.
- */
-function topologyAuditSessionCondition(visibility: TopologySessionVisibility): SQL | undefined {
-  if (visibility.kind === 'all') return undefined;
-  const hidden = visibility.kind === 'none'
-    ? isNotNull(aiSessions.topologySiteId)
-    : and(isNotNull(aiSessions.topologySiteId), notInArray(aiSessions.topologySiteId, visibility.siteIds));
-  return or(
-    ne(auditLogs.resourceType, 'ai_session'),
-    isNull(auditLogs.resourceId),
-    notExists(
-      db.select({ one: drizzleSql`1` }).from(aiSessions).where(and(eq(aiSessions.id, auditLogs.resourceId), hidden)),
-    ),
-  );
-}
 import { createTicketFromChatSchema, type AiContinuationRequired, type AiTicketDraft } from '@breeze/shared';
+import type { AiStreamEvent } from '@breeze/shared/types/ai';
 import { deviceInSiteScope } from './tickets/siteScope';
 import { timeActorFrom } from './timeEntries/timeEntries';
 import { pageContextWriteDefaultOrgId } from '../services/aiSessionOrgAnchor';
@@ -161,7 +149,8 @@ import {
  * env OpenAI-compatible deployments included, resolves through the registry.
  */
 function topologyProviderRevision(model: ResolvedModel): string {
-  return `sdk:${liveQueryKey(turnBindingFrom(model))}`;
+  // #11395: the full live-query key, tool profile segment included.
+  return `sdk:${resolvedLiveQueryKey(model)}`;
 }
 
 const createAiSessionSchema = sharedCreateAiSessionSchema.extend({
@@ -191,6 +180,24 @@ function generateSessionTitle(content: string): string {
   const truncated = cleaned.slice(0, 80);
   const lastSpace = truncated.lastIndexOf(' ');
   return (lastSpace > 20 ? truncated.slice(0, lastSpace) : truncated) + '…';
+}
+
+/**
+ * #9428: the id of the session's most recent USER row when it has exactly this
+ * text — the failed turn's message a "Try again" re-runs — else null. Rows the
+ * failed turn wrote after it (partial assistant text, tool_use rows, the fixed
+ * provider-failure reply) are skipped: they belong to that same turn. Whether
+ * the turn failed is the client's call (it sends `retry` only for one).
+ * Caller-scoped: runs inside the request's own DB context, as the insert does.
+ */
+async function lastUserRowIdWithContent(sessionId: string, content: string): Promise<string | null> {
+  const [latest] = await db
+    .select({ id: aiMessages.id, content: aiMessages.content })
+    .from(aiMessages)
+    .where(and(eq(aiMessages.sessionId, sessionId), eq(aiMessages.role, 'user')))
+    .orderBy(desc(aiMessages.createdAt))
+    .limit(1);
+  return latest && latest.content === content ? latest.id : null;
 }
 
 type AiTurnBudgetDispatch = { reservationId: string; maxBudgetUsd?: number };
@@ -764,7 +771,8 @@ aiRoutes.post(
     let ticket;
     try {
       ticket = await createTicket(
-        { source: 'ai', orgId: session.orgId, subject: body.subject, description: body.description, deviceId, priority: body.priority },
+        // W03: the actor is the user, but the AI chose the device (W00 C5).
+        { source: 'ai', orgId: session.orgId, subject: body.subject, description: body.description, deviceId, deviceLinkSource: 'ai', priority: body.priority },
         actor,
       );
     } catch (err) {
@@ -844,6 +852,8 @@ aiRoutes.post(
       if (preflight.status === 503) return c.json({ error: err }, 503);
       // The credit / plan gate (and spend caps): 402, with a code the client can act on.
       if (preflight.status === 402) return c.json(preflight.billingCode ? { error: err, code: preflight.billingCode } : { error: err }, 402);
+      // #11609: closed elsewhere (typed, not a message match). Nothing ran, so the client keeps the text and can continue in a new session.
+      if (preflight.sessionRefusal === 'session_closed') return c.json({ error: err, code: 'session_closed' }, 410);
       if (err === 'Session not found') return c.json({ error: err }, 404);
       if (err.includes('rate limit') || err.includes('Rate limit')) return c.json({ error: err }, 429);
       if (err.includes('budget') || err.includes('Budget')) return c.json({ error: err }, 402);
@@ -936,7 +946,8 @@ aiRoutes.post(
     }
 
     // #10426: Wisp's standing state (loop cadence, first look, concerns,
-    // watches, check-ins, spend, alerts) rides on THIS turn ahead of the
+    // watches, check-ins, spend, alerts; since #11677 open tickets, offline
+    // devices and approvals waiting) rides on THIS turn ahead of the
     // check-ins, so the system prompt stays cache-stable
     // (services/wisp/standingStateTurn.ts; facts cached up to 60 s). Null
     // when nothing changed since the last block this session was sent;
@@ -958,6 +969,29 @@ aiRoutes.post(
           orgId: dbSession.orgId, sessionId, grantId: wispGrantId, error: err instanceof Error ? err.message : String(err),
         });
         captureException(err, c, { wisp_standing_state_phase: 'read' });
+      }
+    }
+
+    // #11671: specialist hand-offs this session made that have settled since
+    // it was last given them. Read from the run rows, not the live session's
+    // queue: the session is rotated away just below, before every turn, so a
+    // result queued on it between turns never reached the model. Rendered in
+    // the analysis-results block (outermost); recorded as given only once the
+    // turn is dispatched. A failure never blocks the turn.
+    let specialistResults: SpecialistResultsTurn | null = null;
+    let markSpecialistResultsDelivered: ((sessionId: string, keys: readonly string[]) => Promise<void>) | null = null;
+    if (wispGrantId && wispGrantRevisionId) {
+      try {
+        const specialistResultsTurn = await loadSpecialistResultsTurn();
+        markSpecialistResultsDelivered = specialistResultsTurn.markSpecialistResultsDelivered;
+        specialistResults = await timePreStreamPhase('wispSpecialistResults', () => specialistResultsTurn.specialistResultsForTurn({
+          grantId: wispGrantId, revisionId: wispGrantRevisionId, sessionId,
+        }));
+      } catch (err) {
+        console.warn('[AI] failed to read settled Wisp specialist results; sending the turn without them', {
+          orgId: dbSession.orgId, sessionId, grantId: wispGrantId, error: err instanceof Error ? err.message : String(err),
+        });
+        captureException(err, c, { wisp_specialist_results_phase: 'read' });
       }
     }
 
@@ -1056,6 +1090,11 @@ aiRoutes.post(
       };
       return c.json(answer, 409);
     }
+    // #11395: a failover hop registers ITS model's tool profile, so the prompt
+    // follows it (rebuilt only when that model's prompt exposure differs).
+    const turnSystemPrompt = !topology && model !== resolvedModel && preflight.systemPromptFor
+      ? await preflight.systemPromptFor(model)
+      : systemPrompt;
     // Spec §9.2: the turn binding (offering, options, rate, connection
     // identity, wire model) is written onto the reservation in its own
     // transaction; funding is the resolved offering's, decided before admission.
@@ -1120,7 +1159,7 @@ aiRoutes.post(
           },
           auth,
           c,
-          topology ? topology.systemPrompt : systemPrompt,
+          topology ? topology.systemPrompt : turnSystemPrompt,
           budgetDispatch.maxBudgetUsd,
           model,
           // Topology: the SDK is handed ONLY the topology tools; the pre-tool
@@ -1134,6 +1173,11 @@ aiRoutes.post(
             : { budgetReservationId: budgetDispatch.reservationId, toolSearch: true, ledgerUserId: auth.user.id, modelSwitch: transition.kind === 'switch_resume' },
         );
       } catch (err) {
+        // #11396: a model whose known window is too small for any tool
+        // profile (or whose profile drops a required tool) is refused at
+        // session start with a 409 naming why, never a 500.
+        const refusal = toolExposureRefusal(err);
+        if (refusal) return { kind: 'refused', response: c.json(refusal, 409) };
         return { kind: 'failed', error: err };
       }
 
@@ -1156,11 +1200,21 @@ aiRoutes.post(
       });
 
       try {
-        const [userRow] = await db.insert(aiMessages).values({
-          sessionId,
-          role: 'user',
-          content: sanitizedContent,
-        }).returning({ id: aiMessages.id });
+        // #9428: "Try again" re-sends the failed turn's message. Its row was
+        // already saved by the failed POST, so re-use it (and anchor on it)
+        // rather than persisting the same message twice. Only the session's
+        // most recent user row with exactly this text qualifies (rows the
+        // failed turn wrote after it are skipped); otherwise this is a new
+        // message. The lookup runs in this same caller-scoped context as the
+        // insert.
+        const retriedRowId = body.retry === true ? await lastUserRowIdWithContent(sessionId, sanitizedContent) : null;
+        const [userRow] = retriedRowId
+          ? [{ id: retriedRowId }]
+          : await db.insert(aiMessages).values({
+            sessionId,
+            role: 'user',
+            content: sanitizedContent,
+          }).returning({ id: aiMessages.id });
         // #9427: the anchor an attaching client splices this turn's replay
         // after. Set before the turn is pushed.
         activeSession.turnUserMessageId = userRow?.id ?? null;
@@ -1192,8 +1246,9 @@ aiRoutes.post(
       // report back to a session this way). Its summary is prepended HERE
       // rather than pushed when it arrived — pushing then would start a turn
       // with no SSE subscriber, so the assistant's reply would never reach the
-      // browser.
-      const pendingRunResults = drainPendingRunResults(activeSession);
+      // browser. #11671: a Wisp session's settled specialist hand-offs (read
+      // above, from the run rows) share the same block.
+      const pendingRunResults = drainPendingRunResults(activeSession, specialistResults?.results ?? []);
       // W05 (#7603): a continuation's FIRST turn carries the summary (read
       // above) as delimited, sanitised, untrusted background — never the
       // system prompt. The persisted user row above keeps the plain text, so
@@ -1268,6 +1323,17 @@ aiRoutes.post(
         });
       }
     }
+    // #11671: the model has these specialist results now; each is given once.
+    // A failure only gives them again next turn: logged, never thrown.
+    if (specialistResults && markSpecialistResultsDelivered) {
+      try {
+        await markSpecialistResultsDelivered(sessionId, specialistResults.keys);
+      } catch (err) {
+        console.warn('[AI] failed to record the Wisp specialist results as delivered; they are given again next turn', {
+          orgId: dbSession.orgId, sessionId, error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
 
     // The stream outlives the timed request: detach it from the timer.
     return exitPreStreamTiming(() => streamSSE(c, async (stream) => {
@@ -1297,7 +1363,10 @@ aiRoutes.post(
           data: JSON.stringify({
             type: 'error',
             message,
-          }),
+            // #9428: the turn may still be running server-side; a client
+            // reloads before offering to re-send (it may have answered).
+            code: 'stream_error',
+          } satisfies AiStreamEvent),
         });
       } finally {
         activeSession.eventBus.unsubscribe(subscriptionId);
@@ -1372,8 +1441,15 @@ aiRoutes.post(
       return c.json({ error: 'Session not found' }, 404);
     }
 
-    const success = await handleApproval(executionId, approved, auth, sessionId);
-    if (!success) {
+    // An approve is decided by the decide core and meets the approval-security
+    // policy the Approvals page applies; a refusal carries the core's own
+    // status and error code, plus the approval request id to finish it on the
+    // Approvals page. A deny is never gated.
+    const decision = await decideChatToolExecution({ executionId, approved, auth, sessionId });
+    if (decision.outcome === 'refused') {
+      return c.json(decision.body, decision.httpStatus as 403);
+    }
+    if (decision.outcome === 'not_decidable') {
       // CRITICAL-3 (whole-branch review): a Tier-3 intent-backed execution
       // NEVER reports success here — its real decision lives on
       // action_intents.status, decided via the /approvals surface (mobile
@@ -1390,7 +1466,7 @@ aiRoutes.post(
         });
       }
       // #9431: a stale card (decided in another window, in Approvals, on
-      // mobile, or timed out). handleApproval's CAS already refused a second
+      // mobile, or timed out). The decision's CAS already refused a second
       // decision; say so, with the outcome, so the card can show it.
       const decided = await getDecidedExecutionOutcome(executionId, sessionId);
       if (decided) {
@@ -1500,23 +1576,55 @@ aiRoutes.post(
     // never acts on (or abandons) a plan whose recorded status disagrees.
     const resolvePlanApproval = activeSession.planApprovalResolver;
     const planId = activeSession.activePlanId;
+    const planApproval = activeSession.planApproval?.planId === planId ? activeSession.planApproval : null;
     planDecisionsInFlight.add(activeSession);
     try {
-      if (planId) {
+      if (approved) {
+        // Rule: approving a plan applies the organization's approval policy,
+        // once per plan, against its highest-risk step. The approve is
+        // decided by the decide core on the plan's approval request, exactly
+        // as a single action's approve is; a refusal carries the core's own
+        // status and error code, plus the request id to finish it on the
+        // Approvals page. The plan starts only once the core has approved
+        // the request (waitForPlanApproval), and its row is recorded then.
+        if (!planApproval) {
+          return c.json({ ...APPROVAL_REQUEST_MISSING_BODY }, 409);
+        }
+        const decision = await decideChatToolExecution({
+          executionId: planApproval.executionId,
+          approved: true,
+          auth,
+          sessionId,
+        });
+        if (decision.outcome === 'refused') {
+          return c.json(decision.body, decision.httpStatus as 403);
+        }
+        if (decision.outcome === 'not_decidable') {
+          return c.json({ error: 'The plan approval is no longer pending' }, 409);
+        }
+      } else if (planId) {
+        // A reject needs no factor and no policy. It records the plan as
+        // rejected (only a still-pending plan: an abort that landed first is
+        // not overwritten) and denies the plan's approval request, so the
+        // Approvals page cannot approve it later. Both writes commit together,
+        // and a failure is answered before the agent is released.
+        let rejected: boolean;
         try {
-          // Only a still-pending plan takes a decision: an abort that landed
-          // first must not be overwritten with approved/rejected.
-          const updated = await db.update(aiActionPlans)
-            .set({
-              status: approved ? 'approved' : 'rejected',
-              approvedBy: auth.user.id,
-              approvedAt: new Date(),
-            })
-            .where(and(eq(aiActionPlans.id, planId), eq(aiActionPlans.status, 'pending')))
-            .returning({ id: aiActionPlans.id });
-          if (updated.length === 0) {
-            return c.json({ error: 'The plan approval is no longer pending' }, 409);
-          }
+          rejected = await withDbTransaction(async () => {
+            const updated = await db.update(aiActionPlans)
+              .set({
+                status: 'rejected',
+                approvedBy: auth.user.id,
+                approvedAt: new Date(),
+              })
+              .where(and(eq(aiActionPlans.id, planId), eq(aiActionPlans.status, 'pending')))
+              .returning({ id: aiActionPlans.id });
+            if (updated.length === 0) return false;
+            if (planApproval) {
+              await rejectChatToolExecution(planApproval.executionId, auth, sessionId);
+            }
+            return true;
+          });
         } catch (err) {
           console.error('[AI] Failed to update plan status:', err);
           captureException(err);
@@ -1525,30 +1633,50 @@ aiRoutes.post(
             500,
           );
         }
+        if (!rejected) {
+          return c.json({ error: 'The plan approval is no longer pending' }, 409);
+        }
       }
     } finally {
       planDecisionsInFlight.delete(activeSession);
     }
 
-    // The approval can time out, or the plan be aborted, while the write
-    // above is in flight. Don't release the agent onto a plan that is gone.
-    if (
-      activeSession.planApprovalResolver !== resolvePlanApproval ||
-      activeSession.activePlanId !== planId
-    ) {
-      return c.json({ error: 'The plan approval is no longer pending' }, 409);
+    if (approved) {
+      // The decide core has approved the plan's request; the wait reads that
+      // approval and starts the plan. A plan aborted meanwhile does not start.
+      if (activeSession.activePlanId !== planId) {
+        return c.json({ error: 'The plan approval is no longer pending' }, 409);
+      }
+      // Wake the wait once this request has committed, instead of at its next
+      // poll. It may already have seen the approval and finished; that is
+      // still a success.
+      runAfterDbContextCommit('ai_plan_approval_wake', () => {
+        if (activeSession.planApprovalResolver === resolvePlanApproval) resolvePlanApproval(true);
+      });
+    } else {
+      // The approval can time out, or the plan be aborted, while the write
+      // above is in flight. Don't release the agent onto a plan that is gone.
+      if (
+        activeSession.planApprovalResolver !== resolvePlanApproval ||
+        activeSession.activePlanId !== planId
+      ) {
+        return c.json({ error: 'The plan approval is no longer pending' }, 409);
+      }
+      resolvePlanApproval(false);
+      activeSession.planApprovalResolver = null;
     }
-
-    // Resolve the in-memory promise
-    resolvePlanApproval(approved);
-    activeSession.planApprovalResolver = null;
 
     writeRouteAudit(c, {
       orgId: session.orgId,
       action: 'ai.plan_approval.update',
       resourceType: 'ai_action_plan',
       resourceId: activeSession.activePlanId ?? sessionId,
-      details: { approved },
+      details: {
+        approved,
+        ...(planApproval
+          ? { approvalRequestId: planApproval.approvalRequestId, riskTier: planApproval.riskTier }
+          : {}),
+      },
     });
 
     return c.json({ success: true, approved });
@@ -1983,6 +2111,9 @@ aiRoutes.get(
   }
 );
 
+// GET /admin/tool-discovery - AI risk dashboard "Tool discovery" tab (#12421 W04)
+registerAiToolDiscoveryRoute(aiRoutes);
+
 // GET /admin/script-proposals-metrics - AI Risk Dashboard script-proposal panel (W05, #5612)
 aiRoutes.get(
   '/admin/script-proposals-metrics',
@@ -2039,14 +2170,15 @@ aiRoutes.get(
     // it directly.
     const reviewerDisagreements = await loadScriptProposalReviewerDisagreements(orgId, since, until);
 
-    // 3. Unattended runs in the window (W04, #5612)
+    // 3. Unattended runs in the window (W04, #5612): the reviewer lane's and
+    // those an unattended MCP principal ran under its partner's ceiling.
     const [unattendedCountRow] = await db
       .select({ count: drizzleSql<number>`COUNT(*)::int` })
       .from(scriptExecutions)
       .where(
         and(
           eq(scriptExecutions.orgId, orgId),
-          eq(scriptExecutions.approvalMethod, 'unattended_reviewer_gated'),
+          inArray(scriptExecutions.approvalMethod, ['unattended_reviewer_gated', 'unattended_mcp_principal']),
           gte(scriptExecutions.createdAt, since),
           lte(scriptExecutions.createdAt, until),
         ),

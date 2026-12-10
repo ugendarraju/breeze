@@ -7,6 +7,8 @@ import {
   EXECUTION_GATED_FEATURE_TYPES,
   isExecutionGatedFeatureType,
   ORG_SCOPED_ONLY_FEATURE_TYPES,
+  SELF_REPORTED_GROUP_RESTRICT_ONLY_FEATURE_TYPES,
+  isRestrictOnlyFromSelfReportedGroup,
 } from './configFeatureTypes';
 
 describe('config feature types after the alerting consolidation', () => {
@@ -57,13 +59,29 @@ describe('CONFIG_POLICY_FEATURE_TRUST_TIER', () => {
     expect(ORG_SCOPED_ONLY_FEATURE_TYPES.has('containment')).toBe(false);
   });
 
+  it('remote access and containment from a group keyed on device-reported fields only restrict; other gated types do not apply', () => {
+    expect(isRestrictOnlyFromSelfReportedGroup('remote_access')).toBe(true);
+    expect(isRestrictOnlyFromSelfReportedGroup('containment')).toBe(true);
+    for (const ft of ['pam', 'software_policy', 'automation', 'helper', 'onedrive_helper', 'maintenance', 'security_agents'] as const) {
+      expect(isRestrictOnlyFromSelfReportedGroup(ft), ft).toBe(false);
+    }
+    for (const ft of SELF_REPORTED_GROUP_RESTRICT_ONLY_FEATURE_TYPES) expect(isExecutionGatedFeatureType(ft)).toBe(true);
+  });
+
   it('oem_updates is appended last, partner-wide, and protective (#11065, spec 4.1)', () => {
-    expect(CONFIG_FEATURE_TYPES.at(-1)).toBe('oem_updates');
+    expect(CONFIG_FEATURE_TYPES).toContain('oem_updates');
     // Protective, not execution_gated: dropping a group override that turns BIOS
     // off could expose a broader policy that turns it on. Arming is gated at write.
     expect(CONFIG_POLICY_FEATURE_TRUST_TIER.oem_updates).toBe('protective');
     expect(EXECUTION_GATED_FEATURE_TYPES.has('oem_updates')).toBe(false);
     expect(ORG_SCOPED_ONLY_FEATURE_TYPES.has('oem_updates')).toBe(false);
+  });
+
+  it('wake_on_lan is appended last, partner-wide, and protective (#10838)', () => {
+    expect(CONFIG_FEATURE_TYPES.at(-1)).toBe('wake_on_lan');
+    expect(CONFIG_POLICY_FEATURE_TRUST_TIER.wake_on_lan).toBe('protective');
+    expect(EXECUTION_GATED_FEATURE_TYPES.has('wake_on_lan')).toBe(false);
+    expect(ORG_SCOPED_ONLY_FEATURE_TYPES.has('wake_on_lan')).toBe(false);
   });
 
   it('classifies protective/restrictive feature types as protective (never gated)', () => {

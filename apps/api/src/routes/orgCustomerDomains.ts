@@ -9,7 +9,7 @@ import {
 import { runOutsideDbContext } from '../db';
 import { zValidator } from '../lib/validation';
 import { requireCustomerDomainGovernance } from '../middleware/customerDomainGovernance';
-import { requirePermission, requireScope, type AuthContext } from '../middleware/auth';
+import { requirePermission, requireScope, withAuthDbAccessContext, type AuthContext } from '../middleware/auth';
 import { writeRouteAudit } from '../services/auditEvents';
 import { PERMISSIONS } from '../services/permissions';
 import {
@@ -26,7 +26,7 @@ import {
   deleteCustomerEmailDomain,
   updateCustomerEmailDomain,
 } from '../services/ticketConfigService';
-import { resolveAccessibleOrg } from './orgPortalSettings';
+import { resolveAccessibleOrg, resolveWritableOrg } from './orgPortalSettings';
 
 /**
  * Org-scoped customer sender-domain CRUD + ownership verification (portal
@@ -36,7 +36,10 @@ import { resolveAccessibleOrg } from './orgPortalSettings';
  * tickets:read for GET and tickets:write for mutations, then the shared
  * `requireCustomerDomainGovernance` admin check), plus the org must be
  * accessible to the caller and belong to their partner (`resolveAccessibleOrg`;
- * otherwise 404).
+ * otherwise 404). Adding, editing or verifying a domain also refuses a
+ * Breeze-managed org (`resolveWritableOrg`, 409): a verified domain routes
+ * self-registration and access requests to its org. Removing one stays
+ * allowed.
  *
  * DB contexts. Everything but the live check runs under the request's own
  * context. `verifyCustomerDomain` opens its own system-scope transaction and
@@ -103,7 +106,7 @@ export function registerOrgCustomerDomainRoutes(orgRoutes: Hono): void {
   });
 
   orgRoutes.post(BASE, scopes, writePerm, requireCustomerDomainGovernance, zValidator('json', createOrgCustomerDomainSchema), async (c) => {
-    const org = await resolveAccessibleOrg(c);
+    const org = await resolveWritableOrg(c);
     if (org instanceof Response) return org;
     const auth = c.get('auth') as AuthContext;
     const body = c.req.valid('json');
@@ -128,7 +131,7 @@ export function registerOrgCustomerDomainRoutes(orgRoutes: Hono): void {
     scopes, writePerm, requireCustomerDomainGovernance,
     zValidator('param', domainIdParam), zValidator('json', updateCustomerEmailDomainSchema),
     async (c) => {
-      const org = await resolveAccessibleOrg(c);
+      const org = await resolveWritableOrg(c);
       if (org instanceof Response) return org;
       const { domainId } = c.req.valid('param');
       const body = c.req.valid('json');
@@ -180,7 +183,7 @@ export function registerOrgCustomerDomainRoutes(orgRoutes: Hono): void {
     `${BASE}/:domainId/verification/dns`,
     scopes, writePerm, requireCustomerDomainGovernance, zValidator('param', domainIdParam),
     async (c) => {
-      const org = await resolveAccessibleOrg(c);
+      const org = await resolveWritableOrg(c);
       if (org instanceof Response) return org;
       const { domainId } = c.req.valid('param');
       // Ownership before the limiter, so foreign ids never create limiter keys.
@@ -195,17 +198,25 @@ export function registerOrgCustomerDomainRoutes(orgRoutes: Hono): void {
     },
   );
 
+  // The check looks the domain up in DNS (or over HTTPS). The route owns its
+  // DB context (SELF_MANAGED_DB_CONTEXT_ROUTES): the access reads run in a
+  // short caller-scoped context, the check runs with none held, and
+  // verifyCustomerDomain opens its own short contexts for its reads and writes.
   orgRoutes.post(
     `${BASE}/:domainId/verification/check`,
     scopes, writePerm, requireCustomerDomainGovernance,
     zValidator('param', domainIdParam), zValidator('json', verifyCustomerDomainSchema),
     async (c) => {
-      const org = await resolveAccessibleOrg(c);
-      if (org instanceof Response) return org;
       const { domainId } = c.req.valid('param');
       const { method } = c.req.valid('json');
       const auth = c.get('auth') as AuthContext;
-      if (!(await ownedDomain(org.id, domainId))) return notFound(c);
+      const org = await withAuthDbAccessContext(auth, async () => {
+        const found = await resolveWritableOrg(c);
+        if (found instanceof Response) return found;
+        return (await ownedDomain(found.id, domainId)) ? found : null;
+      });
+      if (org instanceof Response) return org;
+      if (!org) return notFound(c);
       const blocked = await limited(c, org.id, domainId);
       if (blocked) return blocked;
       try {

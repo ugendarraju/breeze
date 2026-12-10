@@ -3,7 +3,7 @@ import type { GraphMessage } from './graphMailClient';
 import type { NormalizedInboundEmail, SenderAuth } from '../inboundEmail/types';
 import { BREEZE_OUTBOUND_HEADER } from '../emailDomains/outboundMarker';
 import { htmlToText } from '../inboundEmail/htmlToText';
-import { buildSenderAuth, normalizeVerdict, parseAuthClauses, stripComments } from '../inboundEmail/authenticationResults';
+import { addressDomain, authservIdOf, buildSenderAuth, envelopeAllowsStamps, withVerdictSource, leadingAuthservId, normalizeVerdict, parseAuthClauses, parseAuthClausesOrNull, quotedFromDmarcClause, splitAuthClauses, stampsUnreadableReason, type AuthClause } from '../inboundEmail/authenticationResults';
 import { MAX_BODY_BYTES } from './normalizeGmailMessage';
 import type { ArcEvaluation } from './arcSeal';
 
@@ -36,8 +36,7 @@ function trustedAuthResults(
   if (!mailboxDomain) return '';
   for (const h of headers ?? []) {
     if (h.name.toLowerCase() !== 'authentication-results') continue;
-    const authservId = (h.value.split(';')[0] ?? '').trim().split(/\s+/)[0]?.toLowerCase();
-    if (authservId === mailboxDomain) return h.value;
+    if (leadingAuthservId(h.value) === mailboxDomain) return h.value;
   }
   return '';
 }
@@ -95,8 +94,7 @@ function exchangeExternalAuthAs(
 const EXCHANGE_AUTHSERV_ID = /^(mx\.microsoft\.com|[a-z0-9-]+\.mail\.protection\.outlook\.com)$/;
 
 function authservId(value: string): string | null {
-  const first = stripComments(value).split(';')[0]?.trim().toLowerCase() ?? '';
-  return /^([a-z0-9.-]+)(?:\s+\d+)?$/.exec(first)?.[1] ?? null;
+  return authservIdOf(value);
 }
 
 function organizationalDomain(domain: string | null | undefined): string | null {
@@ -108,19 +106,70 @@ function domainOf(value: string | null | undefined): string | null {
   return value.slice(value.lastIndexOf('@') + 1) || null;
 }
 
-type SealedVerdict = 'pass' | 'fail' | 'not-from-domain' | 'inconclusive';
+type SealedVerdict = 'pass' | 'fail' | 'not-from-domain' | 'inconclusive' | 'unreadable';
+
+/** Offsets of the closing quote of each quoted-string in one clause from splitAuthClauses. */
+function quotedStringEnds(part: string): number[] {
+  const ends: number[] = [];
+  let quoted = false;
+  let pair = false;
+  for (let i = 0; i < part.length; i++) {
+    const ch = part[i];
+    if (!quoted) {
+      if (ch === '"') quoted = true;
+    } else if (pair) {
+      pair = false;
+    } else if (ch === '\\') {
+      pair = true;
+    } else if (ch === '"') {
+      quoted = false;
+      ends.push(i);
+    }
+  }
+  return ends;
+}
+
+/**
+ * The clauses a pass may be read from. A sealer quotes the values it echoes, and an
+ * echoed value starts inside a quoted-string and ends in one, so when the results
+ * hold more than one quoted-string, only the text up to the end of the first of them
+ * and the text after the end of the last of them is the sealer's own: clauses before
+ * the first, the clause holding the first cut after it, and clauses after the clause
+ * holding the last. `clauses` is parseAuthClausesOrNull(results).
+ */
+function clausesOutsideQuotedSpan(results: string, clauses: AuthClause[]): AuthClause[] {
+  // parseAuthClausesOrNull gives one clause per non-empty part after the authserv-id.
+  const parts = (splitAuthClauses(results) ?? []).slice(1).filter((p) => p.trim());
+  if (parts.length !== clauses.length) return [];
+  const ends = parts.map(quotedStringEnds);
+  if (ends.flat().length < 2) return clauses;
+  const first = ends.findIndex((e) => e.length > 0);
+  const last = ends.length - 1 - [...ends].reverse().findIndex((e) => e.length > 0);
+  const cut = parseAuthClausesOrNull(`cut; ${parts[first]!.slice(0, ends[first]![0]! + 1)}`);
+  return [...clauses.slice(0, first), ...(cut?.length === 1 ? cut : []), ...clauses.slice(last + 1)];
+}
 
 /**
  * Read a trusted sealer's results against this message's From domain. A seal does
  * not cover From, so a genuine sealed pass for some other domain must not count.
  * Real gateways may report only dkim and spf (the sample in #10862 has no dmarc
  * clause), so an aligned pass of either counts, which is DMARC's own definition.
+ * As on the Mailgun path, the DMARC clause and any clause after it must hold no
+ * quoted-string: sealers write them as plain tokens, and quote only values that
+ * come before them (smtp.mailfrom, smtp.helo). A pass is read only from the clauses
+ * clausesOutsideQuotedSpan keeps; a dmarc=fail is read from every clause.
  */
 function readSealedVerdict(results: string, fromDomain: string | null): SealedVerdict {
-  const clauses = parseAuthClauses(results);
+  const clauses = parseAuthClausesOrNull(results);
+  // Sealed results that cannot be read unambiguously decide like a sealed fail:
+  // they may hold the sealer's own verdict, which then still decides.
+  if (!clauses || quotedFromDmarcClause(results)) return 'unreadable';
+  // The sealer's own record of the envelope sender is checked like a Return-Path.
+  if (clauses.some((c) => c.props.has('smtp.mailfrom') && !envelopeAllowsStamps(c.props.get('smtp.mailfrom')))) return 'unreadable';
   if (clauses.some((c) => c.method === 'dmarc' && normalizeVerdict(c.result) === 'fail')) return 'fail';
 
-  const passed = (method: string) => clauses.filter(
+  const readable = clausesOutsideQuotedSpan(results, clauses);
+  const passed = (method: string) => readable.filter(
     (c) => c.method === method && normalizeVerdict(c.result) === 'pass',
   );
   const dmarcPass = passed('dmarc');
@@ -135,7 +184,9 @@ function readSealedVerdict(results: string, fromDomain: string | null): SealedVe
   const dkimPass = passed('dkim');
   const spfPass = passed('spf');
   if (
-    dkimPass.some((c) => aligned(c.props.get('header.d') ?? domainOf(c.props.get('header.i'))))
+    // The signing domain (header.d), as DMARC aligns DKIM. The AUID (header.i) is
+    // chosen by the signer and need not be under that domain, so it never aligns.
+    dkimPass.some((c) => aligned(c.props.get('header.d')))
     || spfPass.some((c) => aligned(domainOf(c.props.get('smtp.mailfrom'))))
   ) {
     return 'pass';
@@ -180,7 +231,9 @@ function exchangeStampAuth(
   const forThisDomain = fromDomain !== null && dmarc.length > 0 && dmarc.every(
     (c) => normalizeVerdict(c.result) === 'pass' && c.props.get('header.from') === fromDomain,
   );
-  if (forThisDomain) return { senderAuth: { ...auth, verified: true, source: 'exchange-online' } };
+  if (forThisDomain) {
+    return { senderAuth: { ...auth, verified: true, source: 'exchange-online', authenticatedDomain: fromDomain } };
+  }
   return {
     senderAuth: { ...auth, verified: false },
     consulted: auth.dmarc === 'pass'
@@ -216,27 +269,58 @@ function graphSenderAuth(
   arc: ArcEvaluation | undefined,
 ): GraphSenderAuth {
   const authAs = exchangeExternalAuthAs(headers);
+  // No Authentication-Results stamp (Exchange's, a sealer's or a mailbox-domain one)
+  // is read when the Return-Path holds characters that change how an echo of it reads.
+  // Graph may return no Return-Path (internetMessageHeaders is optional), so a
+  // missing one is unknown here rather than unreadable.
+  const unreadable = stampsUnreadableReason({
+    envelope: header(headers, 'Return-Path'),
+    envelopeRequired: false,
+    dkimSignatures: (headers ?? []).filter((h) => h.name.toLowerCase() === 'dkim-signature').map((h) => h.value),
+  });
+  const stampsReadable = unreadable === null;
   if (!authAs) {
-    const auth = buildSenderAuth(trustedAuthResults(headers, mailboxDomain));
-    if (auth.verified) return { senderAuth: auth };
+    // Like Gmail: the raw From header(s), when Graph returns them, must agree.
+    const fromHeaders = (headers ?? []).filter((h) => h.name.toLowerCase() === 'from').map((h) => h.value);
+    // Exchange does not write a mailbox-domain line, so a pass here may be the
+    // sender's own line: it passes the R4 gate as before, but its source says it
+    // names no sender (SenderAuth.source 'mailbox-domain-stamp', #12388).
+    const auth = stampsReadable
+      ? buildSenderAuth(trustedAuthResults(headers, mailboxDomain), fromHeaders.length <= 1 ? fromAddress : null, fromHeaders)
+      : buildSenderAuth(undefined);
+    if (auth.verified) return { senderAuth: withVerdictSource(auth, 'mailbox-domain-stamp') };
     if (auth.dmarc !== 'fail' && isExchangeIntraTenant(headers)) {
-      return { senderAuth: { ...auth, verified: true, source: 'exchange-internal' } };
+      // The intra-tenant stamp is about where the message came from, not the From
+      // domain (see SenderAuth.source); it vouches for the From address as given.
+      const fromDomain = addressDomain(fromAddress);
+      return {
+        senderAuth: {
+          ...auth, verified: true, source: 'exchange-internal', authenticatedDomain: fromDomain,
+        },
+      };
     }
     return {
       senderAuth: auth,
-      consulted: auth.dmarc === 'fail' ? 'mailbox-domain stamp: dmarc=fail' : 'no Exchange tenant proof on this message',
+      consulted: !stampsReadable ? unreadable!
+        : auth.dmarc === 'fail' ? 'mailbox-domain stamp: dmarc=fail' : 'no Exchange tenant proof on this message',
     };
   }
 
+  if (!stampsReadable) return { senderAuth: buildSenderAuth(undefined), consulted: unreadable! };
   const at = fromAddress.indexOf('@');
   const fromDomain = at > 0 && at === fromAddress.lastIndexOf('@') ? fromAddress.slice(at + 1) : null;
   const notes: string[] = [];
   if (arc?.status === 'verified') {
     const auth = buildSenderAuth(arc.authResults);
     const verdict = readSealedVerdict(arc.authResults, fromDomain);
-    if (verdict === 'pass') return { senderAuth: { ...auth, verified: true, source: 'trusted-arc-sealer' } };
+    if (verdict === 'pass' && fromDomain) {
+      return { senderAuth: { ...auth, verified: true, source: 'trusted-arc-sealer', authenticatedDomain: fromDomain } };
+    }
     if (verdict === 'fail') {
       return { senderAuth: { ...auth, verified: false }, consulted: `trusted ARC sealer ${arc.sealer}: dmarc=fail` };
+    }
+    if (verdict === 'unreadable') {
+      return { senderAuth: { ...auth, verified: false }, consulted: `trusted ARC sealer ${arc.sealer}: results could not be read` };
     }
     notes.push(verdict === 'not-from-domain'
       ? `trusted ARC sealer ${arc.sealer}: verdict is not for the From domain`
@@ -326,8 +410,8 @@ export function normalizeGraphMessage(
       ccRecipients: msg.ccRecipients ?? [],
       graphConversationId: msg.conversationId,
       receivedDateTime: msg.receivedDateTime,
-      // Audit trail for which source passed the R4 gate (#8299, #10862); absent when
-      // none of the Exchange or gateway sources did.
+      // Audit trail for which source passed the R4 gate (#8299, #10862, #12388);
+      // absent when the sender is not verified.
       ...(senderAuth.source ? { senderAuthSource: senderAuth.source } : {}),
       // Persist the normalized body + sender name under the same neutral keys the
       // Gmail normalizer writes. ticket_email_inbound has no body column, and the

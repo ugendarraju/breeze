@@ -234,6 +234,7 @@
     "thirdPartyCatalog": {
       "title": "Üçüncü Taraf Paket Kataloğu",
       "description": "winget tarafından aracılarda tespit edilen üçüncü taraf yazılımlar için Breeze seçilmiş meta veriler.",
+      "scopeNote": "Bu katalog, bir cihazın bildirdiği üçüncü taraf yaması için yalnızca kolay bir ad, satıcı, kategori ve varsayılan önem derecesi sağlar. Hangi uygulamaların güncelleneceğine karar vermez ve burada listelenmeyen uygulamalar yine de Yamalar bölümünde görünür. Güncellemeler, bir yapılandırma ilkesinin yama kaynaklarından, bir güncelleme halkasından ve winget, Chocolatey veya Homebrew'un cihazda bildirdiklerinden gelir. Kullanıcı başına winget kurulumları algılanır ancak asla yükseltilmez.",
       "totalEntries": "Toplam giriş:",
       "refresh": "Yenile",
       "addPackage": "Paket ekle",
@@ -622,7 +623,8 @@
       "tabs": {
         "label": "Sistem bölümleri",
         "connections": "Bağlantılar",
-        "deprecations": "Kullanımdan kaldırmalar"
+        "deprecations": "Kullanımdan kaldırmalar",
+        "health": "Sağlık"
       },
       "connections": {
         "enabledMeaning": "Etkin, yapılandırılmış anlamına gelir. Breeze, yanıt verip vermediğini kontrol etmek için hizmete bağlanmaz.",
@@ -720,6 +722,57 @@
           "load": "Görev durumu yüklenemedi."
         },
         "retry": "Yeniden dene"
+      },
+      "health": {
+        "coverage": "Yalnızca paylaşılan arka plan işleri: kuyruk sayıları ve zamanlanmış iş kalp atışları, Redis’ten okunur. Bu sekme genel bir karar göstermez. Süreç ve sunucu bazındaki sağlık /health/ready ve izleme katmanındadır.",
+        "loading": "Arka plan işi durumu yükleniyor…",
+        "refresh": "Yenile",
+        "never": "hiçbir zaman",
+        "errors": {
+          "load": "Arka plan işi durumu yüklenemedi."
+        },
+        "status": {
+          "operational": "Çalışıyor",
+          "degraded": "Bozulmuş",
+          "unavailable": "Kullanılamıyor",
+          "unknown": "Bilinmiyor",
+          "disabled": "Devre dışı"
+        },
+        "detail": {
+          "redis_unavailable": "Redis kullanılamıyor, bu yüzden okunamadı.",
+          "read_failed": "Okuma başarısız oldu.",
+          "timeout": "Okuma zaman aşımına uğradı.",
+          "stale": "Son kalp atışı beklenenden eski.",
+          "missing": "Kalp atışı kaydedilmedi.",
+          "no_threshold": "Yalnızca sayılar. Bu kuyruk için henüz bir sağlık eşiği tanımlanmadı."
+        },
+        "queues": {
+          "title": "Kuyruklar",
+          "description": "Paylaşılan her kuyruktaki bekleyen iş. Sayılar bir sağlık kararı değildir.",
+          "items": {
+            "connection-health-reconcile": "Bağlantı sağlığı uzlaştırıcısı",
+            "connection-health-digest": "Bağlantı sağlığı özeti",
+            "alerts": "Uyarılar",
+            "event-dispatch": "Olay gönderimi"
+          },
+          "counts": {
+            "waiting": "Bekliyor",
+            "prioritized": "Öncelikli",
+            "delayed": "Ertelenmiş",
+            "active": "Etkin"
+          }
+        },
+        "jobs": {
+          "title": "Zamanlanmış işler",
+          "description": "Bağlantı sağlığı işlerinin her birinin son kaydedilen çalışması.",
+          "items": {
+            "reconcile": "Bağlantı sağlığı uzlaştırıcısı",
+            "digest": "Bağlantı sağlığı özeti"
+          },
+          "kind": "Bağlantı denetimi: {{kind}}",
+          "lastRun": "Son çalışma: {{when}}",
+          "failureStreak": "Arka arkaya hata: {{count}}"
+        }
       }
     },
     "aiModels": {
@@ -915,7 +968,12 @@
       "script.delete": "Komut dosyası silindi",
       "automation.create": "Otomasyon oluşturuldu",
       "automation.update": "Otomasyon güncellendi",
-      "automation.delete": "Otomasyon silindi"
+      "automation.delete": "Otomasyon silindi",
+      "ticket.assist_conversation.view": "Asistan görüşmesini açtı",
+      "unifi.controller.register": "UniFi denetleyicisi kaydedildi",
+      "unifi.controller.remove": "UniFi denetleyicisi kaldırıldı",
+      "unifi.site.map": "UniFi sitesi eşlendi",
+      "unifi.site.unmap": "UniFi sitesi eşlemesi kaldırıldı"
     },
     "resourceTypes": {
       "abuse_signal": "Kötüye kullanım sinyali",
@@ -931,6 +989,7 @@
       "ai_agent": "AI aracısı",
       "ai_agent_impact": "AI aracısı etkisi",
       "ai_agent_impact_weights": "AI aracısı etki ağırlıkları",
+      "ai_agent_run": "AI aracısı çalıştırması",
       "ai_agent_schedule": "AI aracısı zamanlaması",
       "ai_alert_verdict": "AI uyarı kararı",
       "ai_budget": "AI bütçesi",
@@ -1081,8 +1140,10 @@
       "pam_rule": "PAM kuralı",
       "pam_signer_group": "PAM imzalayan grubu",
       "partner": "İş ortağı",
+      "partner_deploy_key": "İş ortağı dağıtım anahtarı",
       "partner_entitlement": "İş ortağı hakkı",
       "partner_export": "İş ortağı dışa aktarımı",
+      "partner_feature_preview": "İş ortağı önizleme özelliği",
       "partner_login_branding": "İş ortağı oturum açma markalaması",
       "partner_sender_identity": "İş ortağı gönderici kimliği",
       "partner_sending_domain": "İş ortağı gönderim alan adı",
@@ -1100,6 +1161,8 @@
       "policy": "İlke",
       "portal_access_request": "Portal erişim isteği",
       "portal_auth": "Portal oturum açma",
+      "portal_directory_run": "Portal dizin çalıştırması",
+      "portal_scim_token": "Portal sağlama token'ı",
       "portal_user": "Portal kullanıcısı",
       "psa_connection": "PSA bağlantısı",
       "psa_ticket_mapping": "PSA bilet eşlemesi",
@@ -1147,6 +1210,7 @@
       "sso_provider": "SSO sağlayıcısı",
       "sso_verified_domain": "SSO doğrulanmış alan adı",
       "system": "Sistem",
+      "td_synnex_sftp_integration": "TD SYNNEX SFTP entegrasyonu",
       "tenant_variable": "Kiracı değişkeni",
       "ticket": "Destek talebi",
       "ticket_approval_request": "Talep onay isteği",
@@ -1193,6 +1257,7 @@
       "webhook": "Webhook",
       "wisp_concern": "Wisp endişesi",
       "wisp_grant": "Wisp izni",
+      "wisp_operation_promotion": "Wisp terfisi",
       "wisp_thread": "Wisp konuşma dizisi",
       "wisp_thread_attachment": "Wisp konuşma dizisi eki",
       "wisp_watch": "Wisp izlemesi",
@@ -1363,6 +1428,108 @@
         "action": "Eylem",
         "resource": "Kaynak",
         "ip": "IP"
+      }
+    }
+  },
+  "previewFeatures": {
+    "title": "Önizleme özellikleri",
+    "description": "Tamamlanmamış bir özelliği tek bir iş ortağı için açın. Önizlemeler desteklenmez.",
+    "serverCount_one": "Sunucu: herkes için açık {{count}} önizleme",
+    "serverCount_other": "Sunucu: herkes için açık {{count}} önizleme",
+    "partnerLabel": "İş ortağı",
+    "searchPartners": "İş ortağı ara…",
+    "noPartner": {
+      "title": "İş ortağı seçilmedi",
+      "description": "Önizlemelerini görmek ve açıp kapatmak için bir iş ortağı seçin."
+    },
+    "columns": {
+      "feature": "Özellik",
+      "everyone": "Herkes",
+      "thisPartner": "Bu iş ortağı",
+      "switchedOn": "Açan"
+    },
+    "everyone": {
+      "on": "Açık (sunucu)",
+      "off": "Kapalı"
+    },
+    "thisPartner": {
+      "onForAll": "Hepsi için açık",
+      "notYet": "Henüz değil",
+      "switchLabel": "Bu iş ortağı için {{feature}}"
+    },
+    "switchedOn": {
+      "line": "{{who}} · {{date}} · “{{reason}}”",
+      "none": "—",
+      "unknownUser": "Bilinmeyen kullanıcı"
+    },
+    "where": {
+      "title": "Önizlemelerin açık olduğu yerler",
+      "partnerCount_one": "{{count}} iş ortağı",
+      "partnerCount_other": "{{count}} iş ortağı",
+      "serverWide": "Herkes için açık (sunucu)",
+      "serverOnly": "Şimdilik yalnızca sunucu genelinde"
+    },
+    "dialog": {
+      "onTitle": "{{feature}} özelliği {{partner}} için açılsın mı?",
+      "onConfirm": "Aç",
+      "unsupported": "Desteklenmeyen önizleme: çalışmayabilir ve değişebilir",
+      "offTitle": "{{feature}} özelliği {{partner}} için kapatılsın mı?",
+      "offConfirm": "Kapat",
+      "offMessage": "Özellik bu iş ortağı için kaybolur. Verileri korunur ve halihazırda çalışan işler tamamlanır.",
+      "reasonLabel": "Gerekçe",
+      "reasonHint": "En az {{min}} karakter. Gerekçe denetim günlüğünde saklanır."
+    },
+    "notice": {
+      "on": "{{feature}}, {{partner}} için açık",
+      "off": "{{feature}}, {{partner}} için kapalı"
+    },
+    "errors": {
+      "load": "Önizleme özellikleri yüklenemedi.",
+      "loadPartner": "Bu iş ortağının önizlemeleri yüklenemedi.",
+      "search": "İş ortakları aranamadı.",
+      "partnerNotFound": "İş ortağı bulunamadı. Silinmiş olabilir.",
+      "save": "Önizleme değiştirilemedi.",
+      "mfaRequired": "Bir önizleme özelliğini açmak veya kapatmak çok faktörlü kimlik doğrulama gerektirir. Profil güvenlik ayarlarınızda MFA'yı etkinleştirin ve tekrar deneyin.",
+      "notPreviewable": "Bu özellik henüz tek bir iş ortağı için açılamıyor.",
+      "unknownFeature": "Bu sunucu o özelliği tanımıyor."
+    },
+    "accessDenied": "Önizleme özelliklerini yalnızca platform yöneticileri açıp kapatabilir.",
+    "features": {
+      "c2c_backup": {
+        "name": "Bulut yedekleme",
+        "description": "Microsoft 365 verilerinin bulutlar arası yedeklenmesi."
+      },
+      "device_compare": {
+        "name": "Cihaz karşılaştırma",
+        "description": "Seçili cihazların donanım ve yazılımını yan yana karşılaştırın."
+      },
+      "session_recording": {
+        "name": "Oturum kaydı bağlantısı",
+        "description": "Oturum geçmişinde uzak oturum kaydına giden bağlantı."
+      },
+      "asset_circuits": {
+        "name": "Varlık devreleri",
+        "description": "Cihazlardaki ve ağ varlıklarındaki WAN devreleri; sağlayıcı ve hizmet verilen sitelerle birlikte."
+      },
+      "backup_client_encryption": {
+        "name": "Yedekleme şifrelemesi",
+        "description": "Yedekleme sayfasının Şifreleme sekmesi."
+      },
+      "backup_vm_restore_new": {
+        "name": "VM geri yükleme",
+        "description": "Bir yedeği yeni bir Hyper-V sanal makinesi olarak geri yükleyin."
+      },
+      "backup_instant_boot": {
+        "name": "Anında önyükleme",
+        "description": "Bir sanal makineyi doğrudan bir yedekten başlatın."
+      },
+      "hp_warranty_collection": {
+        "name": "HP garanti toplama",
+        "description": "HP garanti ayrıntılarını cihazdan toplayın."
+      },
+      "remote_multi_monitor": {
+        "name": "Ekran seçici (görüntüleyici)",
+        "description": "Uzak masaüstü görüntüleyicisinde hangi ekranın görüntüleneceğini seçin."
       }
     }
   }

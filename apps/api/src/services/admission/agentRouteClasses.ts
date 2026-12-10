@@ -42,6 +42,9 @@ export const AGENT_ROUTE_ADMISSION_CLASSES: Readonly<Record<string, RouteClass>>
   'POST /:id/pam/elevation-unable': 'protected',
   'POST /:id/rotate-token': 'protected',
   'POST /:id/rotate-token/confirm': 'protected',
+  // Interactive credential issuance and session-end revocation, like token rotation.
+  'POST /:id/assist-credentials': 'protected',
+  'POST /:id/assist-credentials/revoke': 'protected',
   'POST /:id/uninstall-intent': 'protected',
   'POST /:id/elevation-requests': 'protected',
   // #8971: the user's decline of a pending elevation. Interactive and
@@ -80,6 +83,7 @@ export const AGENT_ROUTE_ADMISSION_CLASSES: Readonly<Record<string, RouteClass>>
   // logo sha (the agent caches it); a shed fetch only delays the logo, the
   // prompt still draws with the MSP name, and the agent retries.
   'GET /:id/prompt-identity/logo': 'standard',
+  'GET /:id/prompt-identity/tray-icon': 'standard',
   'PUT /:id/sessions': 'standard',
   'PUT /:id/changes': 'standard',
   'PUT /:id/patches': 'standard',
@@ -87,6 +91,7 @@ export const AGENT_ROUTE_ADMISSION_CLASSES: Readonly<Record<string, RouteClass>>
   'PUT /:id/patches/installed': 'standard',
   'PUT /:id/hardware-health': 'standard',
   'PUT /:id/time-status': 'standard',
+  'PUT /:id/wake-status': 'standard',
   'PUT /:id/peripherals/events': 'standard',
   'POST /:id/boot-performance': 'standard',
   'POST /:id/reliability': 'standard',
@@ -96,6 +101,10 @@ export const AGENT_ROUTE_ADMISSION_CLASSES: Readonly<Record<string, RouteClass>>
   // Endpoint-messaging receipts (#8741): small, user-attested; the agent keeps
   // sticky messages and re-reports, so shedding at level 2+ loses nothing.
   'POST /:id/message-events': 'standard',
+  // TPM EK collection (#8318 T1): best-effort, two small calls at most once
+  // per process per 7 days; a shed attempt is retried at the next hardware send.
+  'POST /:id/attestation/challenge': 'standard',
+  'POST /:id/attestation/complete': 'standard',
   // bulk
   'PUT /:id/hardware': 'bulk',
   'PUT /:id/software': 'bulk',

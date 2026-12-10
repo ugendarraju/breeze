@@ -124,7 +124,6 @@ vi.mock('../services/aiAgent', () => ({
   listSessions: vi.fn(),
   closeSession: vi.fn(),
   getSessionMessages: vi.fn(),
-  handleApproval: vi.fn(),
   searchSessions: vi.fn(),
 }));
 
@@ -185,7 +184,6 @@ import {
   listSessions,
   closeSession,
   getSessionMessages,
-  handleApproval,
   searchSessions,
 } from '../services/aiAgent';
 import { getUsageSummary, updateBudget, getSessionHistory } from '../services/aiCostTracker';
@@ -709,6 +707,20 @@ describe('AI routes', () => {
 
       expect(res.status).toBe(410);
       expect(await res.json()).toEqual({ error: expect.stringContaining('expired'), code: 'session_expired' });
+      expect(streamingSessionManager.getOrCreate).not.toHaveBeenCalled();
+    });
+
+    it('#11609: a session closed elsewhere is a coded 410 (session_closed), not a bare 400', async () => {
+      vi.mocked(runPreFlightChecks).mockResolvedValueOnce({ ok: false, error: 'This conversation was closed. Please start a new session.', sessionRefusal: 'session_closed' });
+
+      const res = await app.request(`/ai/sessions/${SESSION_ID}/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token' },
+        body: JSON.stringify({ content: 'hello there' }),
+      });
+
+      expect(res.status).toBe(410);
+      expect(await res.json()).toEqual({ error: expect.stringContaining('closed'), code: 'session_closed' });
       expect(streamingSessionManager.getOrCreate).not.toHaveBeenCalled();
     });
 

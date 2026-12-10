@@ -48,6 +48,7 @@ const mockResolveExecutionSafeGroupIds = vi.fn();
 const mockAuditRefusedExecutionGroups = vi.fn();
 const mockWarningsForRefusedExecutionGroups = vi.fn();
 vi.mock('../services/executionTargetGating', () => ({
+  createExecutionTargetScan: () => ({ rows: new Map(), notFound: new Set(), pending: new Map() }),
   resolveExecutionSafeGroupIds: (...args: any[]) => mockResolveExecutionSafeGroupIds(...args),
   auditRefusedExecutionGroups: (...args: any[]) => mockAuditRefusedExecutionGroups(...args),
   warningsForRefusedExecutionGroups: (...args: any[]) => mockWarningsForRefusedExecutionGroups(...args),
@@ -78,6 +79,7 @@ describe('resolveRingDeviceIdsWithWarnings — device_group assignment gating', 
       null,
       'update_ring.execution_target_refused_agent_reported_fields',
       [{ id: GROUP_ID, refusedFields: ['hostname'] }],
+      { partnerId: PARTNER_ID },
     );
     // Only the assignment-lookup select ran — no membership query for a fully-refused group set.
     expect(selectSpy).toHaveBeenCalledTimes(1);

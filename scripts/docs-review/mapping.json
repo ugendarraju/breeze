@@ -2825,6 +2825,18 @@
       ]
     },
     {
+      "pattern": "apps/api/src/services/configPolicyPrecedence.ts",
+      "docs": [
+        "features/configuration-policies.mdx"
+      ]
+    },
+    {
+      "pattern": "apps/web/src/components/configurationPolicies/page/**",
+      "docs": [
+        "features/configuration-policies.mdx"
+      ]
+    },
+    {
       "pattern": "apps/api/src/services/configPolicyOwnership.ts",
       "docs": [
         "features/configuration-policies.mdx"
@@ -3273,7 +3285,8 @@
     {
       "pattern": "apps/helper/**",
       "docs": [
-        "agents/helper.mdx"
+        "agents/helper.mdx",
+        "features/breeze-assist-for-end-users.mdx"
       ]
     },
     {
@@ -5252,6 +5265,59 @@
       "pattern": "apps/web/src/components/remote/ProcessManager.tsx",
       "docs": [
         "features/system-tools.mdx"
+      ]
+    },
+    {
+      "pattern": "apps/api/src/db/migrationAdvisoryLock.ts",
+      "docs": [
+        "deploy/environment.mdx",
+        "deploy/upgrades.mdx"
+      ]
+    },
+    {
+      "pattern": "apps/api/src/jobs/backupRetention.ts",
+      "docs": [
+        "deploy/environment.mdx"
+      ]
+    },
+    {
+      "pattern": "apps/api/src/services/aiModels/toolSettingsWrite.ts",
+      "docs": [
+        "features/bring-your-own-llm-key.mdx"
+      ]
+    },
+    {
+      "pattern": "apps/web/src/components/settings/aiModels/OfferingToolsSection.tsx",
+      "docs": [
+        "features/bring-your-own-llm-key.mdx"
+      ]
+    },
+    {
+      "pattern": "apps/api/src/routes/helper/**",
+      "docs": [
+        "agents/helper.mdx",
+        "features/breeze-assist-for-end-users.mdx"
+      ]
+    },
+    {
+      "pattern": "apps/api/src/services/assistRequests/**",
+      "docs": [
+        "agents/helper.mdx",
+        "features/ticketing.mdx",
+        "features/breeze-assist-for-end-users.mdx"
+      ]
+    },
+    {
+      "pattern": "apps/api/src/services/assistRollout.ts",
+      "docs": [
+        "deploy/environment.mdx",
+        "agents/helper.mdx"
+      ]
+    },
+    {
+      "pattern": "apps/api/src/services/helperSettings.ts",
+      "docs": [
+        "agents/helper.mdx"
       ]
     }
   ]

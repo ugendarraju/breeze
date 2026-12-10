@@ -41,6 +41,7 @@ import {
 import { getDeviceWithOrgAndSiteCheck, SITE_ACCESS_DENIED } from './helpers';
 import { deviceCommandsInCurrentOrg } from './commandOrgScope';
 import { checkDeviceRemoteToolsPolicy, REMOTE_TOOLS_DISABLED_BY_POLICY } from '../../services/aiRemoteToolsPolicy';
+import { isTenantInactiveRefusal, tenantInactiveRefusalResponse } from '../../services/tenantWorkEligibility';
 
 /**
  * List/run dispatch to the device, the same class as /system-tools,
@@ -104,6 +105,7 @@ filesystemSystemCleanupRoutes.post(
     if (!queued.ok) {
       if (queued.status === 409) return agentUpdateRequired(c);
       if (queued.status === 403) return c.json({ success: false, error: queued.error, code: REMOTE_TOOLS_DISABLED_BY_POLICY }, 403);
+      if (isTenantInactiveRefusal(queued)) return tenantInactiveRefusalResponse(c);
       // 500 rather than 502: Cloudflare replaces an origin 502 body with its
       // own page, which would blank the reason on hosted deployments.
       return c.json({ success: false, error: queued.error, code: ERROR_CODES.AGENT_EXECUTION_FAILED }, 500);
@@ -134,12 +136,14 @@ filesystemSystemCleanupRoutes.get(
     const auth = c.get('auth');
     const { id: deviceId, commandId } = c.req.valid('param');
 
-    // One context for both reads: this route is polled while the catalogue loads.
-    const scoped = await withAuthDbAccessContext(auth, async () => {
-      const device = await getDeviceWithOrgAndSiteCheck(c, deviceId, auth);
-      if (device === SITE_ACCESS_DENIED || !device) return { device, inCurrentOrg: null };
-      return { device, inCurrentOrg: await deviceCommandsInCurrentOrg(device) };
-    });
+    // This route keeps the request's transaction (it is not self-managed), so
+    // both reads run in it: a context of its own would hold a second pooled
+    // connection while this one is held, on a route polled while the catalogue
+    // loads.
+    const device = await getDeviceWithOrgAndSiteCheck(c, deviceId, auth);
+    const scoped = device === SITE_ACCESS_DENIED || !device
+      ? { device, inCurrentOrg: null }
+      : { device, inCurrentOrg: await deviceCommandsInCurrentOrg(device) };
     if (scoped.device === SITE_ACCESS_DENIED) return c.json({ success: false, error: 'Access to this site denied' }, 403);
     if (!scoped.inCurrentOrg) return c.json({ success: false, error: 'Device not found' }, 404);
 
@@ -213,6 +217,8 @@ filesystemSystemCleanupRoutes.post(
       }
       if (started.status === 409) return agentUpdateRequired(c);
       if (started.status === 403) return c.json({ success: false, error: started.error, code: REMOTE_TOOLS_DISABLED_BY_POLICY }, 403);
+      // The run row was already marked failed by startSystemCleanupRun.
+      if (isTenantInactiveRefusal(started)) return tenantInactiveRefusalResponse(c);
       return c.json({ success: false, error: started.error, code: ERROR_CODES.AGENT_EXECUTION_FAILED }, started.status === 400 ? 400 : 500);
     }
 
@@ -244,7 +250,8 @@ filesystemSystemCleanupRoutes.get(
     const auth = c.get('auth');
     const { id: deviceId, cleanupRunId } = c.req.valid('param');
 
-    const device = await withAuthDbAccessContext(auth, () => getDeviceWithOrgAndSiteCheck(c, deviceId, auth));
+    // In the request's own transaction (this route is not self-managed).
+    const device = await getDeviceWithOrgAndSiteCheck(c, deviceId, auth);
     if (device === SITE_ACCESS_DENIED) return c.json({ success: false, error: 'Access to this site denied' }, 403);
     if (!device) return c.json({ success: false, error: 'Device not found' }, 404);
 
@@ -306,7 +313,8 @@ filesystemSystemCleanupRoutes.post(
     const auth = c.get('auth');
     const { id: deviceId, cleanupRunId } = c.req.valid('param');
 
-    const device = await withAuthDbAccessContext(auth, () => getDeviceWithOrgAndSiteCheck(c, deviceId, auth));
+    // In the request's own transaction (this route is not self-managed).
+    const device = await getDeviceWithOrgAndSiteCheck(c, deviceId, auth);
     if (device === SITE_ACCESS_DENIED) return c.json({ success: false, error: 'Access to this site denied' }, 403);
     if (!device) return c.json({ success: false, error: 'Device not found' }, 404);
 

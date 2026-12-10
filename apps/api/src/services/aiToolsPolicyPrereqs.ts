@@ -7,7 +7,7 @@
  */
 
 import { db, hasDbAccessContext, withDbTransaction } from '../db';
-import { pgErrorCode } from '../utils/pgErrors';
+import { pgErrorCode, isPgForeignKeyViolationCode } from '../utils/pgErrors';
 import { patchPolicies } from '../db/schema/patches';
 import { softwarePolicies } from '../db/schema/softwarePolicies';
 import { peripheralPolicies } from '../db/schema/peripheralControl';
@@ -15,6 +15,7 @@ import { backupConfigs, backupProfiles } from '../db/schema/backup';
 import { configPolicyBackupSettings } from '../db/schema/configurationPolicies';
 import { eq, and, desc, sql, SQL } from 'drizzle-orm';
 import type { AuthContext } from '../middleware/auth';
+import { mfaGatedToolError } from './aiToolMfaGate';
 import type { AiTool } from './aiTools';
 import { canMutateOrgWideGovernance, SITE_CEILING_WRITE_DENIED_MESSAGE } from './siteCeilingAccess';
 import { bumpApprovalGeneration } from './approvalGeneration';
@@ -34,6 +35,7 @@ import {
   remediationOptionsArmsAutoInstall,
 } from './aiToolsSoftwarePolicyAudit';
 import { managedSoftwarePolicyRefusal } from './securityAgents/managedSoftwarePolicyGuard';
+import { willChangePamGovernedExecutableRules } from './softwarePolicyExecutableRulesDecision';
 import { sanitizeThrownToolError } from './aiToolErrors';
 import { validateS3Details } from '../routes/backup/schemas';
 import {
@@ -44,11 +46,13 @@ import {
   s3EndpointOriginChanged,
 } from './backupProviderConfigSecrets';
 import { findCiphertextShapedValue } from './backupProviderConfigSealing';
+import { localDestinationTargetError } from './localStoreTargets';
 import {
   resolvePeripheralPolicyDeviceIds,
   schedulePeripheralPolicyDevices,
 } from '../jobs/peripheralJobs';
 import { resolveWritableToolOrgId } from './aiToolWriteOrg';
+import { managedOrgRefusal } from './unassignedPool/protectedOrg';
 import type { ToolExecutionContext } from './toolExecutionContext';
 
 /**
@@ -221,7 +225,7 @@ function safeHandler(toolName: string, fn: Handler): Handler {
       // Log BEFORE the pg-code early returns — those branches return without
       // reaching sanitizeThrownToolError, so without this they log nothing.
       console.error(`[policy-prereq:${toolName}]`, input.action, code ?? '', err);
-      if (code === '23503') return JSON.stringify({ error: 'Referenced record not found.' });
+      if (isPgForeignKeyViolationCode(code)) return JSON.stringify({ error: 'Referenced record not found.' });
       if (code === '23505') return JSON.stringify({ error: 'Duplicate entry — a record with this name already exists.' });
       if (code === '22P02') return JSON.stringify({ error: 'Invalid ID format — expected a valid UUID.' });
       // Fail closed: anything else may embed the query/column list (#2603).
@@ -586,7 +590,11 @@ export function registerPolicyPrereqTools(aiTools: Map<string, AiTool>): void {
         const access = softwarePolicyWhere(auth);
         if (access) conditions.push(access);
 
-        const [existing] = await db.select().from(softwarePolicies).where(and(...conditions)).limit(1);
+        // Locked for the rest of the tool call's transaction: the checks below
+        // and the executable[] carried into the write all judge this exact
+        // row, so a concurrent executable-rule change waits instead of being
+        // overwritten.
+        const [existing] = await db.select().from(softwarePolicies).where(and(...conditions)).limit(1).for('update');
         if (!existing) return JSON.stringify({ error: 'Software policy not found or access denied' });
 
         // Partner-wide templates are readable partner-wide but administrable
@@ -604,6 +612,26 @@ export function registerPolicyPrereqTools(aiTools: Map<string, AiTool>): void {
           return JSON.stringify({ error: AI_AUTO_INSTALL_REFUSAL_MESSAGE });
         }
 
+        // The HTTP route's PAM-authority check (#5480), judged over the
+        // post-write state: switching the mode of a policy carrying
+        // rules.executable[], or setting such a policy active again, needs
+        // pam.manage_policy + MFA from the person behind the session. This
+        // tool cannot express executable[] rules; a rules replacement keeps
+        // the stored ones (below), so they are untouched here.
+        const existingRules = (existing.rules ?? {}) as { executable?: unknown[] };
+        const execStored = { mode: existing.mode, executable: existingRules.executable, isActive: existing.isActive };
+        const execPatch = {
+          mode: typeof input.mode === 'string' ? input.mode : undefined,
+          executable: undefined,
+          isActive: typeof input.isActive === 'boolean' ? input.isActive : undefined,
+        };
+        if (willChangePamGovernedExecutableRules(execStored, execPatch)) {
+          // Loaded on use: the permission lookup pulls the schema barrel.
+          const { aiCallerExecutableRulesRefusal } = await import('./softwarePolicyExecutableRulesAuthorization');
+          const execRulesRefusal = await aiCallerExecutableRulesRefusal(auth, execStored, execPatch);
+          if (execRulesRefusal) return JSON.stringify({ error: execRulesRefusal });
+        }
+
         const updates: Record<string, unknown> = {
           updatedAt: new Date(),
           // Site-ceiling gate contract §3: this AI-tool write bypasses
@@ -613,7 +641,11 @@ export function registerPolicyPrereqTools(aiTools: Map<string, AiTool>): void {
         if (typeof input.name === 'string') updates.name = input.name;
         if (typeof input.description === 'string') updates.description = input.description;
         if (typeof input.mode === 'string') updates.mode = input.mode;
-        if (input.rules) updates.rules = input.rules;
+        if (input.rules) {
+          updates.rules = Array.isArray(existingRules.executable) && existingRules.executable.length > 0
+            ? { ...(input.rules as Record<string, unknown>), executable: existingRules.executable }
+            : input.rules;
+        }
         if (typeof input.enforceMode === 'boolean') updates.enforceMode = input.enforceMode;
         if (input.remediationOptions) updates.remediationOptions = input.remediationOptions;
         if (typeof input.isActive === 'boolean') updates.isActive = input.isActive;
@@ -824,6 +856,8 @@ export function registerPolicyPrereqTools(aiTools: Map<string, AiTool>): void {
     },
     handler: safeHandler('manage_backup_profiles', async (input, auth) => {
       const action = input.action as string;
+      const mfaError = mfaGatedToolError('manage_backup_profiles', action, auth);
+      if (mfaError) return mfaError;
       // Reads (list/get) are not gated by the site-ceiling — only create/update/delete.
       if (action !== 'list' && action !== 'get' && !canMutateOrgWideGovernance(auth)) {
         return JSON.stringify({ error: SITE_CEILING_WRITE_DENIED_MESSAGE });
@@ -1020,6 +1054,8 @@ export function registerPolicyPrereqTools(aiTools: Map<string, AiTool>): void {
     },
     handler: safeHandler('manage_backup_configs', async (input, auth) => {
       const action = input.action as string;
+      const mfaError = mfaGatedToolError('manage_backup_configs', action, auth);
+      if (mfaError) return mfaError;
       // Reads (list/get) are not gated by the site-ceiling — only create/update/delete.
       if (action !== 'list' && action !== 'get' && !canMutateOrgWideGovernance(auth)) {
         return JSON.stringify({ error: SITE_CEILING_WRITE_DENIED_MESSAGE });
@@ -1079,12 +1115,17 @@ export function registerPolicyPrereqTools(aiTools: Map<string, AiTool>): void {
         const resolvedConfigOrg = resolveWritableToolOrgId(auth, typeof input.orgId === 'string' && input.orgId ? input.orgId : undefined);
         if (!resolvedConfigOrg.orgId) return JSON.stringify({ error: resolvedConfigOrg.error ?? 'Organization context required' });
         const orgId = resolvedConfigOrg.orgId;
+        // Neither Breeze-managed org (holding, Quick Support) takes configuration.
+        const managedOrg = await managedOrgRefusal(orgId);
+        if (managedOrg) return JSON.stringify({ error: managedOrg.error, code: managedOrg.code });
         if (!input.name) return JSON.stringify({ error: 'name is required' });
         if (!input.type) return JSON.stringify({ error: 'type is required (file, system_image, database, application)' });
         if (!input.provider) return JSON.stringify({ error: 'provider is required (s3 or local)' });
         if (!input.providerConfig) return JSON.stringify({ error: 'providerConfig is required (provider-specific settings)' });
 
         let providerConfig = input.providerConfig as Record<string, unknown>;
+        const createTargetError = localDestinationTargetError(input.provider, providerConfig);
+        if (createTargetError) return JSON.stringify({ error: createTargetError });
         if (input.provider === 's3') {
           const resolved = resolveS3ProviderConfig(providerConfig);
           if ('error' in resolved) return JSON.stringify({ error: resolved.error });
@@ -1140,6 +1181,10 @@ export function registerPolicyPrereqTools(aiTools: Map<string, AiTool>): void {
         // state, and a concurrent change waits for this one to commit.
         const [existing] = await db.select().from(backupConfigs).where(and(...conditions)).limit(1).for('update');
         if (!existing) return JSON.stringify({ error: 'Backup config not found or access denied' });
+        // Neither Breeze-managed org takes configuration, on update as on
+        // create (same refusal as the HTTP route).
+        const managedOrg = await managedOrgRefusal(existing.orgId);
+        if (managedOrg) return JSON.stringify({ error: managedOrg.error, code: managedOrg.code });
 
         const updates: Record<string, unknown> = {
           updatedAt: new Date(),
@@ -1199,6 +1244,13 @@ export function registerPolicyPrereqTools(aiTools: Map<string, AiTool>): void {
         if (typeof input.isActive === 'boolean') updates.isActive = input.isActive;
 
         const destinationChanged = updates.provider !== undefined || updates.providerConfig !== undefined;
+        if (destinationChanged) {
+          const updateTargetError = localDestinationTargetError(
+            (updates.provider as string | undefined) ?? existing.provider,
+            updates.providerConfig ?? existing.providerConfig,
+          );
+          if (updateTargetError) return JSON.stringify({ error: updateTargetError });
+        }
         const { recordCredentialChange } = destinationChanged
           ? await import('./backupStorageCredentialHistory')
           : { recordCredentialChange: null };

@@ -54,10 +54,12 @@ import {
   CUSTOM_RESOLVE_EXECUTORS,
   CUSTOM_WOULD_DROP_COUNTS,
   CUSTOM_WOULD_REVOKE_COUNTS,
+  CUSTOM_WOULD_REVOKE_SURVIVOR_COUNTS,
   type MergeTableOutcome,
 } from './orgMergeCustomExecutors';
 import { getOrgMergePolicies, type OrgMergePolicy } from './orgMergeRegistry';
 import { captureLoserContacts, finishBindingMerge } from './callerVerification/merge';
+import { detachLoserTicketScopedIntents } from './orgMergeIntentScope';
 import { applyTicketChildLockOrder } from './ticketOrgMoveLockOrder';
 import { acquirePartnerGroupRowLocks } from './deviceGroupOwnership';
 import { topologicalCascadeOrder } from './tenantCascade';
@@ -85,6 +87,7 @@ import { lockPortalEntraOrgMappings } from './portalEntraTenantProof';
 // module namespace, letting tests spy on `runPolicy` / `fenceLoser` — the same
 // pattern `tenantCascade.ts` uses for `topologicalCascadeOrder`.
 import * as self from './orgMerge';
+import { lockEnrollmentCredentialsForOrgIds } from './enrollmentCredentialExpiry';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -694,10 +697,11 @@ export async function fenceLoser(loser: OrgMergeCandidate): Promise<void> {
   // NOT unfenced — nothing was changed, and the org may be legitimately
   // mid-merge from another attempt.
   try {
-    // Live sockets are authorized once at upgrade and never re-checked, so the
-    // status flip alone leaves an established agent writing under the loser for
-    // the whole merge. Same `disconnectAgent` mechanism routes/devices/moveOrg.ts
-    // uses after a cross-org device move, applied to every loser device.
+    // An established agent connection is re-checked against its tenant only
+    // at its next lease, so the status flip alone leaves it writing under the
+    // loser until then. Every loser device's socket is evicted on whichever
+    // instance holds it, once this small transaction commits (#4142); the
+    // eviction is not awaited, and the fence drain below covers its latency.
     await dbModule.runOutsideDbContext(() =>
       dbModule.withSystemDbAccessContext(() =>
         disconnectLiveAgentSocketsForOrgIds([loser.id], 'organization merge in progress'),
@@ -794,8 +798,7 @@ async function bumpLoserAuthEpochs(loserOrgId: string): Promise<number> {
  * rejects a surviving session on its very next request; this call just makes
  * the cutoff immediate rather than one-request-late.
  *
- * Dynamically imported, matching `tenantLifecycle.disconnectLiveAgentSocketsForOrgIds`:
- * a static service -> routes edge risks an import cycle.
+ * Dynamically imported: a static service -> routes edge risks an import cycle.
  */
 async function purgeLoserPortalSessions(loserOrgId: string): Promise<number> {
   try {
@@ -1468,6 +1471,14 @@ export async function executeOrgMerge(input: ExecuteOrgMergeInput): Promise<OrgM
         // a verified domain keeps its verification across the merge (same
         // partner, same customer). Transaction-local; ends with Phase B. If
         // Phase B ever splits into two transactions, set it in each.
+        // #12490: the same flag defers the configuration-assignment owner
+        // check to COMMIT. The walk moves configuration_policies and their
+        // site/group/device targets in separate statements, so an org-owned
+        // policy and its target sit in different orgs between them. The
+        // config_policy_assignment_owner_row_check constraint triggers
+        // re-validate every moved row at commit, after runPostPassFixups has
+        // re-pointed organization-level assignments (migration
+        // 2027-01-29-120000-config-assignment-owner-check-deferred-in-org-merge.sql).
         // orgMergeGucContract.test.ts pins that only this file sets it.
         await dbModule.db.execute(sql`SELECT set_config('breeze.org_merge', 'on', true)`);
         await lockPortalEntraOrgMappings([loser.id, survivor.id]);
@@ -1488,6 +1499,16 @@ export async function executeOrgMerge(input: ExecuteOrgMergeInput): Promise<OrgM
         // deleted org would strand the loser's whole dataset somewhere the
         // partner can no longer reach.
         await self.assertPairStillMergeable(loser, survivor);
+        // 3b. The loser's live enrollment keys and the parent keys of its live
+        //     installer tokens, FOR NO KEY UPDATE in id order (the first step
+        //     of expireEnrollmentCredentialsForOrgIds, which the walk's
+        //     enrollment_keys executor runs later). An installer redemption
+        //     holds its parent key FOR SHARE and then locks its site through
+        //     the child key's foreign key; the walk moves sites long before it
+        //     reaches enrollment_keys. Taking the parent keys here, before any
+        //     site or device row, makes the merge wait for such a redemption
+        //     instead of deadlocking with it.
+        await lockEnrollmentCredentialsForOrgIds([loser.id]);
 
         // Wave 1 made every composite FK referencing an org_id column
         // DEFERRABLE; deferring them lets parent and child org_id move in
@@ -1534,6 +1555,12 @@ export async function executeOrgMerge(input: ExecuteOrgMergeInput): Promise<OrgM
         const summary: Record<string, OrgMergeCounts> = {};
         const notes: string[] = [];
         const connectionDrops: Array<{ table: string; dropped: number }> = [];
+
+        // #13217: the loser's ticket-scoped intents stay with the loser while
+        // their tickets repoint, so clear their ticket pointer before any
+        // table moves. See orgMergeIntentScope.ts.
+        const intentScopes = await detachLoserTicketScopedIntents(loser.id);
+        notes.push(...intentScopes.notes);
 
         // Two passes, `resolve` before `move` — see MergePolicyPhase for why
         // one pass is not merely slower but wrong.
@@ -1921,6 +1948,17 @@ export async function previewOrgMerge(
         notes.push(
           `this merge will EXPIRE ${expiredKeys} still-valid enrollment key belonging to the merged-away organization — pending installers using one will stop enrolling; mint a replacement under the surviving organization`,
         );
+      }
+      const expiredTokens = await scalarCount(CUSTOM_WOULD_REVOKE_COUNTS.installer_bootstrap_tokens!(loserOrgId));
+      if (expiredTokens > 0) {
+        notes.push(
+          `this merge will EXPIRE ${expiredTokens} outstanding installer belonging to the merged-away organization — an installer downloaded for it stops enrolling instead of enrolling into the surviving organization; download a new installer from the surviving organization`,
+        );
+      }
+      // Revocations on the SURVIVOR's side (today: its Wisp promotions).
+      for (const survivorRevoke of Object.values(CUSTOM_WOULD_REVOKE_SURVIVOR_COUNTS)) {
+        const revokedOnSurvivor = await scalarCount(survivorRevoke.count(survivorOrgId));
+        if (revokedOnSurvivor > 0) notes.push(survivorRevoke.note(revokedOnSurvivor));
       }
       const fencedTasks = await scalarCount(CUSTOM_WOULD_REVOKE_COUNTS.ai_operator_tasks!(loserOrgId));
       if (fencedTasks > 0) {

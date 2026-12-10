@@ -207,6 +207,13 @@ export interface ContainerImageCurrencyCondition {
   minDaysBehind: number;
 }
 
+// Disk space over time (#13090). Root-only subject monitor: one subject per
+// volume with a stored nightly forecast on device_volumes.
+export interface DiskRunwayCondition {
+  type: 'disk_runway';
+  withinDays: number;
+}
+
 // Union of all condition types
 export type AlertCondition =
   | ThresholdCondition
@@ -227,7 +234,8 @@ export type AlertCondition =
   | NetworkCheckCondition
   | HardwareHealthCondition
   | TimeSyncCondition
-  | ContainerImageCurrencyCondition;
+  | ContainerImageCurrencyCondition
+  | DiskRunwayCondition;
 
 // Compound condition with AND/OR logic
 export interface ConditionGroup {
@@ -260,6 +268,8 @@ export interface EvaluationResult {
     processName?: string;
     /** From the event_log leaf: matching events in the window, for {{count}}. */
     count?: number;
+    /** From the software_presence leaf: the watched app, for {{name}}. */
+    name?: string;
     /** From the event_log leaf, for {{category}}. */
     category?: string;
     /** From the event_log leaf, for {{windowMinutes}}. */
@@ -274,7 +284,7 @@ export interface EvaluationResult {
 /** Values a handler supplies for its own template tokens. */
 export type ConditionTemplateValues = Pick<
   EvaluationResult['context'],
-  'count' | 'category' | 'windowMinutes' | 'message'
+  'count' | 'category' | 'windowMinutes' | 'message' | 'name'
 >;
 
 // Result from a single condition handler

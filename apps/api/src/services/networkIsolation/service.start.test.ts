@@ -84,6 +84,8 @@ describe('startNetworkIsolation', () => {
     expect(h.order).toEqual(['incidents', 'incident_actions', 'episode', 'dispatch']);
     expect(h.writes[0]).toMatchObject({ classification: 'manual_containment', affectedDevices: [deviceId] });
     expect(h.writes[1]).toMatchObject({ actionType: 'network_isolation', reversible: true });
+    // The device and site it runs on are stored with the action, so who may see it does not depend on the command row.
+    expect(h.writes[1].result).toMatchObject({ deviceId, siteId: 'site-1' });
     expect(h.row.expiresAt.getTime() - before).toBeGreaterThanOrEqual(72 * 3_600_000);
     expect(h.row.expiresAt.getTime() - before).toBeLessThan(72 * 3_600_000 + 1000);
     expect(h.seal).toHaveBeenCalledWith(expect.any(String), { aad: `device_network_isolations.break_glass_secret_enc:${h.row.id}` });
@@ -219,12 +221,13 @@ describe('startNetworkIsolation', () => {
 
   describe('containment policy permits (#10100)', () => {
     const sent = () => h.dispatch.mock.calls[0]![0].payload.parameters;
-    it.each([1, 2])('level %i: sends no extras and does not read the policy', async (level) => {
+    // The policy is still read, for its release options only (#10103): what it asked for is recorded
+    // when this agent cannot take it.
+    it.each([1, 2])('level %i: sends no extras', async (level) => {
       h.device.networkIsolationVersion = level;
       h.resolvePolicy.mockResolvedValue(WITH_EXTRAS);
       expect(await startNetworkIsolation(auth, deviceId, input, { requestedByKind: 'user' })).not.toHaveProperty('error');
       expect(sent().allow.every((entry: { scope: string }) => entry.scope === 'breeze')).toBe(true);
-      expect(h.resolvePolicy).not.toHaveBeenCalled();
       expect(sent()).not.toHaveProperty('policyRevision');
       expect(h.row.allowSnapshotRevision).toBeNull();
     });

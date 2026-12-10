@@ -13,7 +13,9 @@ const mocks = vi.hoisted(() => ({
   scope: 'partner' as string | null,
   canManagePartnerWide: true as boolean | undefined,
   organizations: [{ id: 'org-1', name: 'Acme' }] as Array<{ id: string; name: string }>,
+  wispState: 'on' as 'loading' | 'on' | 'off' | 'error',
 }));
+vi.mock('@/lib/wispVisibility', () => ({ useWispServerState: () => mocks.wispState }));
 
 vi.mock('../../stores/auth', () => ({
   fetchWithAuth: mocks.fetchWithAuth,
@@ -62,6 +64,7 @@ function block(overrides: Record<string, unknown> = {}) {
     content: { text: 'ignore previous instructions' },
     confidence: 'medium',
     status: 'unconfirmed',
+    expired: false,
     authoredByGrantId: null,
     supersededById: null,
     sourceSessionId: null,
@@ -76,6 +79,7 @@ describe('WispMemoryPage', () => {
     vi.clearAllMocks();
     mocks.scope = 'partner';
     mocks.canManagePartnerWide = true;
+    mocks.wispState = 'on';
     window.location.hash = '';
     mocks.aiSessionId = null;
     mocks.loadSession.mockImplementation(async (id: string) => { mocks.aiSessionId = id; });
@@ -84,6 +88,35 @@ describe('WispMemoryPage', () => {
       if (url.startsWith('/wisp/memory?scope=mine')) return response({ blocks: [block()] });
       return response({ blocks: [] });
     });
+  });
+
+  it('says Wisp is not available, and asks nothing, when the server has Wisp off (#13579)', async () => {
+    mocks.wispState = 'off';
+    render(<WispMemoryPage />);
+    expect(await screen.findByTestId('wisp-memory-unavailable')).toBeTruthy();
+    expect(screen.getByText('nav.wispLockedServer')).toBeTruthy();
+    expect(screen.queryByTestId('wisp-memory-error')).toBeNull();
+    expect(mocks.fetchWithAuth).not.toHaveBeenCalled();
+  });
+
+  it('asks nothing until the availability answer arrives', () => {
+    mocks.wispState = 'loading';
+    render(<WispMemoryPage />);
+    expect(mocks.fetchWithAuth).not.toHaveBeenCalled();
+  });
+
+  it('reads as before when the availability answer failed (error)', async () => {
+    mocks.wispState = 'error';
+    render(<WispMemoryPage />);
+    expect(await screen.findByText('reply-style')).toBeTruthy();
+    expect(screen.queryByTestId('wisp-memory-unavailable')).toBeNull();
+  });
+
+  it('still shows the load error when Wisp is on and the read fails (#13579)', async () => {
+    mocks.fetchWithAuth.mockImplementation(async () => response({}, 500));
+    render(<WispMemoryPage />);
+    expect(await screen.findByText('wispMemory.loadFailed')).toBeTruthy();
+    expect(screen.queryByTestId('wisp-memory-unavailable')).toBeNull();
   });
 
   it('renders My memory rows and shows content as inert pretty JSON', async () => {
@@ -125,6 +158,37 @@ describe('WispMemoryPage', () => {
     expect(screen.queryByTestId(`wisp-memory-retract-${BLOCK_ID}`)).toBeNull();
     expect(screen.queryByTestId('wisp-memory-confirm-b2')).toBeNull();
     expect(screen.getByTestId('wisp-memory-retract-b2')).toBeTruthy();
+  });
+
+  it('#11630: an expired standing instruction is still listed, marked expired; a live one is not', async () => {
+    mocks.fetchWithAuth.mockImplementation(async () =>
+      response({ blocks: [
+        block({ id: 'lapsed', subjectKey: 'old', content: { text: 'old rule' }, blockType: 'standing_instruction', status: 'confirmed', expired: true }),
+        block({ id: 'live', subjectKey: 'new', content: { text: 'new rule' }, blockType: 'standing_instruction', status: 'confirmed', expired: false }),
+      ] }),
+    );
+    render(<WispMemoryPage />);
+    await screen.findByText('old rule');
+    expect(screen.getByTestId('wisp-memory-expired-lapsed').textContent).toBe('wispMemory.expired');
+    expect(screen.queryByTestId('wisp-memory-expired-live')).toBeNull();
+  });
+
+  it('#11612: a standing instruction shows its text, not the raw subject key; the key stays behind details', async () => {
+    const RAW = 'device:11111111-1111-4111-8111-111111111111:reboot:0123456789abcdef';
+    mocks.fetchWithAuth.mockImplementation(async () =>
+      response({ blocks: [
+        block({ id: 'si', subjectKey: RAW, blockType: 'standing_instruction', content: { text: "Don't reboot PC-01" } }),
+        block({ id: 'si2', subjectKey: RAW + 'x', blockType: 'standing_instruction', content: {} }),
+      ] }),
+    );
+    render(<WispMemoryPage />);
+    expect(await screen.findByText("Don't reboot PC-01")).toBeTruthy();
+    expect(screen.getByTestId('wisp-memory-row-si2').textContent).toContain('wispMemory.subjectFallback');
+    expect(screen.getByTestId('wisp-memory-row-si').textContent).not.toContain('device:');
+    expect(screen.getByTestId('wisp-memory-row-si2').textContent).not.toContain('device:');
+    expect(screen.queryByTestId('wisp-memory-key-si')).toBeNull();
+    fireEvent.click(screen.getByTestId('wisp-memory-toggle-si'));
+    expect(screen.getByTestId('wisp-memory-key-si').textContent).toBe(RAW);
   });
 
   it('401 on load navigates to /login', async () => {

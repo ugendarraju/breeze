@@ -184,6 +184,33 @@ it('/trust/<p>/<o> is public-cacheable only for a loaded 200; 404s, degraded she
   } finally { vi.unstubAllGlobals(); }
 });
 
+it('W6: /request-access/verify and /accept-invite are served with no-referrer, no-store and noindex headers', async () => {
+  const fetchMock = vi.fn(); vi.stubGlobal('fetch', fetchMock);
+  try {
+    for (const path of ['/request-access/verify', '/accept-invite']) {
+      const out = await run(contextFor(path, { signedIn: false }));
+      expect(out.status, path).toBe(200);
+      expect(out.headers.get('Referrer-Policy'), path).toBe('no-referrer');
+      expect(out.headers.get('Cache-Control'), path).toBe('no-store');
+      expect(out.headers.get('X-Robots-Tag'), path).toBe('noindex, nofollow, noarchive');
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it('W6: /request-access is public and redirects a signed-in user to their landing', async () => {
+  const anon = await run(contextFor('/request-access', { signedIn: false }));
+  expect(anon.status).toBe(200);
+  expect(anon.headers.get('Location')).toBeNull();
+
+  vi.stubGlobal('fetch', activeAccountFetch());
+  try {
+    const signedIn = await run(contextFor('/request-access', { signedIn: true }));
+    expect(signedIn.status).toBe(302);
+    expect(signedIn.headers.get('Location')).toBe(withBase('/quotes'));
+  } finally { vi.unstubAllGlobals(); }
+});
+
 it('W2: /trust/access/* token pages are never cached, never indexed and send no referrer, even on a loaded 200', async () => {
   const fetchMock = vi.fn(); vi.stubGlobal('fetch', fetchMock);
   try {
@@ -296,3 +323,80 @@ it('entra-setup renders per status and is reachable signed out', async () => {
   } finally { vi.unstubAllGlobals(); }
 });
 
+
+// The portal's server-side API calls come from the portal container, so the
+// API cannot see the browser's address on its own. The portal relays the peer
+// it saw and that request's client-address headers under its own names; the
+// API decides whether to believe them.
+describe('portal middleware — server-side API calls carry the end client', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function contextWithClient(
+    path: string,
+    { clientAddress, headers = {}, signedIn = true }: { clientAddress?: string; headers?: Record<string, string>; signedIn?: boolean }
+  ) {
+    const base = contextFor(path, { signedIn });
+    const request = new Request(base.url, {
+      headers: { host: 'portal.example', ...(signedIn ? { cookie: SESSION_COOKIE } : {}), ...headers }
+    });
+    return { ...base, request, clientAddress, cookies: { delete: vi.fn() } };
+  }
+
+  function outgoingHeaders(fetchMock: ReturnType<typeof vi.fn>, call = 0): Headers {
+    const init = fetchMock.mock.calls[call]?.[1] as RequestInit | undefined;
+    return new Headers(init?.headers);
+  }
+
+  it('relays the peer it saw and the forwarded client address on its API calls', async () => {
+    const fetchMock = activeAccountFetch();
+    vi.stubGlobal('fetch', fetchMock);
+    const context = contextWithClient('/dashboard', {
+      clientAddress: '172.30.0.11',
+      headers: { 'x-forwarded-for': '203.0.113.7' }
+    });
+
+    await onRequest(context as never, next);
+
+    const headers = outgoingHeaders(fetchMock);
+    expect(headers.get('x-breeze-ssr-peer')).toBe('172.30.0.11');
+    expect(headers.get('x-breeze-ssr-x-forwarded-for')).toBe('203.0.113.7');
+    // Never as the standard header: the API would treat the call as proxied.
+    expect(headers.has('x-forwarded-for')).toBe(false);
+  });
+
+  it('never passes on a relay header the browser sent itself', async () => {
+    const fetchMock = activeAccountFetch();
+    vi.stubGlobal('fetch', fetchMock);
+    const context = contextWithClient('/dashboard', {
+      headers: { 'x-breeze-ssr-peer': '192.0.2.99', 'x-breeze-ssr-x-forwarded-for': '192.0.2.98' }
+    });
+
+    await onRequest(context as never, next);
+
+    const headers = outgoingHeaders(fetchMock);
+    expect(headers.has('x-breeze-ssr-peer')).toBe(false);
+    expect(headers.has('x-breeze-ssr-x-forwarded-for')).toBe(false);
+  });
+
+  it('sends an unverified session cookie to /login after the first refusal instead of rendering the page', async () => {
+    const fetchMock = vi.fn(async (url: string | URL) =>
+      String(url).includes('/portal/branding/')
+        ? new Response(JSON.stringify({ error: 'Not found' }), { status: 404 })
+        : new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const context = contextWithClient('/dashboard', { clientAddress: '172.30.0.11' });
+    const pageRender = vi.fn(next);
+
+    const response = await onRequest(context as never, pageRender);
+
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(302);
+    expect((response as Response).headers.get('Location')).toBe(withBase('/login?next=%2Fdashboard'));
+    expect(context.cookies.delete).toHaveBeenCalledWith('breeze_portal_session', { path: '/' });
+    expect(pageRender).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls.length).toBeLessThanOrEqual(2);
+  });
+});

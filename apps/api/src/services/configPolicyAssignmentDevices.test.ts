@@ -242,7 +242,20 @@ describe('resolveAssignmentDevices — device_group', () => {
 
     expect(result.deviceIds).toEqual(['dev-legit']);
     expect(result.refusedGroups).toEqual(refused);
-    expect(mockAuditRefusedExecutionGroups).toHaveBeenCalledWith('org-y', AUDIT, refused);
+    expect(mockAuditRefusedExecutionGroups).toHaveBeenCalledWith('org-y', AUDIT, refused, { partnerId: null });
+  });
+
+  it('attributes the refusal audit of a partner-wide policy to its partner (#13521)', async () => {
+    const refused = [{ id: 'group-x', refusedFields: ['hostname'] }];
+    mockResolveExecutionSafeGroupIds.mockResolvedValueOnce({ allowedGroupIds: [], refusedGroups: refused });
+
+    await resolveAssignmentDevices(
+      assignment('device_group', 'group-x'),
+      { policyOrgId: null, policyPartnerId: 'partner-p' },
+      { refusedGroups: 'exclude', auditAction: AUDIT },
+    );
+
+    expect(mockAuditRefusedExecutionGroups).toHaveBeenCalledWith(null, AUDIT, refused, { partnerId: 'partner-p' });
   });
 
   it('with refusedGroups "exclude", returns [] and the refused groups without querying membership', async () => {
@@ -257,7 +270,54 @@ describe('resolveAssignmentDevices — device_group', () => {
 
     expect(result).toEqual({ deviceIds: [], refusedGroups: refused });
     expect(db.select).not.toHaveBeenCalled();
-    expect(mockAuditRefusedExecutionGroups).toHaveBeenCalledWith('org-y', 'update_ring.refused', refused);
+    expect(mockAuditRefusedExecutionGroups).toHaveBeenCalledWith('org-y', 'update_ring.refused', refused, { partnerId: null });
+  });
+});
+
+// A read (policy reach, #12465 D11) expands assignments to count devices; it
+// must never write audit rows. auditAction null is that switch.
+describe('resolveAssignmentDevices — auditAction', () => {
+  const refused = [{ id: 'group-x', refusedFields: ['hostname'] }];
+
+  it('resolve with auditAction null uses no verdict, so it does not judge the group or audit', async () => {
+    mockChain([{ id: 'dev-legit' }]);
+
+    const result = await resolveAssignmentDevices(
+      assignment('device_group', 'group-x'),
+      { policyOrgId: 'org-y', policyPartnerId: null },
+      { refusedGroups: 'resolve', auditAction: null },
+    );
+
+    expect(result).toEqual({ deviceIds: ['dev-legit'], refusedGroups: [] });
+    expect(mockResolveExecutionSafeGroupIds).not.toHaveBeenCalled();
+    expect(mockAuditRefusedExecutionGroups).not.toHaveBeenCalled();
+  });
+
+  it('auditAction null skips the refused-group audit (exclude)', async () => {
+    mockResolveExecutionSafeGroupIds.mockResolvedValueOnce({ allowedGroupIds: [], refusedGroups: refused });
+
+    const result = await resolveAssignmentDevices(
+      assignment('device_group', 'group-x'),
+      { policyOrgId: 'org-y', policyPartnerId: null },
+      { refusedGroups: 'exclude', auditAction: null },
+    );
+
+    expect(result).toEqual({ deviceIds: [], refusedGroups: refused });
+    expect(mockAuditRefusedExecutionGroups).not.toHaveBeenCalled();
+  });
+
+  it('a string auditAction still audits', async () => {
+    mockResolveExecutionSafeGroupIds.mockResolvedValueOnce({ allowedGroupIds: [], refusedGroups: refused });
+    mockChain([{ id: 'dev-legit' }]);
+
+    await resolveAssignmentDevices(
+      assignment('device_group', 'group-x'),
+      { policyOrgId: 'org-y', policyPartnerId: null },
+      resolveOpts,
+    );
+
+    expect(mockAuditRefusedExecutionGroups).toHaveBeenCalledTimes(1);
+    expect(mockAuditRefusedExecutionGroups).toHaveBeenCalledWith('org-y', AUDIT, refused, { partnerId: null });
   });
 });
 

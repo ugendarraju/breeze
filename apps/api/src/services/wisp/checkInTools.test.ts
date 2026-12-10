@@ -44,6 +44,11 @@ vi.mock('./checkInTriggers', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./checkInTriggers')>()),
   loadTriggerSubject,
 }));
+const { runCheckInBlocker } = vi.hoisted(() => ({ runCheckInBlocker: vi.fn() }));
+vi.mock('./checkInRunReadiness', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./checkInRunReadiness')>()),
+  runCheckInBlocker,
+}));
 vi.mock('./grantAuthority', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./grantAuthority')>()),
   resolveGrantCeiling,
@@ -92,6 +97,7 @@ const THREE = ['cancel_check_in', 'list_check_ins', 'schedule_check_in'];
 const INSTRUCTION = 'Verify no msiexec processes remain on device WS-01; if clear, rerun the memory report.';
 
 const ceiling: GrantCeiling = {
+  assessmentAutonomy: { pinned: null, live: 'ask' },
   grantId: GRANT,
   revisionId: REVISION,
   partnerId: PARTNER,
@@ -165,6 +171,7 @@ function fencedBody(out: string, source = 'wisp_check_ins'): string {
 beforeEach(() => {
   vi.clearAllMocks();
   resolveGrantCeiling.mockResolvedValue(ceiling);
+  runCheckInBlocker.mockResolvedValue(null);
   svc.threadForGrant.mockResolvedValue({ id: THREAD, partnerId: PARTNER });
   svc.createCheckIn.mockImplementation(async (_c: GrantCeiling, input: { dueAt: Date }) => row({ dueAt: input.dueAt }));
 });
@@ -207,8 +214,8 @@ describe('wisp check-in tools — registry', () => {
     }
     expect(TOOL_RATE_LIMITS.schedule_check_in).toEqual({ limit: 10, windowSeconds: 600 });
     expect(TOOL_RATE_LIMITS.cancel_check_in).toEqual({ limit: 20, windowSeconds: 300 });
-    // W07: a notify check-in adds a row; a run check-in keeps its card.
-    expect(WISP_SELF_STATE_TOOLS.get('schedule_check_in')).toBe('notify_check_in');
+    // Both modes skip the card: notify adds a row, run spends only inside the grant budget.
+    expect(WISP_SELF_STATE_TOOLS.get('schedule_check_in')).toBe('own_check_in');
     expect(WISP_SELF_STATE_TOOLS.get('cancel_check_in')).toBe('own_thread');
     expect(WISP_SELF_STATE_TOOLS.has('list_check_ins')).toBe(false);
   });
@@ -245,7 +252,7 @@ describe('wisp check-in tools — registry', () => {
     expect(WISP_CHECK_IN_TOOL_SCHEMAS.list_check_ins).toBe(listCheckInsInputSchema);
     expect(WISP_CHECK_IN_TOOL_SCHEMAS.cancel_check_in).toBe(cancelCheckInSchema);
     const schema = tools.get('schedule_check_in')!.definition.input_schema as { properties: Record<string, { description?: string }>; required?: string[] };
-    expect(Object.keys(schema.properties).sort()).toEqual(['at', 'delayMinutes', 'instruction', 'mode', 'subject', 'trigger']);
+    expect(Object.keys(schema.properties).sort()).toEqual(['at', 'delayMinutes', 'instruction', 'label', 'mode', 'subject', 'trigger']);
     expect(schema.required).toEqual(['instruction']);
     // A-W03: a parameter description is capped at 160 chars.
     for (const t of tools.values()) {
@@ -284,6 +291,7 @@ describe('wisp check-in tools — handlers', () => {
       sessionId: SESSION,
       dueAt: expect.any(Date),
       instruction: INSTRUCTION,
+      label: null,
       orgId: ORG,
       context: null,
       trigger: null,
@@ -305,6 +313,17 @@ describe('wisp check-in tools — handlers', () => {
     expect(input.sessionId).toBeNull();
   });
 
+  it('#11675: schedule_check_in passes the technician label to the service next to the instruction', async () => {
+    await run('schedule_check_in', { delayMinutes: 10, instruction: INSTRUCTION, label: '  FS01 disk space re-check  ' });
+    const input = svc.createCheckIn.mock.calls[0]![1] as { instruction: string; label: string | null };
+    expect(input.label).toBe('FS01 disk space re-check');
+    expect(input.instruction).toBe(INSTRUCTION);
+    svc.createCheckIn.mockClear();
+    expect((await json(run('schedule_check_in', { delayMinutes: 10, instruction: INSTRUCTION, label: 'x'.repeat(121) }))).error).toBe('invalid_input');
+    expect((await json(run('schedule_check_in', { delayMinutes: 10, instruction: INSTRUCTION, label: '   ' }))).error).toBe('invalid_input');
+    expect(svc.createCheckIn).not.toHaveBeenCalled();
+  });
+
   it('schedule_check_in strips unknown keys before the service sees them (a model-supplied grant, thread or org is ignored)', async () => {
     await run('schedule_check_in', {
       delayMinutes: 5, instruction: INSTRUCTION, grantId: '00000000-0000-4000-8000-0000000000ff', threadId: '00000000-0000-4000-8000-0000000000fe', orgId: ORG2,
@@ -312,7 +331,7 @@ describe('wisp check-in tools — handlers', () => {
     const input = svc.createCheckIn.mock.calls[0]![1] as Record<string, unknown>;
     expect(input.threadId).toBe(THREAD);
     expect(input.orgId).toBe(ORG);
-    expect(Object.keys(input).sort()).toEqual(['context', 'dueAt', 'instruction', 'orgId', 'sessionId', 'threadId', 'trigger']);
+    expect(Object.keys(input).sort()).toEqual(['context', 'dueAt', 'instruction', 'label', 'orgId', 'sessionId', 'threadId', 'trigger']);
     expect(svc.threadForGrant).toHaveBeenCalledWith(GRANT);
   });
 
@@ -506,6 +525,7 @@ describe('wisp check-in tools — handlers', () => {
         sessionId: SESSION,
         dueAt: expect.any(Date),
         instruction: INSTRUCTION,
+        label: null,
         orgId: ORG2,
         context: null,
         trigger: { kind: 'device_online', subjectId: DEVICE },
@@ -640,6 +660,18 @@ describe('wisp check-in tools — handlers', () => {
       expect(svc.createCheckIn).not.toHaveBeenCalled();
     });
 
+    it('no Triage agent can run it → run_agent_unavailable naming the cause, nothing created; notify still schedules', async () => {
+      runCheckInBlocker.mockResolvedValueOnce('no_effective_agent');
+      const out = await json(run('schedule_check_in', { delayMinutes: 10, instruction: INSTRUCTION, mode: 'run' }));
+      expect(out).toMatchObject({ error: 'run_agent_unavailable', reason: 'no_effective_agent' });
+      expect(out.message).toContain('Triage agent');
+      expect(runCheckInBlocker).toHaveBeenCalledWith(ORG);
+      expect(svc.createCheckIn).not.toHaveBeenCalled();
+      runCheckInBlocker.mockResolvedValue('no_effective_agent');
+      await run('schedule_check_in', { delayMinutes: 10, instruction: INSTRUCTION, mode: 'notify' });
+      expect(svc.createCheckIn).toHaveBeenCalledTimes(1);
+    });
+
     it('an unknown mode is invalid input', async () => {
       expect((await json(run('schedule_check_in', { delayMinutes: 10, instruction: INSTRUCTION, mode: 'auto' }))).error).toBe('invalid_input');
       expect(svc.createCheckIn).not.toHaveBeenCalled();
@@ -669,10 +701,10 @@ describe('wisp check-in tools — handlers', () => {
     });
   });
 
-  it('cancel_check_in: cancelCheckIn(grant, id); unknown or no longer cancellable → check_in_not_found', async () => {
+  it('cancel_check_in: cancelCheckIn(grant, id, "wisp"); unknown or no longer cancellable → check_in_not_found', async () => {
     svc.cancelCheckIn.mockResolvedValueOnce(row({ status: 'cancelled', cancelledAt: new Date() }));
     expect(await run('cancel_check_in', { checkInId: CHECK_IN })).toBe(`Check-in ${CHECK_IN} cancelled.`);
-    expect(svc.cancelCheckIn).toHaveBeenLastCalledWith(GRANT, CHECK_IN);
+    expect(svc.cancelCheckIn).toHaveBeenLastCalledWith(GRANT, CHECK_IN, 'wisp');
 
     svc.cancelCheckIn.mockResolvedValueOnce(null);
     expect(await json(run('cancel_check_in', { checkInId: CHECK_IN_2 }))).toEqual({ error: 'check_in_not_found' });

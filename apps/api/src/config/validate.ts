@@ -1,14 +1,18 @@
 import { isIP } from 'net';
 import { parseCimdAllowedHosts } from '../oauth/cimdHosts';
-import { MAX_BOOTSTRAP_TOKEN_TTL_MINUTES, OEM_LANES } from '@breeze/shared';
+import { MAX_BOOTSTRAP_TOKEN_TTL_MINUTES, OEM_LANES, parsePreviewFeatures } from '@breeze/shared';
 import { parseUnattendedPrincipals } from '../services/mcpUnattendedPrincipals';
+import { parseSharedCallbackCutoff } from '../services/ssoCallbackAddress';
+import { knownVendorPairs, VENDOR_CANARY_MAX_PARTNERS } from '../services/vendorCanary';
 import { TICKET_IMPORT_LIMIT_ENV_VARS } from '../services/ticketImport/importLimits';
 import { z } from 'zod';
 import { validateM365CustomerGraphReadRuntimeConfigAtBoot } from '../services/m365ControlPlane/runtimeConfig';
 import { validateM365CustomerGraphActionsRuntimeConfigAtBoot } from '../services/m365ControlPlane/writeActionRuntimeConfig';
 import { validateM365CommunicationsRuntimeConfigAtBoot } from '../services/m365ControlPlane/commsRuntimeConfig';
 import { getPortalEntraConfig } from './portalEntra';
+import { getPortalGoogleConfig } from './portalGoogle';
 import { warnOnTrustedProxyCidrMismatch } from './proxyTrustBootCheck';
+import { parseEmailReplyTo } from '../services/emailReplyTo';
 import {
   OFFICIAL_RELEASE_REPOSITORY,
   RELEASE_SOURCE_REPOSITORY_SHAPE,
@@ -17,6 +21,12 @@ import {
 import { EVENT_SUBSCRIBER_IDS, isSubscriberId } from '../services/eventSubscriberIds';
 import { parsePlayIntegrityServiceAccount } from '../services/attestation/playIntegrity';
 import { parseTunnelOriginConfig } from './tunnelOrigin';
+import {
+  TUNNEL_REWRITE_MAX_BYTES_DEFAULT,
+  TUNNEL_REWRITE_MAX_BYTES_MAX,
+  TUNNEL_REWRITE_MAX_BYTES_MIN,
+  TUNNEL_REWRITE_OVERSIZE_MODES,
+} from './tunnelRewriteLimits';
 import { isPrivateServiceRange, normalizeInternalApiHost } from '../services/requestTransport';
 import {
   canonicalCfAccessTeamDomain,
@@ -26,6 +36,8 @@ import {
   parseApproverAssuranceDefaultEnforceFrom,
   parseOAuthAuthEpochEnforceAfter,
 } from './env';
+
+const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * W06 (#7604): minimum MCP_LLM_API_KEY length. Mirrors MIN_GATEWAY_KEY_LENGTH
@@ -537,7 +549,7 @@ const envObjectSchema = z
     TURN_TLS_PORT: z
       .string()
       .optional()
-      .describe('Port for the advertised turns: URL. Defaults to 5349.'),
+      .describe('Port for the advertised turns: URL, and the TLS port the bundled coturn listens on. Defaults to 5349; use 443 for sites that allow only 80/443.'),
 
     BREEZE_APP_DB_PASSWORD: z
       .string()
@@ -564,6 +576,20 @@ const envObjectSchema = z
         { message: 'AUDIT_ADMIN_DATABASE_URL must be a valid postgres:// or postgresql:// URL' },
       )
       .describe('Optional dedicated connection for the breeze_audit_admin role (audit retention worker, issue #915). If unset, retention uses the legacy breeze_app + SET ROLE path.'),
+
+    // Optional. When set, the shared SSO callback address stops completing
+    // sign-ins from this moment on, for providers that have not switched to
+    // their own address (services/ssoCallbackAddress.ts). Unset = never.
+    SSO_SHARED_CALLBACK_CUTOFF: z
+      .string()
+      .optional()
+      .refine(
+        (v) => !v || !v.trim() || parseSharedCallbackCutoff(v) !== null,
+        {
+          message:
+            'SSO_SHARED_CALLBACK_CUTOFF must be an ISO 8601 date (YYYY-MM-DD, read as 00:00 UTC) or a date-time with a time zone',
+        },
+      ),
 
     JWT_SECRET: z
       .string({ error: 'JWT_SECRET is required' })
@@ -611,6 +637,16 @@ const envObjectSchema = z
     // Validated in the superRefine below (shape + registrable-domain separation).
     TUNNEL_ORIGIN_TEMPLATE: z.string().optional(),
     TUNNEL_FRAME_ANCESTOR: z.string().optional(),
+    // Network Proxy rewrite size bound (routes/tunnelHttpRewriteBody.ts).
+    // Checked in the boot warnings below; a bad value falls back, never fails boot.
+    TUNNEL_REWRITE_MAX_BYTES: z
+      .string()
+      .optional()
+      .describe('Largest decoded device HTML/CSS body the Network Proxy rewrites, in bytes. Default 2097152 (2 MiB), between 65536 and 33554432.'),
+    TUNNEL_REWRITE_OVERSIZE: z
+      .string()
+      .optional()
+      .describe('What happens to a larger body: passthrough (default; sent unrewritten) or refuse (502).'),
     // Read by the tunnel-origin validator to derive the frame ancestor and to
     // compare registrable domains; used unvalidated elsewhere.
     PUBLIC_APP_URL: z.string().optional(),
@@ -649,6 +685,21 @@ const envObjectSchema = z
     // the default on anything but a plain positive integer. Declared so
     // collectWarnings() reports such a value once at boot; not boot-refused,
     // like the other knobs of its family.
+    // Portal registration W8 (#11385, plan D7): read per run through
+    // retentionEnforceFromEnv (services/portalDirectory/mode.ts), where any
+    // value but true/1/false/0 runs report-only. Declared so collectWarnings()
+    // reports such a value once at boot; never boot-refused (it fails safe).
+    PORTAL_DIRECTORY_DEPROVISION_ENFORCE: z
+      .string()
+      .optional()
+      .describe('Set to true to let directory deprovisioning disable customer-portal sign-ins; unset = report only.'),
+    // Retention jobs that ENFORCE by default (retentionEnforceFromEnv with a
+    // true code default): operational telemetry only. Declared so
+    // collectWarnings() can tell the operator at boot what an unset flag does.
+    AGENT_HEALTH_OBSERVATION_RETENTION_ENFORCE: z.string().optional(),
+    SOFTWARE_INVENTORY_OBSERVATION_RETENTION_ENFORCE: z.string().optional(),
+    FILESYSTEM_SNAPSHOT_RETENTION_ENFORCE: z.string().optional(),
+    USER_NOTIFICATION_READ_RETENTION_ENFORCE: z.string().optional(),
     TICKET_IMPORT_MAX_BYTES_PER_HOUR: z
       .string()
       .optional()
@@ -693,6 +744,14 @@ const envObjectSchema = z
       .string()
       .optional()
       .describe('Converted content of one imported ticket in bytes. Default 268435456 (256 MiB), between 1 MiB and 2 GiB.'),
+    TICKET_IMPORT_MAX_TICKET_ARTICLES: z
+      .string()
+      .optional()
+      .describe('Articles one imported ticket may have when read from the source. Default 10000, between 1 and 1000000.'),
+    TICKET_IMPORT_MAX_TICKET_READ_BYTES: z
+      .string()
+      .optional()
+      .describe('Article bytes one imported ticket may hold while it is read from the source. Default 268435456 (256 MiB), between 1 MiB and 2 GiB.'),
     MFA_RECOVERY_CODE_PEPPER: z.string().optional(),
     BREEZE_BOOTSTRAP_ADMIN_EMAIL: z.string().optional(),
     BREEZE_BOOTSTRAP_ADMIN_PASSWORD: z.string().optional(),
@@ -736,6 +795,9 @@ const envObjectSchema = z
     BREEZE_RELEASE_ARTIFACT_MANIFEST_PUBLIC_KEYS: z.string().optional(),
     IS_HOSTED: z.string().optional(),
     AGENT_BACKUP_SERVER_URL: z.string().optional(),
+    // API-side directory for local backup destinations (self-hosted only;
+    // refused on a hosted deployment, see superRefine). '' = unset.
+    BACKUP_LOCAL_ROOT: z.string().optional(),
 
     // Platform date from which partners without an explicit approval-security
     // enforcement choice require an approver device for high/critical
@@ -848,10 +910,16 @@ const envObjectSchema = z
     // at runtime by toolSourcesEnabled() in env.ts. Validated here for
     // boolean format only, same class as AGENT_AUTO_PROMOTE above.
     TOOL_SOURCES_ENABLED: z.string().optional(),
+    // billing#51: restrict a partner on a billing fraud flag. Read at runtime
+    // by billingFraudFlagsEnabled() in env.ts; boolean format only here.
+    PARTNER_TRUST_FRAUD_FLAGS_ENABLED: z.string().optional(),
 
     // Tool Catalog W3 (#5218). Platform kill switch for Flows, read at runtime
     // by flowsEnabled() in env.ts. Boolean-format validation only.
     FLOWS_ENABLED: z.string().optional(),
+    // Unsupported preview of hidden features; never refuses boot (collectWarnings reports it).
+    BREEZE_PREVIEW_FEATURES: z.string().optional(),
+    LEARNED_NETWORKS_INGEST_ENABLED: z.string().optional(),
     // Tool catalog W04 (#5219): approval window of a parked Tier-3 flow step,
     // in hours (flowApprovalTtlHours() in env.ts). Integer 1..168 when set.
     FLOW_APPROVAL_TTL_HOURS: z.string().optional(),
@@ -883,12 +951,27 @@ const envObjectSchema = z
     // read at runtime by wispEnabled() in env.ts. Boolean format + the
     // production IS_HOSTED coupling are checked in the superRefines below.
     BREEZE_WISP_ENABLED: z.string().optional(),
+    // Wisp evidence (#12956 W03a), read at runtime by wispEvidenceEnabled() in
+    // env.ts, which also needs wispEnabled(). Boolean format checked below.
+    BREEZE_WISP_EVIDENCE_ENABLED: z.string().optional(),
+    // Wisp acting (#12956 W03b), read at runtime by wispAssessmentActEnabled()
+    // and wispActOrgIds() in env.ts. Boolean / UUID-list format checked below.
+    BREEZE_WISP_ASSESSMENT_ACT_ENABLED: z.string().optional(),
+    BREEZE_WISP_ACT_ORG_IDS: z.string().optional(),
     // Vendor updates (#11065): all dark by default. Read at runtime by
     // services/oemUpdates/flags.ts; checked in the superRefine below.
     BREEZE_OEM_UPDATES_ENABLED: z.string().optional(),
+    // Browser remote desktop rollout flag (#9557), default off. Read at runtime
+    // by browserDesktopEnabled() in env.ts; boolean format checked below.
+    BREEZE_BROWSER_DESKTOP_ENABLED: z.string().optional(),
     BREEZE_OEM_UPDATES_PARTNER_ALLOWLIST: z.string().optional(),
     BREEZE_OEM_UPDATES_DISABLED_LANES: z.string().optional(),
     BREEZE_OEM_UPDATES_LAB_DEVICE_IDS: z.string().optional(),
+    // Vendor canary (#11065 observe-first, services/vendorCanary.ts): who may run
+    // best-guess vendor code, and a per feature:vendor kill switch. Unlike the lab
+    // device list this IS allowed in production; that is its purpose.
+    BREEZE_VENDOR_CANARY_PARTNER_IDS: z.string().optional(),
+    BREEZE_VENDOR_CANARY_DISABLED: z.string().optional(),
     // 'vercel' | 'fake'. Resolved at runtime by resolveSandboxBackendName()
     // (services/workspace/sandboxBackend.ts), which refuses an unset value in
     // production; the superRefine below additionally refuses 'fake' there.
@@ -1077,6 +1160,25 @@ const envObjectSchema = z
     PORTAL_ENTRA_CLIENT_SECRET: z.string().optional(),
     PORTAL_ENTRA_CALLBACK_BASE_URL: z.string().optional(),
 
+    // Customer portal "Sign in with Google" (portal registration W7). The
+    // portal's own Google OAuth client; off unless BOTH the id and the secret
+    // are set. Parsed at call time by config/portalGoogle.ts; validated at boot
+    // below, like the Entra app.
+    PORTAL_GOOGLE_CLIENT_ID: z.string().optional(),
+    PORTAL_GOOGLE_CLIENT_SECRET: z.string().optional(),
+    PORTAL_GOOGLE_CALLBACK_BASE_URL: z.string().optional(),
+
+    // Customer-portal self-registration kill switch (portal registration W6,
+    // plan D2). Unset/empty, true or 1 → on; false or 0 → off. Read at call
+    // time by config/portalSelfRegistration.ts (same accepted values); any
+    // other value fails boot here.
+    PORTAL_SELF_REGISTRATION_ENABLED: z
+      .string()
+      .optional()
+      .refine((v) => v === undefined || /^\s*(true|false|1|0)?\s*$/i.test(v), {
+        message: 'PORTAL_SELF_REGISTRATION_ENABLED must be one of true, 1, false or 0',
+      }),
+
     // S3 / object storage — required when S3_BUCKET is set.
     S3_BUCKET: z.string().optional(),
     S3_ACCESS_KEY: z.string().optional(),
@@ -1088,6 +1190,14 @@ const envObjectSchema = z
     SMTP_HOST: z.string().optional(),
     MAILGUN_API_KEY: z.string().optional(),
     MAILGUN_DOMAIN: z.string().optional(),
+    // #3363: read by the mail service through services/emailReplyTo.ts, which
+    // ignores a malformed value. Declared so collectWarnings() reports such a
+    // value once at boot; never boot-refused (a reply address is not worth
+    // stopping password-reset mail over).
+    EMAIL_REPLY_TO: z
+      .string()
+      .optional()
+      .describe('Reply-To for platform emails whose sender sets none. One plain address; unset sends no Reply-To.'),
 
     // -- Partner sending domains (spec 2026-09-17) ---------------------------
     // ALL optional, and none is ever required by an upgrade. Declared as plain
@@ -1210,8 +1320,30 @@ const envObjectSchema = z
     // boot-refuses instead of silently staying on.
     HEARTBEAT_RETAIN_STATE_ENABLED: z.enum(['true', 'false']).default('true'),
     AGENT_ECH_ENABLED: z.enum(['true', 'false']).default('true'),
+    // #8318 T1 — agent TPM EK attestation (routes/agents/heartbeatSettingsDecision.ts
+    // tpmAttestationEnabled). Default OFF until reinstall reattach (wave T2)
+    // needs it; pushed as configUpdate.tpm_attestation_enabled. Strict enum
+    // so a typo boot-refuses.
+    TPM_ATTESTATION_ENABLED: z.enum(['true', 'false']).default('false'),
+    // #13240 W04 — Breeze Assist per-person credentials and Assist requests
+    // (services/assistRollout.ts). Rollout tools, not settings: off by default,
+    // canary for the listed partners, on for all. Blank reads as off (compose
+    // passes ''); a typo boot-refuses instead of silently staying off.
+    ASSIST_IDENTITY_ROLLOUT: z.preprocess(
+      (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+      z.enum(['off', 'canary', 'on']).default('off'),
+    ),
+    ASSIST_IDENTITY_PARTNER_IDS: z.string().refine(value => !value.trim() || value.split(',').every(id => z.string().uuid().safeParse(id.trim()).success), 'Expected comma-separated partner UUIDs').optional(),
+    ASSIST_REQUESTS_ROLLOUT: z.preprocess(
+      (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+      z.enum(['off', 'canary', 'on']).default('off'),
+    ),
+    ASSIST_REQUESTS_PARTNER_IDS: z.string().refine(value => !value.trim() || value.split(',').every(id => z.string().uuid().safeParse(id.trim()).success), 'Expected comma-separated partner UUIDs').optional(),
     NETWORK_ISOLATION_ENABLED: z.enum(['true', 'false']).default('false'),
     NETWORK_ISOLATION_ENABLED_PARTNER_IDS: z.string().refine(value => !value.trim() || value.split(',').every(id => z.string().uuid().safeParse(id.trim()).success), 'Expected comma-separated partner UUIDs').optional(),
+    // Signed offline release token key (#10102): base64 of a 32-byte Ed25519 seed, used for nothing
+    // else. Unset = no episode carries a token key. The message never echoes it.
+    NETWORK_ISOLATION_TOKEN_SIGNING_KEY: z.string().refine(value => !value.trim() || (/^[A-Za-z0-9+/]{43}=$/.test(value.trim()) && Buffer.from(value.trim(), 'base64').length === 32), 'Expected base64 of a 32-byte Ed25519 seed').optional(),
 
     // Phase 2 of per-partner LLM BYOK (#3922), Task 3.1 — gates catalog-mode
     // routing (partner_ai_connections.catalog_entry_id). Off by default so a
@@ -1329,6 +1461,21 @@ const envSchema = envObjectSchema
             'AGENT_BACKUP_SERVER_URL must be a valid https:// URL (http:// allowed only for localhost)',
         });
       }
+    }
+
+    // API-side local backup storage reads operator-provisioned directories on
+    // the API and worker servers. A hosted deployment does not offer it, so a
+    // value there is a configuration mistake and refuses to boot.
+    const backupLocalRoot = (data.BACKUP_LOCAL_ROOT ?? '').trim();
+    const hostedForLocalBackup = ['true', '1', 'yes', 'on'].includes((data.IS_HOSTED ?? '').trim().toLowerCase());
+    if (backupLocalRoot && hostedForLocalBackup) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['BACKUP_LOCAL_ROOT'],
+        message:
+          'BACKUP_LOCAL_ROOT is not supported on a hosted deployment (IS_HOSTED=true). '
+          + 'API-side local backup storage is a self-hosted feature; unset BACKUP_LOCAL_ROOT.',
+      });
     }
 
     // --- JWT signing keyring (zero-downtime rotation) ---
@@ -2453,6 +2600,19 @@ const envSchema = envObjectSchema
       });
     }
 
+    // PARTNER_TRUST_FRAUD_FLAGS_ENABLED (billing#51). A typo must fail boot
+    // rather than silently leave the consumer off. Mirrors
+    // billingFraudFlagsEnabled() in env.ts.
+    const fraudFlagsRaw = (data.PARTNER_TRUST_FRAUD_FLAGS_ENABLED ?? '').trim().toLowerCase();
+    if (fraudFlagsRaw && !boolValues.has(fraudFlagsRaw)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['PARTNER_TRUST_FRAUD_FLAGS_ENABLED'],
+        message:
+          'PARTNER_TRUST_FRAUD_FLAGS_ENABLED must be a boolean (true/false, 1/0, yes/no, on/off) when set. Defaults to false (billing fraud flags restrict no partner).',
+      });
+    }
+
     // TOOL_SOURCES_ENABLED (Task A7, tool-catalog W1). Same treatment as
     // BREEZE_AI_AGENTS_POLICY_DECIDE_ENABLED above: a typo must be caught at
     // boot rather than silently reading as off. Mirrors toolSourcesEnabled()
@@ -2476,6 +2636,18 @@ const envSchema = envObjectSchema
         path: ['FLOWS_ENABLED'],
         message:
           'FLOWS_ENABLED must be a boolean (true/false, 1/0, yes/no, on/off) when set. Defaults to true (set false to keep Flows off).',
+      });
+    }
+
+    // LEARNED_NETWORKS_INGEST_ENABLED: learned-network heartbeat ingest kill
+    // switch; a typo must fail boot rather than silently read as off.
+    const learnedIngestRaw = (data.LEARNED_NETWORKS_INGEST_ENABLED ?? '').trim().toLowerCase();
+    if (learnedIngestRaw && !boolValues.has(learnedIngestRaw)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['LEARNED_NETWORKS_INGEST_ENABLED'],
+        message:
+          'LEARNED_NETWORKS_INGEST_ENABLED must be a boolean (true/false, 1/0, yes/no, on/off) when set. Defaults to true (set false to stop learned-network ingest).',
       });
     }
 
@@ -2531,6 +2703,14 @@ const envSchema = envObjectSchema
         message: 'BREEZE_OEM_UPDATES_ENABLED must be a boolean (true/false, 1/0, yes/no, on/off) when set. Defaults to false.',
       });
     }
+    const browserDesktopFlag = (data.BREEZE_BROWSER_DESKTOP_ENABLED ?? '').trim().toLowerCase();
+    if (browserDesktopFlag && !boolValues.has(browserDesktopFlag)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['BREEZE_BROWSER_DESKTOP_ENABLED'],
+        message: 'BREEZE_BROWSER_DESKTOP_ENABLED must be a boolean (true/false, 1/0, yes/no, on/off) when set. Defaults to false.',
+      });
+    }
     if (isProduction && (data.BREEZE_OEM_UPDATES_LAB_DEVICE_IDS ?? '').trim()) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -2560,6 +2740,39 @@ const envSchema = envObjectSchema
       });
     }
 
+    // Vendor canary: empty is off for everyone, so a blank is harmless, but a value
+    // that is not a list of partner UUIDs, or names too many, refuses the boot.
+    const canaryRaw = (data.BREEZE_VENDOR_CANARY_PARTNER_IDS ?? '').trim();
+    if (canaryRaw) {
+      const ids = canaryRaw.split(',').map((id) => id.trim()).filter(Boolean);
+      const malformed = ids.filter((id) => !CANONICAL_UUID.test(id));
+      if (ids.length === 0 || malformed.length > 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['BREEZE_VENDOR_CANARY_PARTNER_IDS'],
+          message: 'BREEZE_VENDOR_CANARY_PARTNER_IDS must be comma-separated partner UUIDs. Leave it unset to keep every vendor canary off.',
+        });
+      } else if (ids.length > VENDOR_CANARY_MAX_PARTNERS) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['BREEZE_VENDOR_CANARY_PARTNER_IDS'],
+          message: `BREEZE_VENDOR_CANARY_PARTNER_IDS names ${ids.length} partners; at most ${VENDOR_CANARY_MAX_PARTNERS} are allowed.`,
+        });
+      }
+    }
+    const knownPairs = new Set(knownVendorPairs());
+    const unknownCanaryPairs = (data.BREEZE_VENDOR_CANARY_DISABLED ?? '')
+      .split(',')
+      .map((pair) => pair.trim().toLowerCase())
+      .filter((pair) => pair && !knownPairs.has(pair));
+    if (unknownCanaryPairs.length > 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['BREEZE_VENDOR_CANARY_DISABLED'],
+        message: `BREEZE_VENDOR_CANARY_DISABLED names unknown pairs: ${unknownCanaryPairs.join(', ')}. Known pairs: ${[...knownPairs].join(', ')}.`,
+      });
+    }
+
     const wispRaw = (data.BREEZE_WISP_ENABLED ?? '').trim().toLowerCase();
     if (wispRaw && !boolValues.has(wispRaw)) {
       ctx.addIssue({
@@ -2567,6 +2780,33 @@ const envSchema = envObjectSchema
         path: ['BREEZE_WISP_ENABLED'],
         message: 'BREEZE_WISP_ENABLED must be a boolean (true/false, 1/0, yes/no, on/off) when set. Defaults to false (Wisp is dark).',
       });
+    }
+    const wispEvidenceRaw = (data.BREEZE_WISP_EVIDENCE_ENABLED ?? '').trim().toLowerCase();
+    if (wispEvidenceRaw && !boolValues.has(wispEvidenceRaw)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['BREEZE_WISP_EVIDENCE_ENABLED'],
+        message: 'BREEZE_WISP_EVIDENCE_ENABLED must be a boolean (true/false, 1/0, yes/no, on/off) when set. Defaults to false.',
+      });
+    }
+    const wispActRaw = (data.BREEZE_WISP_ASSESSMENT_ACT_ENABLED ?? '').trim().toLowerCase();
+    if (wispActRaw && !boolValues.has(wispActRaw)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['BREEZE_WISP_ASSESSMENT_ACT_ENABLED'],
+        message: 'BREEZE_WISP_ASSESSMENT_ACT_ENABLED must be a boolean (true/false, 1/0, yes/no, on/off) when set. Defaults to false.',
+      });
+    }
+    const wispActOrgsRaw = (data.BREEZE_WISP_ACT_ORG_IDS ?? '').trim();
+    if (wispActOrgsRaw) {
+      const entries = wispActOrgsRaw.split(',').map((id) => id.trim()).filter(Boolean);
+      if (entries.length === 0 || entries.some((id) => !CANONICAL_UUID.test(id))) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['BREEZE_WISP_ACT_ORG_IDS'],
+          message: 'BREEZE_WISP_ACT_ORG_IDS must be a comma-separated list of organization UUIDs. Leave it empty to keep Wisp acting off for every organization.',
+        });
+      }
     }
     const blobBackendRaw = (data.ARTIFACT_BLOB_BACKEND ?? '').trim().toLowerCase();
     if (blobBackendRaw && blobBackendRaw !== 's3') {
@@ -2746,6 +2986,15 @@ const envSchema = envObjectSchema
     // shape as the M365 pairing rule above. 'all' (default) is unaffected: it
     // never takes the relay branch for a locally-connected agent.
     const breezeRoleRaw = (data.BREEZE_ROLE ?? '').trim().toLowerCase();
+    // An unrecognised role used to boot as 'all' with a warning, so a typo in
+    // a split deployment's role silently started a second all-in-one process.
+    if (!['', 'all', 'api', 'worker'].includes(breezeRoleRaw)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['BREEZE_ROLE'],
+        message: `BREEZE_ROLE must be one of all, api or worker (got "${breezeRoleRaw}"). In Docker Compose it is set from BREEZE_API_ROLE.`,
+      });
+    }
     if (
       (breezeRoleRaw === 'api' || breezeRoleRaw === 'worker')
       && !data.APP_ENCRYPTION_KEY_ID?.trim()
@@ -2853,6 +3102,19 @@ const envSchema = envObjectSchema
 // Inferred config type from the schema
 export type AppConfig = z.infer<typeof envSchema>;
 
+/**
+ * The only `<NAME>_RETENTION_ENFORCE` flags whose code default is `true`
+ * (retentionEnforceFromEnv(..., true)): operational telemetry. Every other
+ * retention flag defaults to report-only. `jobs/retentionEnforceDefaults.test.ts`
+ * scans every call site and fails if this list and the code disagree.
+ */
+export const RETENTION_ENFORCE_BY_DEFAULT_FLAGS = [
+  'AGENT_HEALTH_OBSERVATION_RETENTION_ENFORCE',
+  'SOFTWARE_INVENTORY_OBSERVATION_RETENTION_ENFORCE',
+  'FILESYSTEM_SNAPSHOT_RETENTION_ENFORCE',
+  'USER_NOTIFICATION_READ_RETENTION_ENFORCE',
+] as const;
+
 // ---------------------------------------------------------------------------
 // Parse input
 // ---------------------------------------------------------------------------
@@ -2944,10 +3206,38 @@ interface ConfigWarning {
   message: string;
 }
 
+const MAX_LOGGED_PREVIEW_TOKENS = 5;
+/** Shaped like a feature key (or the `*` some operators try). Anything else is counted, never echoed. */
+const LOGGABLE_PREVIEW_TOKEN = /^(?:[a-z0-9_]{1,40}|\*)$/;
+
 function collectWarnings(env: Record<string, string | undefined>): ConfigWarning[] {
   const warnings: ConfigWarning[] = [];
   const nodeEnv = env.NODE_ENV ?? 'development';
   const isProduction = nodeEnv === 'production';
+
+  // BREEZE_PREVIEW_FEATURES un-hides hidden features for testing. It must never
+  // fail boot (a graduated key left in an operator's .env must not break an
+  // upgrade), so unknown or non-hidden tokens are reported and ignored.
+  {
+    const preview = parsePreviewFeatures(env.BREEZE_PREVIEW_FEATURES);
+    if (preview.keys.length > 0) {
+      warnings.push({
+        key: 'BREEZE_PREVIEW_FEATURES',
+        message: `Unsupported preview features enabled: ${preview.keys.join(', ')}; this lifts the hidden state only, permissions and other switches still apply.`,
+      });
+    }
+    if (preview.ignored.length > 0) {
+      // The tokens are operator input that could be anything (a pasted secret): only tokens
+      // shaped like a key are echoed, at most a few; the rest are counted.
+      const shown = preview.ignored.filter((t) => LOGGABLE_PREVIEW_TOKEN.test(t)).slice(0, MAX_LOGGED_PREVIEW_TOKENS);
+      const more = preview.ignored.length - shown.length;
+      const listed = shown.length > 0 ? shown.join(', ') : 'none shown';
+      warnings.push({
+        key: 'BREEZE_PREVIEW_FEATURES',
+        message: `BREEZE_PREVIEW_FEATURES ignored unknown or non-hidden keys: ${listed}${more > 0 ? ` (${more} more)` : ''}.`,
+      });
+    }
+  }
 
   // MCP_UNATTENDED_TIER3_PRINCIPALS lifts interactive approval for the named
   // principals, so a deploy that sets it must say so at boot, and an entry
@@ -2979,6 +3269,16 @@ function collectWarnings(env: Record<string, string | undefined>): ConfigWarning
         message: 'is on but MCP_STATELESS_ENABLED is off, so the MCP Tasks extension stays inactive (no task handles, nothing advertised). Turn MCP_STATELESS_ENABLED on with it.',
       });
     }
+  }
+
+  // #3363: the mail service ignores a malformed EMAIL_REPLY_TO rather than
+  // stop sending, so this is the one place an operator hears about it. The
+  // value is not echoed: it is operator input and could be anything pasted.
+  if (parseEmailReplyTo(env.EMAIL_REPLY_TO).kind === 'invalid') {
+    warnings.push({
+      key: 'EMAIL_REPLY_TO',
+      message: 'is not a single plain email address (like support@example.com), so it is ignored and platform emails go out with no Reply-To. Remove any display name, angle brackets or second address.',
+    });
   }
 
   // Production: FORCE_HTTPS should be true
@@ -3074,21 +3374,23 @@ function collectWarnings(env: Record<string, string | undefined>): ConfigWarning
     });
   }
 
-  // #6163 — TURN over TLS needs BOTH halves: the bundled coturn only binds 5349
-  // when TURN_TLS_DIR holds a readable certificate, and the API only advertises
+  // #6163 — TURN over TLS needs BOTH halves: the bundled coturn only binds
+  // TURN_TLS_PORT (default 5349; 443 for 80/443-only sites, #11838) when
+  // TURN_TLS_DIR holds a readable certificate, and the API only advertises
   // `turns:` when TURN_TLS_HOST is set. Setting one without the other is silent
   // in production — either a listener nobody is told about, or a `turns:` URL
   // pointing at a port that never came up. coturn cannot warn about the API's
   // half and the API cannot see coturn's, so warn here, where both are visible.
   const turnTlsHost = (env.TURN_TLS_HOST ?? '').trim();
   const turnTlsDir = (env.TURN_TLS_DIR ?? '').trim();
+  const turnTlsPort = String(env.TURN_TLS_PORT ?? '').trim() || '5349';
   if (turnTlsHost && !turnTlsDir) {
     warnings.push({
       key: 'TURN_TLS_HOST',
       message:
         'TURN_TLS_HOST is set but TURN_TLS_DIR is not. The API will advertise a ' +
         'turns: URL, but the bundled coturn has no certificate and will not bind ' +
-        '5349 — clients get a TURN candidate that never completes a TLS handshake. ' +
+        `${turnTlsPort} — clients get a TURN candidate that never completes a TLS handshake. ` +
         'Set TURN_TLS_DIR, or unset TURN_TLS_HOST. (Ignore this if TLS is ' +
         'terminated by an EXTERNAL TURN server.)',
     });
@@ -3098,7 +3400,7 @@ function collectWarnings(env: Record<string, string | undefined>): ConfigWarning
       key: 'TURN_TLS_DIR',
       message:
         'TURN_TLS_DIR is set but TURN_TLS_HOST is not. coturn will serve TURNS on ' +
-        '5349, but the API never advertises a turns: URL, so no client will ever ' +
+        `${turnTlsPort}, but the API never advertises a turns: URL, so no client will ever ` +
         'use it. Set TURN_TLS_HOST to the hostname on the certificate.',
     });
   }
@@ -3140,6 +3442,80 @@ function collectWarnings(env: Record<string, string | undefined>): ConfigWarning
       message:
         `"${importBytesRaw}" is not a plain positive integer number of bytes; ` +
         'the default of 2147483648 (2 GiB) per window per hour applies.',
+    });
+  }
+
+  // Network Proxy rewrite size bound (routes/tunnelHttpRewriteBody.ts). The
+  // reader falls back to the default on a value that is not a plain positive
+  // integer, clamps to the range, and treats anything but `refuse` as
+  // passthrough; say so once at boot.
+  const rewriteMaxRaw = (env.TUNNEL_REWRITE_MAX_BYTES ?? '').trim();
+  if (rewriteMaxRaw !== '') {
+    const parsed = /^\d+$/.test(rewriteMaxRaw) ? Number.parseInt(rewriteMaxRaw, 10) : 0;
+    if (!(parsed > 0)) {
+      warnings.push({
+        key: 'TUNNEL_REWRITE_MAX_BYTES',
+        message: `"${rewriteMaxRaw}" is not a plain positive integer number of bytes; the default of ${TUNNEL_REWRITE_MAX_BYTES_DEFAULT} applies.`,
+      });
+    } else if (parsed < TUNNEL_REWRITE_MAX_BYTES_MIN) {
+      warnings.push({
+        key: 'TUNNEL_REWRITE_MAX_BYTES',
+        message: `${parsed} is below the minimum of ${TUNNEL_REWRITE_MAX_BYTES_MIN}; ${TUNNEL_REWRITE_MAX_BYTES_MIN} applies.`,
+      });
+    } else if (parsed > TUNNEL_REWRITE_MAX_BYTES_MAX) {
+      warnings.push({
+        key: 'TUNNEL_REWRITE_MAX_BYTES',
+        message: `${parsed} is above the maximum of ${TUNNEL_REWRITE_MAX_BYTES_MAX} (the decoded body limit); ${TUNNEL_REWRITE_MAX_BYTES_MAX} applies.`,
+      });
+    }
+  }
+  const rewriteOversizeRaw = (env.TUNNEL_REWRITE_OVERSIZE ?? '').trim();
+  if (rewriteOversizeRaw !== ''
+    && !(TUNNEL_REWRITE_OVERSIZE_MODES as readonly string[]).includes(rewriteOversizeRaw.toLowerCase())) {
+    warnings.push({
+      key: 'TUNNEL_REWRITE_OVERSIZE',
+      message: `"${rewriteOversizeRaw}" is not passthrough or refuse; passthrough applies (larger bodies are sent unrewritten).`,
+    });
+  }
+
+  // PORTAL_DIRECTORY_DEPROVISION_ENFORCE (services/portalDirectory/mode.ts):
+  // same parse as retentionEnforceFromEnv. An unrecognised value runs
+  // report-only (D7: fail toward report); say so once at boot.
+  const directoryEnforceRaw = (env.PORTAL_DIRECTORY_DEPROVISION_ENFORCE ?? '').trim().toLowerCase();
+  if (directoryEnforceRaw !== '' && !['true', '1', 'false', '0'].includes(directoryEnforceRaw)) {
+    warnings.push({
+      key: 'PORTAL_DIRECTORY_DEPROVISION_ENFORCE',
+      message:
+        `"${env.PORTAL_DIRECTORY_DEPROVISION_ENFORCE}" is not true/1 or false/0; directory deprovisioning ` +
+        'runs report-only (nothing is disabled).',
+    });
+  }
+
+  // Retention jobs that ENFORCE by default. Each reads its flag through
+  // retentionEnforceFromEnv(..., true): unset or empty enforces, false/0 opts
+  // out, and any other value runs report-only (deletion cannot be undone, so an
+  // ambiguous value fails toward counting). Say so once at boot.
+  const retentionOnDefault: string[] = [];
+  for (const key of RETENTION_ENFORCE_BY_DEFAULT_FLAGS) {
+    const raw = (env[key] ?? '').trim();
+    const value = raw.toLowerCase();
+    if (value === '') {
+      retentionOnDefault.push(key);
+    } else if (!['true', '1', 'false', '0'].includes(value)) {
+      warnings.push({
+        key,
+        message:
+          `"${raw}" is not true/1 or false/0; this retention job runs report-only ` +
+          '(it counts what it would delete and deletes nothing) although its default is to enforce.',
+      });
+    }
+  }
+  if (retentionOnDefault.length > 0) {
+    warnings.push({
+      key: 'RETENTION_ENFORCE_DEFAULTS',
+      message:
+        `${retentionOnDefault.join(', ')} not set: these retention jobs ENFORCE by default and delete rows past ` +
+        'their retention window (operational telemetry only). Set <NAME>=false to keep that job report-only.',
     });
   }
 
@@ -3262,6 +3638,8 @@ export function validateConfig(): AppConfig {
   // first throw on a customer's request. Throws only when the app is
   // configured (both id and secret set).
   getPortalEntraConfig(env);
+  // Portal Google client (W7): the same boot check for its client id and base.
+  getPortalGoogleConfig(env);
 
   // (The APP_ENCRYPTION_KEY_ID ↔ M365_GRAPH_ACTIONS_TOOLS_ENABLED pairing rule
   // used to live here as a post-parse throw reading `env` directly. It now runs

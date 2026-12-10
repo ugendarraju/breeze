@@ -105,6 +105,9 @@ vi.mock('../../middleware/auth', async (importOriginal) => {
       if (resource === 'devices' && action === 'read' && c.req.header('x-deny-read') === 'true') {
         return c.json({ error: 'Permission denied' }, 403);
       }
+      if (resource === 'devices' && action === 'execute' && c.req.header('x-deny-execute') === 'true') {
+        return c.json({ error: 'Permission denied' }, 403);
+      }
       // Production `requirePermission` ALWAYS populates `permissions`; the
       // canAccessDeviceSite helper fails closed when it is absent (T10), so the
       // mock must mirror that — set an unrestricted context by default, and add
@@ -141,6 +144,13 @@ vi.mock('../../services/auditEvents', () => ({
 
 vi.mock('../../services/wakeOnLan', () => ({
   dispatchWake: vi.fn(),
+}));
+
+vi.mock('../../services/wakeAvailability', () => ({
+  resolveWakeAvailability: vi.fn(async () => new Map()),
+  WAKE_LOOKUP_FAILED_AVAILABILITY: {
+    show: false, mode: 'unknown', state: 'lookup_failed', testWakeAllowed: false, flaggedTimeouts: false,
+  },
 }));
 
 vi.mock('../../services/clientIp', () => ({
@@ -204,12 +214,14 @@ import { db, runAfterDbContextCommit, withDbAccessContext } from '../../db';
 import { getDeviceWithOrgCheck } from './helpers';
 import { writeRouteAudit } from '../../services/auditEvents';
 import { dispatchWake, type WakePrepared, type WakeSuccess } from '../../services/wakeOnLan';
+import { resolveWakeAvailability } from '../../services/wakeAvailability';
 import { TrustDeniedError } from '../../services/partnerTrust.commands';
 import { consumeStepUpGrant, maintenanceResourceDigest, validateStepUpGrant } from '../../services/mfaStepUpGrant';
 import { propagateCancelledDeviceCommand, cancelDeviceCommands } from '../../services/commandCancelPropagation';
 import { propagateTimedOutDeviceCommand } from '../../jobs/staleCommandReaper';
 import { applyAutomationActionTerminal } from '../../services/automationActionResults';
 import { MARK_FAILED_MIN_AGE_MS } from './commands';
+import { TENANT_INACTIVE_COMMAND_REFUSAL_MESSAGE } from '../../services/tenantWorkEligibility';
 
 describe('device commands routes', () => {
   let app: Hono;
@@ -298,6 +310,15 @@ describe('device commands routes', () => {
     it.each(cases)(
       'queues %s only through the execute gate and dispatcher',
       async (type, payload) => {
+        const command = { id: 'cmd-1', deviceId, type, status: 'pending', createdAt: new Date() };
+        const deliver = vi.fn(async () => ({ ok: true as const, command, delivery: 'delivered', deliverBy: new Date() }));
+        dispatchDeviceCommandMock.mockImplementationOnce(async () => ({
+          ok: true,
+          command,
+          delivery: 'queued_live',
+          deliverBy: new Date(),
+          deliver,
+        }));
         vi.mocked(getDeviceWithOrgCheck).mockResolvedValueOnce({
           id: deviceId,
           orgId: 'org-123',
@@ -314,7 +335,9 @@ describe('device commands routes', () => {
           type,
           payload,
           userId: 'user-123',
+          deferDelivery: true,
         });
+        expect(deliver).toHaveBeenCalledOnce();
         const { writeRouteAudit } = await import('../../services/auditEvents');
         expect(writeRouteAudit).toHaveBeenCalledWith(
           expect.anything(),
@@ -325,6 +348,59 @@ describe('device commands routes', () => {
         );
       },
     );
+    it.each(['delivered', 'cancelled', 'queued_live', 'indeterminate'] as const)(
+      'returns and audits the real %s outcome after the transaction commits',
+      async (delivery) => {
+        const events: string[] = [];
+        const command = { id: 'cmd-1', deviceId, type: 'time_resync', status: 'pending', createdAt: new Date() };
+        const deliverBy = new Date();
+        const cancelReason = delivery === 'cancelled' ? 'requester_inactive' : undefined;
+        const deliver = vi.fn(async () => {
+          events.push('deliver');
+          return { ok: true as const, command, delivery, deliverBy, ...(cancelReason ? { cancelReason } : {}) };
+        });
+        vi.mocked(withDbAccessContext).mockImplementationOnce(async (_ctx, fn) => {
+          events.push('begin');
+          const result = await fn();
+          events.push('commit');
+          return result;
+        });
+        vi.mocked(getDeviceWithOrgCheck).mockResolvedValueOnce({ id: deviceId, orgId: 'org-123', status: 'online' } as never);
+        dispatchDeviceCommandMock.mockImplementationOnce(async () => {
+          events.push('prepare');
+          return { ok: true, command, delivery: 'queued_live', deliverBy, deliver };
+        });
+        vi.mocked(writeRouteAudit).mockImplementationOnce(() => { events.push('audit'); });
+
+        const response = await request('time_resync', {});
+        expect(response.status).toBe(201);
+        expect(await response.json()).toMatchObject({
+          id: command.id, delivery, deliverBy: deliverBy.toISOString(), ...(cancelReason ? { cancelReason } : {}),
+        });
+        expect(writeRouteAudit).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+          details: expect.objectContaining({ delivery, ...(cancelReason ? { cancelReason } : {}) }),
+        }));
+        expect(events).toEqual(['begin', 'prepare', 'commit', 'deliver', 'audit']);
+        expect(deliver).toHaveBeenCalledOnce();
+      },
+    );
+    it('does not deliver or audit when the transaction fails to commit', async () => {
+      const deliver = vi.fn();
+      vi.mocked(getDeviceWithOrgCheck).mockResolvedValueOnce({ id: deviceId, orgId: 'org-123', status: 'online' } as never);
+      dispatchDeviceCommandMock.mockImplementationOnce(async () => ({
+        ok: true,
+        command: { id: 'cmd-1', deviceId, type: 'time_resync', status: 'pending', createdAt: new Date() },
+        delivery: 'queued_live', deliverBy: new Date(), deliver,
+      }));
+      vi.mocked(withDbAccessContext).mockImplementationOnce(async (_ctx, fn) => {
+        await fn();
+        throw new Error('commit failed');
+      });
+      const response = await request('time_resync', {});
+      expect(response.status).toBe(500);
+      expect(deliver).not.toHaveBeenCalled();
+      expect(writeRouteAudit).not.toHaveBeenCalled();
+    });
     it.each(cases)(
       'denies a foreign-org device for %s',
       async (type, payload) => {
@@ -365,6 +441,172 @@ describe('device commands routes', () => {
   });
 
   describe('POST /devices/bulk/commands', () => {
+    const bulkIds = ['11111111-1111-1111-1111-111111111111', '22222222-2222-2222-2222-222222222222'];
+    const sendBulk = (deviceIds = bulkIds) => app.request('/devices/bulk/commands', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceIds, type: 'reboot' }),
+    });
+
+    it.each(['delivered', 'indeterminate', 'queued_live'] as const)(
+      'commits the entire batch before delivery and preserves the %s outcome', async (delivery) => {
+        const events: string[] = [];
+        const command = (deviceId: string) => ({ id: `cmd-${deviceId}`, deviceId, type: 'reboot', status: 'pending', createdAt: new Date() });
+        const deliver = vi.fn(async () => {
+          events.push('deliver');
+          return { ok: true as const, command: command(bulkIds[0]!), delivery, deliverBy: new Date() };
+        });
+        vi.mocked(getDeviceWithOrgCheck).mockImplementation(async (id) => ({ id, orgId: 'org-123', status: 'online' }) as never);
+        dispatchDeviceCommandMock
+          .mockImplementationOnce(async ({ deviceId }) => {
+            events.push('prepare-online');
+            return { ok: true, command: command(deviceId), delivery: 'queued_live', deliverBy: new Date(), deliver };
+          })
+          .mockImplementationOnce(async ({ deviceId }) => {
+            events.push('prepare-offline');
+            return { ok: true, command: command(deviceId), delivery: 'queued_offline', deliverBy: new Date() };
+          });
+        vi.mocked(withDbAccessContext).mockImplementation(async (_ctx, fn) => {
+          events.push('begin');
+          const result = await fn();
+          events.push('commit');
+          return result;
+        });
+        vi.mocked(writeRouteAudit).mockImplementation(() => { events.push('audit'); });
+        try {
+          const response = await sendBulk();
+          expect(response.status).toBe(201);
+          expect(await response.json()).toMatchObject({ commands: bulkIds.map(deviceId => ({ deviceId })), failed: [], skipped: [], queuedOffline: [bulkIds[1]] });
+          expect(events).toEqual(['begin', 'prepare-online', 'prepare-offline', 'commit', 'deliver', 'audit', 'audit']);
+          const audits = vi.mocked(writeRouteAudit).mock.calls.map(([, e]) => e);
+          expect(audits.map(e => e.details?.delivery)).toEqual([delivery, 'queued_offline']);
+          expect(deliver).toHaveBeenCalledOnce();
+          for (const deviceId of bulkIds) {
+            expect(dispatchDeviceCommandMock).toHaveBeenCalledWith({ deviceId, type: 'reboot', payload: {}, userId: 'user-123', deferDelivery: true });
+          }
+        } finally {
+          vi.mocked(withDbAccessContext).mockReset().mockImplementation(async (_ctx, fn) => fn());
+          vi.mocked(writeRouteAudit).mockReset();
+        }
+      },
+    );
+
+    it('reports post-commit cancellation before a later admission failure in selection order', async () => {
+      const deliver = vi.fn(async () => ({
+        ok: true as const,
+        command: { id: 'cmd-cancelled', deviceId: bulkIds[0]!, type: 'reboot', status: 'cancelled', createdAt: new Date() },
+        delivery: 'cancelled' as const, deliverBy: new Date(), cancelReason: 'requester_inactive',
+      }));
+      vi.mocked(getDeviceWithOrgCheck)
+        .mockResolvedValueOnce({ id: bulkIds[0], orgId: 'org-123', status: 'online' } as never)
+        .mockResolvedValueOnce(null);
+      dispatchDeviceCommandMock.mockImplementationOnce(async () => ({
+        ok: true,
+        command: { id: 'cmd-cancelled', deviceId: bulkIds[0]!, type: 'reboot', status: 'pending', createdAt: new Date() },
+        delivery: 'queued_live', deliverBy: new Date(), deliver,
+      }));
+      const response = await sendBulk();
+      expect(response.status).toBe(201);
+      expect(await response.json()).toEqual({ commands: [], skipped: [], queuedOffline: [], failed: [
+        { deviceId: bulkIds[0], code: 'CANCELLED', message: expect.stringContaining('requester_inactive') },
+        { deviceId: bulkIds[1], code: 'TARGET_NOT_FOUND', message: 'Device not found or access denied.' },
+      ] });
+      expect(deliver).toHaveBeenCalledOnce();
+      expect(writeRouteAudit).not.toHaveBeenCalled();
+    });
+
+    it('does not deliver or audit any prepared command if the batch commit fails', async () => {
+      const deliver = vi.fn();
+      vi.mocked(getDeviceWithOrgCheck).mockImplementation(async (id) => ({ id, orgId: 'org-123', status: 'online' }) as never);
+      dispatchDeviceCommandMock.mockImplementation(async ({ deviceId, type }) => ({
+        ok: true, command: { id: `cmd-${deviceId}`, deviceId, type, status: 'pending', createdAt: new Date() },
+        delivery: 'queued_live', deliverBy: new Date(), deliver,
+      }));
+      vi.mocked(withDbAccessContext).mockImplementation(async (_ctx, fn) => {
+        await fn();
+        throw new Error('commit failed');
+      });
+      try {
+        expect((await sendBulk()).status).toBe(500);
+        expect(dispatchDeviceCommandMock).toHaveBeenCalledTimes(2);
+        expect(deliver).not.toHaveBeenCalled();
+        expect(writeRouteAudit).not.toHaveBeenCalled();
+      } finally {
+        vi.mocked(withDbAccessContext).mockReset().mockImplementation(async (_ctx, fn) => fn());
+      }
+    });
+
+    it('keeps a delivery exception local to that committed device', async () => {
+      const deliver = vi.fn(async () => { throw new Error('delivery failed'); });
+      vi.mocked(getDeviceWithOrgCheck).mockImplementation(async (id) => ({ id, orgId: 'org-123', status: 'online' }) as never);
+      dispatchDeviceCommandMock.mockImplementationOnce(async ({ deviceId, type }) => ({
+        ok: true, command: { id: 'cmd-first', deviceId, type, status: 'pending', createdAt: new Date() },
+        delivery: 'queued_live', deliverBy: new Date(), deliver,
+      }));
+      const response = await sendBulk();
+      expect(response.status).toBe(201);
+      expect(await response.json()).toMatchObject({
+        commands: [{ deviceId: bulkIds[1] }],
+        failed: [{ deviceId: bulkIds[0], code: 'INSERT_FAILED', message: 'delivery failed' }],
+      });
+      expect(writeRouteAudit).toHaveBeenCalledOnce();
+    });
+
+    it("marks a device whose organization or partner is not active TENANT_INACTIVE and still queues the others", async () => {
+      vi.mocked(getDeviceWithOrgCheck).mockImplementation(async (id) => ({ id, orgId: 'org-123', status: 'online' }) as never);
+      dispatchDeviceCommandMock.mockImplementationOnce(async () => ({
+        ok: false, code: 'tenant_inactive', error: TENANT_INACTIVE_COMMAND_REFUSAL_MESSAGE,
+      }) as never);
+
+      const response = await sendBulk();
+
+      expect(response.status).toBe(201);
+      expect(await response.json()).toMatchObject({
+        commands: [{ deviceId: bulkIds[1] }],
+        failed: [{ deviceId: bulkIds[0], code: 'TENANT_INACTIVE', message: TENANT_INACTIVE_COMMAND_REFUSAL_MESSAGE }],
+        skipped: [],
+        queuedOffline: [],
+      });
+      expect(writeRouteAudit).toHaveBeenCalledOnce();
+    });
+
+    it('marks a device TENANT_INACTIVE when its delivery is refused because the tenant is not active', async () => {
+      vi.mocked(getDeviceWithOrgCheck).mockImplementation(async (id) => ({ id, orgId: 'org-123', status: 'online' }) as never);
+      const deliver = vi.fn(async () => ({ ok: false as const, code: 'tenant_inactive' as const, error: TENANT_INACTIVE_COMMAND_REFUSAL_MESSAGE }));
+      dispatchDeviceCommandMock.mockImplementationOnce(async ({ deviceId, type }) => ({
+        ok: true, command: { id: 'cmd-first', deviceId, type, status: 'pending', createdAt: new Date() },
+        delivery: 'queued_live', deliverBy: new Date(), deliver,
+      }) as never);
+
+      const response = await sendBulk();
+
+      expect(response.status).toBe(201);
+      expect(await response.json()).toMatchObject({
+        commands: [{ deviceId: bulkIds[1] }],
+        failed: [{ deviceId: bulkIds[0], code: 'TENANT_INACTIVE', message: TENANT_INACTIVE_COMMAND_REFUSAL_MESSAGE }],
+      });
+    });
+
+    it('keeps INSERT_FAILED for a device waiting to be assigned', async () => {
+      vi.mocked(getDeviceWithOrgCheck).mockImplementation(async (id) => ({ id, orgId: 'org-123', status: 'online' }) as never);
+      dispatchDeviceCommandMock.mockImplementationOnce(async () => ({
+        ok: false,
+        code: 'device_pending_assignment',
+        error: 'This device is waiting to be assigned to an organization and can only receive removal commands',
+      }) as never);
+
+      const response = await sendBulk();
+
+      expect(response.status).toBe(201);
+      expect(await response.json()).toMatchObject({
+        failed: [{
+          deviceId: bulkIds[0],
+          code: 'INSERT_FAILED',
+          message: 'This device is waiting to be assigned to an organization and can only receive removal commands',
+        }],
+      });
+    });
+
     it('queues commands for accessible, non-decommissioned devices', async () => {
       vi.mocked(getDeviceWithOrgCheck)
         .mockResolvedValueOnce({ id: 'device-a', orgId: 'org-123', status: 'online', hostname: 'host-a' } as never)
@@ -432,6 +674,27 @@ describe('device commands routes', () => {
       // #5128: the trust denial short-circuits BEFORE the dispatch seam, so
       // only the allowed device reaches it.
       expect(dispatchDeviceCommandMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('#12321: reports a suspendBitLocker refusal per device as BITLOCKER_SUSPEND_NOT_ALLOWED', async () => {
+      const deviceId = '33333333-3333-3333-3333-333333333333';
+      vi.mocked(getDeviceWithOrgCheck)
+        .mockResolvedValueOnce({ id: deviceId, orgId: 'org-123', hostname: 'pc', status: 'online' } as never);
+      dispatchDeviceCommandMock.mockResolvedValueOnce({
+        ok: false, code: 'bitlocker_suspend_not_allowed', error: 'refused by the fence',
+      } as never);
+
+      const res = await app.request('/devices/bulk/commands', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token' },
+        body: JSON.stringify({ deviceIds: [deviceId], type: 'reboot', payload: { suspendBitLocker: true } }),
+      });
+
+      expect(res.status).toBe(201);
+      expect(await res.json()).toMatchObject({
+        commands: [],
+        failed: [{ deviceId, code: 'BITLOCKER_SUSPEND_NOT_ALLOWED', message: 'refused by the fence' }],
+      });
     });
 
     it('bulk refresh_inventory dedups already-pending devices, skips silently (caught by @xxiaoxiong on #831)', async () => {
@@ -804,6 +1067,34 @@ describe('device commands routes', () => {
         expect(await res.json()).toEqual({ error: 'Relay agent went offline', code: 'WS_SEND_FAILED' });
       });
 
+      it.each([
+        [{ type: 'wake', payload: { testWake: true } }, true],
+        [{ type: 'wake', payload: { testWake: 'true' } }, false],
+        [{ type: 'wake', payload: { testWake: 1 } }, false],
+        [{ type: 'wake' }, false],
+      ])('passes testWake only for boolean true (%j)', async (body, expected) => {
+        vi.mocked(dispatchWake).mockResolvedValueOnce({ ...prepared, deliver: async () => prepared });
+        const res = await app.request(`/devices/${id}/commands`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        });
+        expect(res.status).toBe(202);
+        expect(vi.mocked(dispatchWake).mock.calls.at(-1)![2]).toMatchObject({ testWake: expected });
+      });
+
+      it('returns 412 WAKE_NOT_READY from the gate', async () => {
+        vi.mocked(dispatchWake).mockResolvedValueOnce({ ok: false, code: 'WAKE_NOT_READY', message: 'not ready' });
+        const res = await send();
+        expect(res.status).toBe(412);
+        expect(await res.json()).toEqual({ error: 'not ready', code: 'WAKE_NOT_READY' });
+      });
+
+      it('returns 503 (transient, retryable) for WAKE_LOOKUP_FAILED, not 412', async () => {
+        vi.mocked(dispatchWake).mockResolvedValueOnce({ ok: false, code: 'WAKE_LOOKUP_FAILED', message: 'Could not check. Try again.' });
+        const res = await send();
+        expect(res.status).toBe(503);
+        expect(await res.json()).toEqual({ error: 'Could not check. Try again.', code: 'WAKE_LOOKUP_FAILED' });
+      });
+
       it('returns 412 without delivering when preparation refuses', async () => {
         vi.mocked(dispatchWake).mockResolvedValueOnce({ ok: false, code: 'TARGET_ONLINE', message: 'Device is online' });
         const res = await send();
@@ -841,7 +1132,8 @@ describe('device commands routes', () => {
           });
           expect(response.status).toBe(202);
           expect((await response.json()).succeeded).toHaveLength(2);
-          expect(events).toEqual(ids.flatMap(id => ['begin', `prepare:${id}`, 'commit', `send:${id}`]));
+          // The leading begin/commit is the single batch availability lookup.
+          expect(events).toEqual(['begin', 'commit', ...ids.flatMap(id => ['begin', `prepare:${id}`, 'commit', `send:${id}`])]);
         } finally {
           vi.mocked(withDbAccessContext).mockImplementation(async (_ctx, fn) => fn());
         }
@@ -917,6 +1209,35 @@ describe('device commands routes', () => {
         const bulkIds = new Set(calls.map(([, , opts]) => (opts as any).bulkId));
         expect(bulkIds.size).toBe(1);
         expect(bulkIds.has(body.bulkId)).toBe(true);
+      });
+
+      it('resolves wake availability once for all devices and never honours testWake in bulk', async () => {
+        const ids = ['11111111-1111-1111-1111-111111111111', '22222222-2222-2222-2222-222222222222'];
+        const verifiedHidden = { show: false, mode: 'verified', state: 'not_configured', testWakeAllowed: false, flaggedTimeouts: false };
+        vi.mocked(resolveWakeAvailability).mockClear();
+        vi.mocked(resolveWakeAvailability).mockResolvedValueOnce(new Map([[ids[0]!, verifiedHidden as never]]));
+        vi.mocked(getDeviceWithOrgCheck).mockImplementation(async id => onlineDevice(id));
+        vi.mocked(dispatchWake).mockImplementation(async (id, _u, opts) => (
+          (opts as { availability?: { show: boolean } }).availability?.show === false
+            ? { ok: false as const, code: 'WAKE_NOT_READY' as const, message: 'not ready' }
+            : { ok: false as const, code: 'NO_RELAY' as const, message: `no relay ${id}` }
+        ));
+        const res = await app.request('/devices/bulk/commands', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ deviceIds: ids, type: 'wake', payload: { testWake: true } }),
+        });
+        expect(res.status).toBe(202);
+        expect(resolveWakeAvailability).toHaveBeenCalledTimes(1);
+        expect(resolveWakeAvailability).toHaveBeenCalledWith(ids);
+        const calls = vi.mocked(dispatchWake).mock.calls;
+        expect(calls[0]![2]).toMatchObject({ availability: verifiedHidden });
+        expect(calls[0]![2]).not.toHaveProperty('testWake');
+        // Missing from the map: fail closed.
+        expect(calls[1]![2]).toMatchObject({ availability: { state: 'lookup_failed', show: false } });
+        const body = await res.json();
+        expect(body.failed).toEqual(expect.arrayContaining([
+          expect.objectContaining({ deviceId: ids[0], code: 'WAKE_NOT_READY' }),
+        ]));
       });
 
       it('returns DECOMMISSIONED for decommissioned devices without calling dispatchWake', async () => {
@@ -1067,6 +1388,118 @@ describe('device commands routes', () => {
         reviewRequested: false,
       });
       expect(db.insert).not.toHaveBeenCalled();
+    });
+
+    it('#12321: answers a suspendBitLocker refusal with 400 BITLOCKER_SUSPEND_NOT_ALLOWED', async () => {
+      vi.mocked(getDeviceWithOrgCheck).mockResolvedValueOnce({
+        id: 'device-a', orgId: 'org-123', hostname: 'host-a', status: 'online',
+      } as never);
+      dispatchDeviceCommandMock.mockResolvedValueOnce({
+        ok: false, code: 'bitlocker_suspend_not_allowed', error: 'refused by the fence',
+      } as never);
+
+      const res = await app.request('/devices/device-a/commands', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token' },
+        body: JSON.stringify({ type: 'reboot', payload: { suspendBitLocker: true } }),
+      });
+
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: 'refused by the fence', code: 'BITLOCKER_SUSPEND_NOT_ALLOWED' });
+    });
+
+    const sendSingle = (headers: Record<string, string> = {}) => app.request('/devices/device-a/commands', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token', ...headers },
+      body: JSON.stringify({ type: 'reboot' }),
+    });
+    const tenantInactiveRefusal = { ok: false, code: 'tenant_inactive', error: TENANT_INACTIVE_COMMAND_REFUSAL_MESSAGE } as const;
+
+    it("answers 409 TENANT_INACTIVE when the device's organization or partner is not active", async () => {
+      vi.mocked(getDeviceWithOrgCheck).mockResolvedValueOnce({
+        id: 'device-a', orgId: 'org-123', hostname: 'host-a', status: 'online',
+      } as never);
+      dispatchDeviceCommandMock.mockResolvedValueOnce(tenantInactiveRefusal as never);
+
+      const res = await sendSingle();
+
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({ code: 'TENANT_INACTIVE' });
+      expect(writeRouteAudit).not.toHaveBeenCalled();
+    });
+
+    it('answers 409 TENANT_INACTIVE when delivery is refused because the tenant is not active', async () => {
+      vi.mocked(getDeviceWithOrgCheck).mockResolvedValueOnce({
+        id: 'device-a', orgId: 'org-123', hostname: 'host-a', status: 'online',
+      } as never);
+      const deliver = vi.fn(async () => tenantInactiveRefusal);
+      dispatchDeviceCommandMock.mockResolvedValueOnce({
+        ok: true,
+        command: { id: 'cmd-a', deviceId: 'device-a', type: 'reboot', status: 'pending', createdAt: new Date() },
+        delivery: 'queued_live', deliverBy: new Date(), deliver,
+      } as never);
+
+      const res = await sendSingle();
+
+      expect(deliver).toHaveBeenCalledOnce();
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({ code: 'TENANT_INACTIVE' });
+      expect(writeRouteAudit).not.toHaveBeenCalled();
+    });
+
+    it('keeps answering 500 with the refusal text for a device waiting to be assigned', async () => {
+      vi.mocked(getDeviceWithOrgCheck).mockResolvedValueOnce({
+        id: 'device-a', orgId: 'org-123', hostname: 'host-a', status: 'online',
+      } as never);
+      dispatchDeviceCommandMock.mockResolvedValueOnce({
+        ok: false,
+        code: 'device_pending_assignment',
+        error: 'This device is waiting to be assigned to an organization and can only receive removal commands',
+      } as never);
+
+      const res = await sendSingle();
+
+      expect(res.status).toBe(500);
+      expect(await res.json()).toEqual({
+        error: 'This device is waiting to be assigned to an organization and can only receive removal commands',
+      });
+    });
+
+    it('keeps answering 403 for a caller without devices.execute when the tenant is not active', async () => {
+      vi.mocked(getDeviceWithOrgCheck).mockResolvedValue({
+        id: 'device-a', orgId: 'org-123', hostname: 'host-a', status: 'online',
+      } as never);
+      dispatchDeviceCommandMock.mockResolvedValue(tenantInactiveRefusal as never);
+
+      const res = await sendSingle({ 'x-deny-execute': 'true' });
+
+      expect(res.status).toBe(403);
+      expect(await res.json()).toEqual({ error: 'Permission denied' });
+      expect(dispatchDeviceCommandMock).not.toHaveBeenCalled();
+    });
+
+    it("keeps answering 404 for a device outside the caller's organizations when the tenant is not active", async () => {
+      vi.mocked(getDeviceWithOrgCheck).mockResolvedValueOnce(null);
+      dispatchDeviceCommandMock.mockResolvedValue(tenantInactiveRefusal as never);
+
+      const res = await sendSingle();
+
+      expect(res.status).toBe(404);
+      expect(await res.json()).toEqual({ error: 'Device not found' });
+      expect(dispatchDeviceCommandMock).not.toHaveBeenCalled();
+    });
+
+    it('keeps answering 403 for a device on a site the caller cannot access when the tenant is not active', async () => {
+      vi.mocked(getDeviceWithOrgCheck).mockResolvedValueOnce({
+        id: 'device-a', orgId: 'org-123', siteId: 'site-denied', hostname: 'host-a', status: 'online',
+      } as never);
+      dispatchDeviceCommandMock.mockResolvedValue(tenantInactiveRefusal as never);
+
+      const res = await sendSingle({ 'x-site-restricted': 'true' });
+
+      expect(res.status).toBe(403);
+      expect(await res.json()).toEqual({ error: 'Access to this site denied' });
+      expect(dispatchDeviceCommandMock).not.toHaveBeenCalled();
     });
 
     it('writes sanitized command payload details to audit logs', async () => {
@@ -2165,6 +2598,22 @@ describe('device commands routes', () => {
       );
     });
 
+    it('cancel: a session that has not satisfied MFA is refused with no state change', async () => {
+      authState.mfa = false;
+      rigCancelTransaction({
+        existing: { id: COMMAND_ID, type: 'reboot', payload: {}, status: 'pending' },
+        updated: { id: COMMAND_ID },
+      });
+      const res = await app.request(`/devices/${DEVICE_ID}/commands/${COMMAND_ID}/cancel`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer token' },
+      });
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({ code: 'MFA_REQUIRED' });
+      expect(db.transaction).not.toHaveBeenCalled();
+      expect(cancelDeviceCommands).not.toHaveBeenCalled();
+    });
+
     it('cancel: refuses episode-owned isolation and directs the operator to Release', async () => {
       rigCancelTransaction({ existing: { id: COMMAND_ID, type: 'execute_containment', payload: { actionType: 'network_isolation' }, status: 'pending' }, updated: { id: COMMAND_ID } });
       isolationOwner.mockResolvedValueOnce({ id: 'episode' });
@@ -2266,6 +2715,19 @@ describe('device commands routes', () => {
         hostname: 'host-a',
         status: 'online',
       } as never);
+    });
+
+    it('a session that has not satisfied MFA is refused with no state change', async () => {
+      authState.mfa = false;
+      rig({
+        existing: { id: COMMAND_ID, type: 'install_patches', payload: {}, status: 'sent', executedAt: stale() },
+        updated: { id: COMMAND_ID },
+      });
+      const res = await post();
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({ code: 'MFA_REQUIRED' });
+      expect(db.transaction).not.toHaveBeenCalled();
+      expect(txUpdate).not.toHaveBeenCalled();
     });
 
     it('waits ten minutes before a sent command can be marked failed', () => {
@@ -2457,6 +2919,88 @@ describe('device commands routes', () => {
   });
 
   describe('POST /devices/:id/auto-update', () => {
+    const deviceId = '11111111-1111-4111-8111-111111111111';
+    const send = (enabled = true) => app.request(`/devices/${deviceId}/auto-update`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    });
+
+    it.each(['delivered', 'cancelled', 'indeterminate'] as const)(
+      'commits before delivering and returns the real %s outcome', async (delivery) => {
+        const events: string[] = [];
+        const command = { id: 'cmd-auto-update', deviceId, type: 'set_auto_update', status: 'pending', createdAt: new Date() };
+        const deliverBy = new Date();
+        const cancelReason = delivery === 'cancelled' ? 'requester_inactive' : undefined;
+        const deliver = vi.fn(async () => {
+          events.push('deliver');
+          return { ok: true as const, command, delivery, deliverBy, ...(cancelReason ? { cancelReason } : {}) };
+        });
+        vi.mocked(withDbAccessContext).mockImplementation(async (_ctx, fn) => {
+          events.push('begin');
+          const result = await fn();
+          events.push('commit');
+          return result;
+        });
+        vi.mocked(getDeviceWithOrgCheck).mockResolvedValueOnce({ id: deviceId, orgId: 'org-123', status: 'online' } as never);
+        dispatchDeviceCommandMock.mockImplementationOnce(async () => {
+          events.push('prepare');
+          return { ok: true, command, delivery: 'queued_live', deliverBy, deliver };
+        });
+        vi.mocked(writeRouteAudit).mockImplementationOnce(() => { events.push('audit'); });
+        try {
+          const response = await send();
+          expect(response.status).toBe(201);
+          expect(await response.json()).toMatchObject({ id: command.id, delivery, ...(cancelReason ? { cancelReason } : {}) });
+          expect(dispatchDeviceCommandMock).toHaveBeenCalledWith({
+            deviceId, type: 'set_auto_update', payload: { enabled: true }, userId: 'user-123', deferDelivery: true,
+          });
+          expect(events).toEqual(['begin', 'prepare', 'commit', 'deliver', 'audit']);
+          expect(deliver).toHaveBeenCalledOnce();
+          expect(writeRouteAudit).toHaveBeenCalledWith(
+            expect.anything(),
+            expect.objectContaining({
+              action: 'device.auto_update.set',
+              details: expect.objectContaining({ delivery, ...(cancelReason ? { cancelReason } : {}) }),
+            }),
+          );
+        } finally {
+          vi.mocked(withDbAccessContext).mockReset().mockImplementation(async (_ctx, fn) => fn());
+        }
+      },
+    );
+
+    it.each(['queued_offline', 'queued_live'] as const)('preserves %s without a delivery continuation', async (delivery) => {
+      const command = { id: 'cmd-auto-update', deviceId, type: 'set_auto_update', status: 'pending', createdAt: new Date() };
+      vi.mocked(getDeviceWithOrgCheck).mockResolvedValueOnce({ id: deviceId, orgId: 'org-123', status: 'offline' } as never);
+      dispatchDeviceCommandMock.mockImplementationOnce(async () => ({ ok: true, command, delivery, deliverBy: new Date() }));
+      const response = await send(false);
+      expect(response.status).toBe(201);
+      expect(await response.json()).toMatchObject({ id: command.id, delivery });
+      expect(dispatchDeviceCommandMock).toHaveBeenCalledWith(expect.objectContaining({ payload: { enabled: false }, deferDelivery: true }));
+    });
+
+    it('never delivers or audits when the command transaction fails to commit', async () => {
+      const deliver = vi.fn();
+      vi.mocked(getDeviceWithOrgCheck).mockResolvedValueOnce({ id: deviceId, orgId: 'org-123', status: 'online' } as never);
+      dispatchDeviceCommandMock.mockImplementationOnce(async () => ({
+        ok: true,
+        command: { id: 'cmd-auto-update', deviceId, type: 'set_auto_update', status: 'pending', createdAt: new Date() },
+        delivery: 'queued_live', deliverBy: new Date(), deliver,
+      }));
+      vi.mocked(withDbAccessContext).mockImplementation(async (_ctx, fn) => {
+        await fn();
+        throw new Error('commit failed');
+      });
+      try {
+        expect((await send()).status).toBe(500);
+        expect(deliver).not.toHaveBeenCalled();
+        expect(writeRouteAudit).not.toHaveBeenCalled();
+      } finally {
+        vi.mocked(withDbAccessContext).mockReset().mockImplementation(async (_ctx, fn) => fn());
+      }
+    });
+
     it('returns a trust denial without inserting an auto-update command', async () => {
       vi.mocked(getDeviceWithOrgCheck).mockResolvedValueOnce({
         id: 'device-a', orgId: 'org-123', hostname: 'test-host', status: 'online',
@@ -2558,6 +3102,19 @@ describe('device commands routes', () => {
 
       expect(res.status).toBe(403);
       expect(db.insert).not.toHaveBeenCalled();
+    });
+
+    it("answers 409 TENANT_INACTIVE when the device's organization or partner is not active", async () => {
+      vi.mocked(getDeviceWithOrgCheck).mockResolvedValueOnce({ id: deviceId, orgId: 'org-123', status: 'online' } as never);
+      dispatchDeviceCommandMock.mockResolvedValueOnce({
+        ok: false, code: 'tenant_inactive', error: TENANT_INACTIVE_COMMAND_REFUSAL_MESSAGE,
+      } as never);
+
+      const res = await send();
+
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({ code: 'TENANT_INACTIVE' });
+      expect(writeRouteAudit).not.toHaveBeenCalled();
     });
   });
 });

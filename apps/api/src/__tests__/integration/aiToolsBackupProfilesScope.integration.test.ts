@@ -21,7 +21,7 @@
  */
 import './setup';
 import { randomUUID } from 'node:crypto';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { eq, inArray } from 'drizzle-orm';
 import type { PgColumn } from 'drizzle-orm/pg-core';
 
@@ -94,7 +94,7 @@ function orgAuth(userId: string, partnerId: string, orgId: string, allowedSiteId
   return {
     principal: { kind: 'user_session' },
     user: { id: userId, email: 'op@example.com', name: 'Op', isPlatformAdmin: false },
-    token: {} as AuthContext['token'],
+    token: { mfa: true } as AuthContext['token'], // an MFA-satisfied interactive session, as the requireMfa() route twin needs
     partnerId,
     orgId,
     scope: 'organization',
@@ -117,7 +117,7 @@ function partnerAuth(
   return {
     principal: { kind: 'user_session' },
     user: { id: userId, email: 'tech@example.com', name: 'Tech', isPlatformAdmin: false },
-    token: {} as AuthContext['token'],
+    token: { mfa: true } as AuthContext['token'], // an MFA-satisfied interactive session, as the requireMfa() route twin needs
     partnerId,
     orgId: null,
     scope: 'partner',
@@ -209,6 +209,15 @@ async function loadProfile(id: string) {
   const [row] = await getTestDb().select().from(backupProfiles).where(eq(backupProfiles.id, id));
   return row;
 }
+
+// Cloud Backup is a hidden feature (feature maturity registry); the trigger_c2c_sync and
+// restore_c2c_items cases preview it so they keep testing the org axis.
+beforeEach(() => {
+  vi.stubEnv('BREEZE_PREVIEW_FEATURES', 'c2c_backup');
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 describe('manage_backup_profiles — partner-wide gate, org axis and the `previous` block', () => {
   let f: Fixture;
@@ -362,6 +371,7 @@ describe('configure_backup_sla — site ceiling and org axis', () => {
   runDb('an unrestricted caller creates and updates in its own org', async () => {
     const created = await run(f, 'orgA', 'configure_backup_sla', {
       action: 'create', name: 'new', rpoTargetMinutes: 30, rtoTargetMinutes: 60,
+      targetGroups: ['77777777-7777-4777-8777-777777777777'],
     });
     expect(created.error).toBeUndefined();
     expect(created.success).toBe(true);

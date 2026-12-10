@@ -11,6 +11,7 @@ import { SlaTimers } from './SlaTimers';
 import TicketQueueList from './TicketQueueList';
 import TicketComposer from './TicketComposer';
 import TicketFeed from './TicketFeed';
+import TicketFocusHeader from './TicketFocusHeader';
 import { priorityConfig, statusConfig, type TicketComment, type TicketDetail, type TicketSummary } from './ticketConfig';
 import { TICKET_TYPE_CHIP_CLASS } from './ticketType';
 
@@ -231,6 +232,37 @@ describe('other queue and pane labels clear 4.5:1 in both themes', () => {
     expectReadable('checklist complete chip', screen.getByTestId('ticket-checklist-chip-tk-1').className, [], QUEUE_BASES);
   });
 
+  it('Wants a person chip on a queue row and in the focus header, in a tone of its own (#13240 W07)', () => {
+    const assist = { entryPoint: 'form' as const, wantsPerson: true, blocking: false, ownerDisplayName: null, deviceHostname: null, contactHint: null, hasConversation: false };
+    render(
+      <TicketQueueList tickets={[{ ...baseTicket, assist }]} selectedId="tk-1" onSelect={vi.fn()} loading={false} />
+    );
+    const row = screen.getByTestId('ticket-row-wants-person-tk-1');
+    expectReadable('Wants a person row chip', row.className, [], QUEUE_BASES);
+
+    const detail = {
+      ...baseTicket, assist, description: null, submittedBy: null, submitterName: 'Pat', submitterEmail: null,
+      pendingReason: null, resolutionNote: null, resolvedAt: null, comments: [], alertLinks: [],
+    } as TicketDetail;
+    render(
+      <TicketFocusHeader
+        ticket={detail} config={null} assignees={null} merged={false} canEdit={false} canManage={false}
+        statusValue="open" statusColor={null} onStatusChange={vi.fn()} onCustomStatusChange={vi.fn()}
+        onPriorityChange={vi.fn()} onAssign={vi.fn()} onSubjectSave={vi.fn()} onOpenMove={vi.fn()}
+        onOpenMerge={vi.fn()} onOpenDelete={vi.fn()}
+      />
+    );
+    const header = screen.getByTestId('ticket-workbench-wants-person');
+    expectReadable('Wants a person header chip', header.className, [], PANE_BASES);
+
+    // The attention tone (DESIGN.md chip-warning): not the Merged chip's or the
+    // selected row's primary tint.
+    for (const chip of [row, header]) {
+      expect(chip.className).toContain('text-warning-ink');
+      expect(chip.className).not.toMatch(/primary/);
+    }
+  });
+
   it('SLA timer "met" state', () => {
     const detail = {
       ...baseTicket, status: 'resolved', firstResponseAt: inMinutes(-30), responseDueAt: inMinutes(-10),
@@ -240,6 +272,35 @@ describe('other queue and pane labels clear 4.5:1 in both themes', () => {
     render(<SlaTimers ticket={detail} />);
     const met = screen.getByText('Met');
     expectReadable('SLA met', met.className, [], PANE_BASES);
+  });
+});
+
+// Status colour only for status: red means a breach, amber means pending or
+// at risk. Priority and type chips are neutral, and every chip is on tokens.
+describe('ticket chips use tokens, and colour only for status', () => {
+  const RAW_PALETTE = /(^|[\s'"`:])(text|bg|border|ring)-(red|orange|amber|yellow|green|emerald|sky|blue|violet|purple|pink|rose|lime|teal|cyan|indigo|fuchsia|slate|gray|zinc|neutral|stone)-\d{2,3}/;
+
+  it('no tickets component paints with a raw Tailwind palette colour', () => {
+    const offenders: string[] = [];
+    for (const file of readdirSync(import.meta.dirname)) {
+      if (!/\.(tsx|ts)$/.test(file) || file.includes('.test.')) continue;
+      const source = readFileSync(join(import.meta.dirname, file), 'utf8');
+      source.split('\n').forEach((line, i) => { if (RAW_PALETTE.test(line)) offenders.push(`${file}:${i + 1}`); });
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  it.each(Object.entries(priorityConfig))('priority %s carries no status colour', (_priority, { color }) => {
+    expect(color).not.toMatch(/(warning|destructive|success|primary)/);
+  });
+
+  it.each(Object.entries(TICKET_TYPE_CHIP_CLASS))('type %s is neutral', (_type, classes) => {
+    expect(classes).not.toMatch(/(warning|destructive|success|primary|info)/);
+  });
+
+  it('urgent stands out from high, and high from low, without colour', () => {
+    expect(priorityConfig.urgent.color).toContain('bg-foreground');
+    expect(priorityConfig.high.color).not.toBe(priorityConfig.low.color);
   });
 });
 

@@ -21,7 +21,7 @@ function formatTimestamp(value: string | null): string {
 }
 
 export class WorkspaceDeviceIndex extends WorkspaceBaseElement {
-  #api: WorkspaceApi = createWorkspaceApi();
+  #api: WorkspaceApi = createWorkspaceApi(() => this.hostApi);
   #context: DeviceDetailTabContextV1 | null = null;
 
   set context(value: unknown) {
@@ -80,6 +80,7 @@ export class WorkspaceDeviceIndex extends WorkspaceBaseElement {
     const manage = this.el('button', { text: 'Manage sources', attrs: { type: 'button' } });
     manage.addEventListener('click', () => {
       // Navigation goes through the typed host event — never window.location.
+      // `path` is the full URL; the manifest declares this page as `/sources`.
       dispatchExtensionHostEvent(this, {
         version: 1,
         type: 'navigate',

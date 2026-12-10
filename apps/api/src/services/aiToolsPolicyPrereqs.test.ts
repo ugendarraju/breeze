@@ -12,6 +12,8 @@ const { insertMock, updateMock, selectMock, resolvePolicyDeviceIdsMock, schedule
   schedulePolicyDevicesMock: vi.fn().mockResolvedValue(['job-1']),
 }));
 
+// The Breeze-managed org refusal is classified elsewhere (protectedOrg.test.ts); an ordinary org here.
+vi.mock('./unassignedPool/protectedOrg', () => ({ managedOrgRefusal: vi.fn(async () => null) }));
 vi.mock('../jobs/peripheralJobs', () => ({
   resolvePeripheralPolicyDeviceIds: resolvePolicyDeviceIdsMock,
   schedulePeripheralPolicyDevices: schedulePolicyDevicesMock,
@@ -34,6 +36,9 @@ vi.mock('../db', () => ({
   },
 }));
 
+// Cut middleware/auth's transitive pull on the full schema barrel (via the
+// MFA gate). The gate itself is covered by aiToolMfaGate.routeParity.contract.test.ts.
+vi.mock('../middleware/auth', () => ({ hasSatisfiedMfa: () => true }));
 vi.mock('../db/schema/patches', () => ({
   patchPolicies: {
     id: 'patchPolicies.id',
@@ -746,6 +751,30 @@ describe('manage_backup_configs S3 endpoint validation (Sentry BREEZE-P residual
     expect(setArg.approvalGeneration).toBeDefined();
   });
 
+  it('refuses an update to a backup config of the Quick Support org and writes nothing', async () => {
+    const { managedOrgRefusal } = await import('./unassignedPool/protectedOrg');
+    vi.mocked(managedOrgRefusal).mockResolvedValueOnce({
+      error: 'The Quick Support organization is managed by Breeze and cannot be changed here',
+      code: 'ORG_PROTECTED',
+    });
+    mockSelectReturns({
+      id: BACKUP_CONFIG_ID,
+      orgId: ORG_ID,
+      name: 'S3 backup',
+      provider: 's3',
+      providerConfig: { bucket: 'backups', region: 'us-east-1' },
+    });
+    mockUpdate();
+    const output = await getBackupConfigsTool().handler(
+      { action: 'update', configId: BACKUP_CONFIG_ID, providerConfig: { bucket: 'elsewhere', region: 'us-east-1' } },
+      makeOrgAuth()
+    );
+
+    expect(JSON.parse(output)).toMatchObject({ code: 'ORG_PROTECTED' });
+    expect(managedOrgRefusal).toHaveBeenCalledWith(ORG_ID);
+    expect(updateMock).not.toHaveBeenCalled();
+  });
+
   // An endpoint-only (or bucket-only) update used to replace providerConfig
   // wholesale, so any stored field the caller didn't mention was silently
   // deleted — including accessKey/secretKey. These pin the merge-preserve fix.
@@ -1301,5 +1330,75 @@ describe('manage_software_policies update refuses a generated (security_agents) 
     );
     expect(JSON.parse(output).success).toBe(true);
     expect(updateMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('manage_backup_configs refuses local destinations on a network share', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it.each(['\\\\nas\\breeze', '//nas/breeze', '\\\\?\\UNC\\nas\\breeze', '\\\\?\\C:\\breeze', '\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\breeze'])('create refuses %s before writing', async (path) => {
+    mockInsertReturns({ id: BACKUP_CONFIG_ID, name: 'NAS', provider: 'local', providerConfig: { path } });
+    const output = await getBackupConfigsTool().handler(
+      { action: 'create', name: 'NAS', type: 'file', provider: 'local', providerConfig: { path } },
+      makeOrgAuth(),
+    );
+    expect(JSON.parse(output).error).toMatch(/not supported/);
+    expect(insertMock).not.toHaveBeenCalled();
+    expect(recordCredentialChangeMock).not.toHaveBeenCalled();
+  });
+
+  it.each([[{ Path: '\\\\nas\\breeze' }], [{ PATH: '\\\\nas\\breeze' }], [{}]])('create refuses local settings %j', async (providerConfig) => {
+    mockInsertReturns({ id: BACKUP_CONFIG_ID, name: 'NAS', provider: 'local', providerConfig });
+    const output = await getBackupConfigsTool().handler(
+      { action: 'create', name: 'NAS', type: 'file', provider: 'local', providerConfig },
+      makeOrgAuth(),
+    );
+    expect(JSON.parse(output).error).toBeTruthy();
+    expect(insertMock).not.toHaveBeenCalled();
+  });
+
+  it('update refuses a differently spelled path key merged into a local destination', async () => {
+    mockSelectReturns({ id: BACKUP_CONFIG_ID, orgId: ORG_ID, name: 'Disk', provider: 'local', providerConfig: { path: '/var/backups/breeze' } });
+    mockUpdate();
+    const output = await getBackupConfigsTool().handler(
+      { action: 'update', configId: BACKUP_CONFIG_ID, providerConfig: { Path: '\\\\nas\\breeze' } },
+      makeOrgAuth(),
+    );
+    expect(JSON.parse(output).error).toBeTruthy();
+    expect(updateMock).not.toHaveBeenCalled();
+  });
+
+  it('update refuses moving a local destination onto a share', async () => {
+    mockSelectReturns({ id: BACKUP_CONFIG_ID, orgId: ORG_ID, name: 'Disk', provider: 'local', providerConfig: { path: '/var/backups/breeze' } });
+    mockUpdate();
+    const output = await getBackupConfigsTool().handler(
+      { action: 'update', configId: BACKUP_CONFIG_ID, providerConfig: { path: '\\\\nas\\breeze' } },
+      makeOrgAuth(),
+    );
+    expect(JSON.parse(output).error).toMatch(/not supported/);
+    expect(updateMock).not.toHaveBeenCalled();
+  });
+
+  it('update refuses switching a destination to local on a share', async () => {
+    mockSelectReturns({ id: BACKUP_CONFIG_ID, orgId: ORG_ID, name: 'S3', provider: 's3', providerConfig: { bucket: 'b', region: 'us-east-1' } });
+    mockUpdate();
+    const output = await getBackupConfigsTool().handler(
+      { action: 'update', configId: BACKUP_CONFIG_ID, provider: 'local', providerConfig: { path: '//nas/breeze' } },
+      makeOrgAuth(),
+    );
+    expect(JSON.parse(output).error).toMatch(/not supported/);
+    expect(updateMock).not.toHaveBeenCalled();
+  });
+
+  it('a rename of a saved share destination still saves', async () => {
+    mockSelectReturns({ id: BACKUP_CONFIG_ID, orgId: ORG_ID, name: 'NAS', provider: 'local', providerConfig: { path: '\\\\nas\\breeze' } });
+    mockUpdate();
+    const output = await getBackupConfigsTool().handler(
+      { action: 'update', configId: BACKUP_CONFIG_ID, name: 'NAS (retired)' },
+      makeOrgAuth(),
+    );
+    expect(JSON.parse(output).success).toBe(true);
   });
 });

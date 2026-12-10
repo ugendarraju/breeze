@@ -3,10 +3,15 @@ import { z } from 'zod';
 import { zValidator } from '../lib/validation';
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db, withDbTransaction } from '../db';
+import { managedOrgRefusal } from '../services/unassignedPool/protectedOrg';
 import { organizations, partners, portalUsers, tickets, ticketComments, assetCheckouts } from '../db/schema';
 import { linkLoginToContact, type LoginContactOutcome } from '../services/contacts/loginLink';
 import { requireMfa, requirePermission, requireScope, type AuthContext } from '../middleware/auth';
-import { PERMISSIONS } from '../services/permissions';
+import { PERMISSIONS, type UserPermissions } from '../services/permissions';
+import {
+  ContactReceivesScheduledReportsError,
+  type ReportRecipientAuthority,
+} from '../services/contacts/reportRecipientAddress';
 import { writeRouteAudit } from '../services/auditEvents';
 import { getEmailService } from '../services/email';
 import { partnerEmailCustomFromSettings, type PartnerEmailCustom } from '../services/emailTemplates/renderPartnerEmail';
@@ -19,6 +24,8 @@ import {
   PortalAccountTransitionError,
   initialPortalAccountState,
   isBulkInviteEligible,
+  isPasswordEligible,
+  passwordUsableFor,
   planPortalAccountTransition,
   type PortalAccountFacts,
   type PortalAccountTarget,
@@ -37,11 +44,12 @@ import {
   type PortalInviteErrorCode,
 } from '@breeze/shared';
 import { listPortalUsersForOrg } from '../services/portalUserDirectory';
-import { portalUserHasIdentitySql } from '../services/portalUserIdentities';
-import { isSsoOnlyStranded, resolveInviteSignInMethods } from '../services/portalSsoOnly';
+import { portalUserHasIdentitySql, portalUserHasUsableIdentitySql } from '../services/portalUserIdentities';
+import { isSsoOnlyStranded, resolveInviteSignInMethods, type InviteSignInMethods } from '../services/portalSsoOnly';
 import { normalizeContactEmail } from '../services/contacts/crud';
 import {
   bindContactLoginForInvite,
+  dropPortalRoleForRemovedLogin,
   loadOrgContactsForPortalInvite,
   lockPortalInviteAddresses,
   ContactGoneError,
@@ -78,8 +86,25 @@ async function resolveAccessibleOrg(c: any): Promise<{ id: string } | Response> 
   return { id };
 }
 
+/**
+ * resolveAccessibleOrg for a write that grants or restores portal sign-in to
+ * the org: also refuses a Breeze-managed org (409). The list and DELETE keep
+ * resolveAccessibleOrg.
+ */
+async function resolveWritableOrg(c: any): Promise<{ id: string } | Response> {
+  const org = await resolveAccessibleOrg(c);
+  if (org instanceof Response) return org;
+  const refusal = await managedOrgRefusal(org.id);
+  if (refusal) return c.json(refusal, 409);
+  return org;
+}
+
+// W8 (#11385, plan D3): both identity facts. `hasExternalIdentity` (ANY row)
+// is "identity-managed" — every invite writer refuses such an account;
+// `hasUsableExternalIdentity` (an ENABLED row) is "has a credential" —
+// msp_reactivate. Classified in __tests__/portalIdentityFacts.contract.test.ts.
 async function getOrgScopedPortalUser(orgId: string, userId: string) {
-  const [row] = await db.select({ id: portalUsers.id, orgId: portalUsers.orgId, email: portalUsers.email, name: portalUsers.name, passwordHash: portalUsers.passwordHash, authMethod: portalUsers.authMethod, status: portalUsers.status, authEpoch: portalUsers.authEpoch, browserAccess: portalUsers.browserAccess, hasExternalIdentity: portalUserHasIdentitySql() })
+  const [row] = await db.select({ id: portalUsers.id, orgId: portalUsers.orgId, email: portalUsers.email, name: portalUsers.name, passwordHash: portalUsers.passwordHash, authMethod: portalUsers.authMethod, status: portalUsers.status, disabledBy: portalUsers.disabledBy, authEpoch: portalUsers.authEpoch, browserAccess: portalUsers.browserAccess, contactId: portalUsers.contactId, hasExternalIdentity: portalUserHasIdentitySql(), hasUsableExternalIdentity: portalUserHasUsableIdentitySql() })
     .from(portalUsers).where(and(eq(portalUsers.id, userId), eq(portalUsers.orgId, orgId))).limit(1);
   return row ?? null;
 }
@@ -93,9 +118,23 @@ async function getOrgScopedPortalUser(orgId: string, userId: string) {
 // overwriting the newer state.
 // ---------------------------------------------------------------------------
 
-type AccountRow = { status: string; browserAccess: string; authMethod: string; passwordHash: string | null; hasExternalIdentity: boolean };
+type AccountRow = {
+  status: string;
+  browserAccess: string;
+  authMethod: string;
+  passwordHash: string | null;
+  hasExternalIdentity: boolean;
+  /** W8: only getOrgScopedPortalUser selects it; absent elsewhere (read as false). */
+  hasUsableExternalIdentity?: boolean;
+  disabledBy?: PortalAccountFacts['disabledBy'];
+};
 
-function accountFacts(row: AccountRow): PortalAccountFacts {
+/**
+ * `passwordUsable` (W8 D3) needs the org's effective password mode, so only a
+ * caller planning `msp_reactivate` resolves and passes it; the other writers
+ * never read it.
+ */
+function accountFacts(row: AccountRow, passwordUsable?: boolean): PortalAccountFacts {
   return {
     status: row.status,
     browserAccess: row.browserAccess,
@@ -104,13 +143,17 @@ function accountFacts(row: AccountRow): PortalAccountFacts {
     // Identities release B (W3): EXISTS over portal_user_identities, selected
     // with portalUserHasIdentitySql() by every reader in this file.
     hasExternalIdentity: row.hasExternalIdentity,
+    // W8 (D3): an ENABLED identity (portalUserHasUsableIdentitySql).
+    hasUsableExternalIdentity: Boolean(row.hasUsableExternalIdentity),
+    disabledBy: row.disabledBy ?? null,
+    ...(passwordUsable !== undefined ? { passwordUsable } : {}),
   };
 }
 
 /** The target, or a refusal response carrying the transition's message and code. */
-function planOrRefuse(c: any, row: AccountRow, writer: PortalAccountWriter): PortalAccountTarget | Response {
+function planOrRefuse(c: any, row: AccountRow, writer: PortalAccountWriter, passwordUsable?: boolean): PortalAccountTarget | Response {
   try {
-    return planPortalAccountTransition(accountFacts(row), writer);
+    return planPortalAccountTransition(accountFacts(row, passwordUsable), writer);
   } catch (error) {
     if (error instanceof PortalAccountTransitionError) {
       return c.json({ error: error.message, code: error.code }, error.httpStatus);
@@ -119,12 +162,30 @@ function planOrRefuse(c: any, row: AccountRow, writer: PortalAccountWriter): Por
   }
 }
 
+/**
+ * The planned state columns. `disabledBy` always travels with `status` (W8 D2,
+ * CHECK portal_users_disabled_by_status_chk): msp_disable sets 'msp', every
+ * transition out of disabled clears it.
+ */
 function stateSet(target: PortalAccountTarget) {
   return {
     status: target.status,
     browserAccess: target.browserAccess,
+    disabledBy: target.disabledBy,
     ...(target.bumpEpoch ? { authEpoch: sql`${portalUsers.authEpoch} + 1` } : {}),
   };
+}
+
+/**
+ * W8 (D3): whether the account's password can sign in for msp_reactivate — a
+ * hash, password-eligible, and the org's effective password mode `allowed`
+ * (resolveInviteSignInMethods reads exactly that, in a savepoint). Only read
+ * when it can matter: reactivating a disabled account that holds a hash.
+ */
+async function reactivationPasswordUsable(orgId: string, row: AccountRow): Promise<boolean> {
+  if (row.status !== 'disabled' || !row.passwordHash || !isPasswordEligible(row)) return false;
+  const methods = await resolveInviteSignInMethods(orgId);
+  return passwordUsableFor({ hasPasswordHash: true, authMethod: row.authMethod }, methods.password ? 'allowed' : 'sso_only');
 }
 
 /** The epoch guard matched nothing: the row changed between our read and our write. */
@@ -146,14 +207,15 @@ async function hasPortalUserReferences(userId: string): Promise<boolean> {
  * row's CURRENT auth_epoch — pass the epoch the write returned) and email it.
  *
  * The email offers what the org's effective policy allows (W4 #11381, spec
- * §5.5): "Sign in with Microsoft" (the same invite link with
- * `&method=microsoft`) when Microsoft is effective, and a password only while
- * password sign-in is allowed. A policy read that fails sends nothing (false),
+ * §5.5, W7 D12): "Sign in with Microsoft" (the same invite link with
+ * `&method=microsoft`) when Microsoft is effective, "Sign in with Google"
+ * (`&method=google`) when Google is, and a password only while password
+ * sign-in is allowed. A policy read that fails sends nothing (false),
  * like a missing token store: never an invite offering the wrong methods. The
  * read runs in its own savepoint, so catching it leaves the request usable.
  */
 export async function issueAndSendInvite(c: any, orgId: string, user: { id: string; email: string; authEpoch: number }, orgName: string | null, inviterName: string | null | undefined, message?: string): Promise<boolean> {
-  let methods: { microsoft: boolean; password: boolean };
+  let methods: InviteSignInMethods;
   try {
     methods = await resolveInviteSignInMethods(orgId);
   } catch (err) {
@@ -198,12 +260,15 @@ export async function issueAndSendInvite(c: any, orgId: string, user: { id: stri
       to: user.email,
       inviteUrl,
       microsoftUrl: methods.microsoft ? `${inviteUrl}&method=microsoft` : undefined,
+      googleUrl: methods.google ? `${inviteUrl}&method=google` : undefined,
       passwordAllowed: methods.password,
       orgName: orgName ?? undefined,
       inviterName: inviterName ?? undefined,
       message,
       partnerId,
       partnerName,
+      // Internal (#12249): staff invite, or a staff-approved access request.
+      trigger: 'internal',
       custom,
     });
     return true;
@@ -300,7 +365,16 @@ function bindFailureResponse(c: any, err: unknown): Response {
   if (err instanceof PortalLoginChangedError) return concurrentChange(c);
   // Fail closed on an unknown stored status / browser_access (W2 state module).
   if (err instanceof PortalAccountTransitionError) return c.json({ error: err.message, code: err.code }, err.httpStatus);
+  // The portal role would make a report series send to this contact, which
+  // the inviter may not arrange (report export permission + MFA, and access
+  // covering the report). The bind's savepoint already rolled back.
+  if (err instanceof ContactReceivesScheduledReportsError) return c.json({ error: err.message, code: err.code }, 403);
   throw err;
+}
+
+/** The inviter, for the scheduled-report recipient rule on the contact the invite binds. */
+function inviterAuthority(c: any): ReportRecipientAuthority {
+  return { auth: c.get('auth') as AuthContext, permissions: c.get('permissions') as UserPermissions | undefined };
 }
 
 async function purgeLoginSessions(userId: string): Promise<void> {
@@ -433,12 +507,14 @@ async function resolveInviteContact(
   normalizedEmail: string,
   name: string | null,
   actorUserId: string,
+  authority: ReportRecipientAuthority,
 ): Promise<{ contactId: string | null; link: InviteContactLink }> {
   const { contactId, outcome } = await linkLoginToContact(db, {
     orgId,
     email: normalizedEmail,
     name,
-    actor: { userId: actorUserId },
+    actor: { userId: actorUserId, reportRecipientAuthority: authority },
+    createdVia: 'staff',
     // Stated explicitly rather than left to the default: an invite really is
     // granting portal access, which is what earns the role — the add-in path
     // deliberately passes [] because it grants none.
@@ -446,6 +522,27 @@ async function resolveInviteContact(
     unionRoles: ['portal'],
   });
   return { contactId, link: outcome };
+}
+
+/**
+ * {@link resolveInviteContact}, with the scheduled-report recipient refusal as
+ * a 403. The contact write refuses before its first write (only an advisory
+ * lock precedes it), so nothing has been written when this answers; any other
+ * error is rethrown.
+ */
+async function resolveInviteContactOrRefuse(
+  c: any,
+  orgId: string,
+  normalizedEmail: string,
+  name: string | null,
+  actorUserId: string,
+): Promise<{ contactId: string | null; link: InviteContactLink } | Response> {
+  try {
+    return await resolveInviteContact(orgId, normalizedEmail, name, actorUserId, inviterAuthority(c));
+  } catch (err) {
+    if (err instanceof ContactReceivesScheduledReportsError) return c.json({ error: err.message, code: err.code }, 403);
+    throw err;
+  }
 }
 
 export function registerOrgPortalUsersRoutes(orgRoutes: Hono) {
@@ -459,7 +556,7 @@ export function registerOrgPortalUsersRoutes(orgRoutes: Hono) {
   });
 
   orgRoutes.post('/organizations/:id/portal-users/invite', requireScope('partner', 'system'), requireOrgWrite, requireMfa(), zValidator('json', invitePortalUserSchema), async (c) => {
-    const org = await resolveAccessibleOrg(c);
+    const org = await resolveWritableOrg(c);
     if (org instanceof Response) return org;
     const auth = c.get('auth') as AuthContext;
     const { email, name, message, contactId } = c.req.valid('json');
@@ -487,7 +584,7 @@ export function registerOrgPortalUsersRoutes(orgRoutes: Hono) {
           contact,
           normalizedEmail: contactEmail,
           name: name ?? null,
-          actor: { userId: auth.user.id },
+          actor: { userId: auth.user.id, reportRecipientAuthority: inviterAuthority(c) },
           now: new Date(),
         }));
       } catch (err) {
@@ -543,7 +640,8 @@ export function registerOrgPortalUsersRoutes(orgRoutes: Hono) {
       if (existing.contactId) {
         contactLink = 'kept';
       } else {
-        const resolved = await resolveInviteContact(org.id, normalizedEmail, name ?? null, auth.user.id);
+        const resolved = await resolveInviteContactOrRefuse(c, org.id, normalizedEmail, name ?? null, auth.user.id);
+        if (resolved instanceof Response) return resolved;
         contactLink = resolved.link;
         if (resolved.contactId) contactPatch.contactId = resolved.contactId;
       }
@@ -558,7 +656,8 @@ export function registerOrgPortalUsersRoutes(orgRoutes: Hono) {
       userId = moved.id;
       authEpoch = moved.authEpoch;
     } else {
-      const resolved = await resolveInviteContact(org.id, normalizedEmail, name ?? null, auth.user.id);
+      const resolved = await resolveInviteContactOrRefuse(c, org.id, normalizedEmail, name ?? null, auth.user.id);
+      if (resolved instanceof Response) return resolved;
       contactLink = resolved.link;
       const [created] = await db.insert(portalUsers).values({ orgId: org.id, email: normalizedEmail, name: name ?? null, passwordHash: null, authMethod: 'password', ...initialPortalAccountState('msp_invite'), invitedBy: auth.user.id, invitedAt: now, contactId: resolved.contactId }).returning({ id: portalUsers.id, authEpoch: portalUsers.authEpoch });
       userId = created!.id;
@@ -578,19 +677,27 @@ export function registerOrgPortalUsersRoutes(orgRoutes: Hono) {
   });
 
   orgRoutes.patch('/organizations/:id/portal-users/:userId', requireScope('partner', 'system'), requireOrgWrite, requireMfa(), zValidator('json', updatePortalUserSchema), async (c) => {
-    const org = await resolveAccessibleOrg(c);
-    if (org instanceof Response) return org;
     const body = c.req.valid('json');
+    // Disabling, and nothing else, only removes access, so it is not refused
+    // on a Breeze-managed org: a portal login written there before the
+    // refusal must stay removable (DELETE refuses a user with history).
+    // Reactivation and profile edits still are.
+    const disableOnly = Object.keys(body).length === 1 && body.status === 'disabled';
+    const org = disableOnly ? await resolveAccessibleOrg(c) : await resolveWritableOrg(c);
+    if (org instanceof Response) return org;
     if (Object.keys(body).length === 0) return c.json({ error: 'No updates provided' }, 400);
     const target = await getOrgScopedPortalUser(org.id, c.req.param('userId')!);
     if (!target) return c.json({ error: 'Portal user not found' }, 404);
     const { status: requestedStatus, ...profileFields } = body;
     // status 'disabled' → msp_disable; 'active' → msp_reactivate, which may
-    // land on 'invited' for an account with no credential (plan D4) and
-    // refuses an invited account (invited → active is accept-invite only).
+    // land on 'invited' for an account with no USABLE credential (plan D4; W8
+    // D3: a disabled identity, or a hash under sso_only, is none) and refuses
+    // an invited account (invited → active is accept-invite only).
     let plan: PortalAccountTarget | null = null;
     if (requestedStatus !== undefined) {
-      const planned = planOrRefuse(c, target, requestedStatus === 'disabled' ? 'msp_disable' : 'msp_reactivate');
+      const planned = requestedStatus === 'disabled'
+        ? planOrRefuse(c, target, 'msp_disable')
+        : planOrRefuse(c, target, 'msp_reactivate', await reactivationPasswordUsable(org.id, target));
       if (planned instanceof Response) return planned;
       plan = planned;
     }
@@ -615,7 +722,7 @@ export function registerOrgPortalUsersRoutes(orgRoutes: Hono) {
   });
 
   orgRoutes.post('/organizations/:id/portal-users/:userId/resend-invite', requireScope('partner', 'system'), requireOrgWrite, requireMfa(), async (c) => {
-    const org = await resolveAccessibleOrg(c);
+    const org = await resolveWritableOrg(c);
     if (org instanceof Response) return org;
     const auth = c.get('auth') as AuthContext;
     const target = await getOrgScopedPortalUser(org.id, c.req.param('userId')!);
@@ -646,7 +753,7 @@ export function registerOrgPortalUsersRoutes(orgRoutes: Hono) {
   });
 
   orgRoutes.post('/organizations/:id/portal-users/bulk-invite', requireScope('partner', 'system'), requireOrgWrite, requireMfa(), zValidator('json', bulkInvitePortalUsersSchema), async (c) => {
-    const org = await resolveAccessibleOrg(c);
+    const org = await resolveWritableOrg(c);
     if (org instanceof Response) return org;
     const auth = c.get('auth') as AuthContext;
     const { userIds } = c.req.valid('json');
@@ -693,17 +800,18 @@ export function registerOrgPortalUsersRoutes(orgRoutes: Hono) {
     return c.json({ data: results });
   });
 
-  // W4 (#11381, spec §5.11): "Send Microsoft sign-in invite" to stranded
-  // accounts (no identity, so `sso_only` leaves them unable to sign in).
-  // Sequential, one result per unique id, in request order.
+  // W4 (#11381, spec §5.11): "Send SSO sign-in invite" to stranded accounts
+  // (no identity of any provider, so `sso_only` leaves them unable to sign
+  // in). Available while Microsoft or Google is effective (W7 D12); the email
+  // offers whichever are. Sequential, one result per unique id, in request order.
   orgRoutes.post('/organizations/:id/portal-users/sso-invite', requireScope('partner', 'system'), requireOrgWrite, requireMfa(), zValidator('json', ssoInviteSchema), async (c) => {
-    const org = await resolveAccessibleOrg(c);
+    const org = await resolveWritableOrg(c);
     if (org instanceof Response) return org;
     const auth = c.get('auth') as AuthContext;
     const ids = [...new Set(c.req.valid('json').portalUserIds)];
     const methods = await resolveInviteSignInMethods(org.id);
-    if (!methods.microsoft) {
-      return c.json({ error: 'Microsoft sign-in is not available for this organization.', code: PORTAL_SSO_INVITE_UNAVAILABLE }, 409);
+    if (!methods.microsoft && !methods.google) {
+      return c.json({ error: 'Single sign-on is not available for this organization.', code: PORTAL_SSO_INVITE_UNAVAILABLE }, 409);
     }
     const orgName = await readOrgName(org.id);
     const results: Array<{ portalUserId: string } & SsoInviteResult> = [];
@@ -726,7 +834,7 @@ export function registerOrgPortalUsersRoutes(orgRoutes: Hono) {
   // state module's msp_grant_browser_access writer: no epoch bump, so the
   // person's add-in sessions keep working; disabled / invited are refused.
   orgRoutes.post('/organizations/:id/portal-users/:userId/browser-access', requireScope('partner', 'system'), requireOrgWrite, requireMfa(), async (c) => {
-    const org = await resolveAccessibleOrg(c);
+    const org = await resolveWritableOrg(c);
     if (org instanceof Response) return org;
     const target = await getOrgScopedPortalUser(org.id, c.req.param('userId')!);
     if (!target) return c.json({ error: 'Portal user not found' }, 404);
@@ -746,7 +854,7 @@ export function registerOrgPortalUsersRoutes(orgRoutes: Hono) {
   // Batch "Give portal access" from the Contacts tab (W1, #11378). Always 200
   // once validation and reach pass, with exactly one result per unique id.
   orgRoutes.post('/organizations/:id/portal-users/invite-contacts', requireScope('partner', 'system'), requireOrgWrite, requireMfa(), zValidator('json', inviteContactsToPortalSchema), async (c) => {
-    const org = await resolveAccessibleOrg(c);
+    const org = await resolveWritableOrg(c);
     if (org instanceof Response) return org;
     const auth = c.get('auth') as AuthContext;
     const ids = [...new Set(c.req.valid('json').contactIds)];
@@ -792,7 +900,8 @@ export function registerOrgPortalUsersRoutes(orgRoutes: Hono) {
         await lockPortalInviteAddresses(db, org.id, eligible.map((e) => e.email));
         for (const { contact, email } of eligible) {
           decisions.set(contact.id, await bindContactLoginForInvite(db, {
-            orgId: org.id, contact, normalizedEmail: email, name: null, actor: { userId: auth.user.id }, now,
+            orgId: org.id, contact, normalizedEmail: email, name: null,
+            actor: { userId: auth.user.id, reportRecipientAuthority: inviterAuthority(c) }, now,
           }));
         }
       });
@@ -854,7 +963,14 @@ export function registerOrgPortalUsersRoutes(orgRoutes: Hono) {
     if (await hasPortalUserReferences(target.id)) {
       return c.json({ error: 'This user has ticket or asset history. Disable them instead of deleting.' }, 409);
     }
-    await db.delete(portalUsers).where(eq(portalUsers.id, target.id));
+    // The contact's `portal` role follows the login: removed in the same
+    // transaction as the delete (#11599).
+    await withDbTransaction(async () => {
+      await db.delete(portalUsers).where(eq(portalUsers.id, target.id));
+      if (target.contactId) {
+        await dropPortalRoleForRemovedLogin(db, { orgId: org.id, contactId: target.contactId, actor: { userId: (c.get('auth') as AuthContext).user.id } });
+      }
+    });
     writeRouteAudit(c, { orgId: org.id, action: 'organization.portal_user.delete', resourceType: 'portal_user', resourceId: target.id, details: { email: target.email } });
     return c.json({ data: { id: target.id, deleted: true } });
   });

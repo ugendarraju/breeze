@@ -18,7 +18,8 @@ import {
 import { beginSessionInvalidation } from './sessionAuthority';
 import { noteServerDate } from './serverClock';
 import { AUTH_TOKEN_KEY, NATIVE_AUTH_BINDING_KEY } from './authSessionKeys';
-import { createTokenRefresher } from './tokenRefresh';
+import { createDetailedTokenRefresher } from './tokenRefresh';
+import { REFRESH_UNAVAILABLE_CODE, REFRESH_UNAVAILABLE_MESSAGE } from './refreshVerdict';
 
 export const FALLBACK_API_BASE_URL =
   process.env.EXPO_PUBLIC_API_URL || 'http://localhost:3001';
@@ -121,6 +122,8 @@ export interface Device {
   publicIp?: string;
   openAlertCount?: number;
   openTicketCount?: number;
+  /** Server-decided Wake button availability (#10838); absent = show it. */
+  wakeAvailability?: { show: boolean; mode: string; state: string; testWakeAllowed: boolean; flaggedTimeouts: boolean };
 }
 
 export interface User {
@@ -350,6 +353,8 @@ type MobileDeviceRecord = {
   publicIp?: string | null;
   openAlertCount?: number | null;
   openTicketCount?: number | null;
+  /** Sent by the core detail route (`GET /api/v1/devices/:id`, #10838). */
+  wakeAvailability?: Device['wakeAvailability'] | null;
 };
 
 // Token management
@@ -548,11 +553,22 @@ async function requestWithPrefix<T>(
         && canRefreshFor(prefix, endpoint)
       ) {
         retriedAuth = true;
-        const fresh = await refreshAccessToken();
+        const refreshed = await refreshAccessTokenDetailed();
         assertCurrentSession(capturedGeneration);
-        if (fresh) {
-          refreshedToken = fresh;
+        if (refreshed.kind === 'refreshed') {
+          refreshedToken = refreshed.token;
           continue;
+        }
+        // No verdict (#13507): the refresh answered 503 or 429, or nothing
+        // arrived. The session is not over, so the caller gets a temporary
+        // failure instead of the original 401; the stored token is untouched
+        // and the next request presents it to /auth/refresh again.
+        if (refreshed.kind === 'no_verdict') {
+          throw new ApiError({
+            message: REFRESH_UNAVAILABLE_MESSAGE,
+            code: REFRESH_UNAVAILABLE_CODE,
+            statusCode: 503,
+          });
         }
       }
       const code = typeof body.code === 'string' ? body.code : undefined;
@@ -680,7 +696,9 @@ function mapDevice(device: MobileDeviceRecord): Device {
     lanIp: device.lanIp ?? undefined,
     publicIp: device.publicIp ?? undefined,
     openAlertCount: device.openAlertCount ?? undefined,
-    openTicketCount: device.openTicketCount ?? undefined
+    openTicketCount: device.openTicketCount ?? undefined,
+    // Without this the screen's Wake gate never sees the server's decision.
+    wakeAvailability: device.wakeAvailability ?? undefined
   };
 }
 
@@ -829,7 +847,13 @@ export async function refreshToken(): Promise<{ token: string }> {
  * aiChat reopens its stream through it, so concurrent 401s share one
  * /auth/refresh. See tokenRefresh.ts for why it is built here.
  */
-export const refreshAccessToken = createTokenRefresher(refreshToken);
+export const refreshAccessTokenDetailed = createDetailedTokenRefresher(refreshToken);
+
+/** The same refresher as a token, or null on any other result. */
+export async function refreshAccessToken(): Promise<string | null> {
+  const result = await refreshAccessTokenDetailed();
+  return result.kind === 'refreshed' ? result.token : null;
+}
 
 export async function changePassword(currentPassword: string, newPassword: string): Promise<void> {
   await requestWithPrefix('/auth/change-password', API_CORE_PREFIX, {

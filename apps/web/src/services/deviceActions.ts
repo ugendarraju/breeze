@@ -24,6 +24,8 @@ export type BulkCommandFailureCode =
   | 'SITE_ACCESS_DENIED'
   | 'DECOMMISSIONED'
   | 'INSERT_FAILED'
+  // The device's organization or partner is not active.
+  | 'TENANT_INACTIVE'
   // The command was created but cancelled before delivery; `message` carries the reason.
   | 'CANCELLED';
 
@@ -57,13 +59,19 @@ export interface BulkCommandResponse {
 export function summarizeBulkCommandFailures(failed: BulkCommandFailed[]): string {
   if (failed.length === 0) return '';
   const buckets: Record<string, number> = {};
+  let tenantInactive = 0;
   for (const f of failed) {
+    if (f.code === 'TENANT_INACTIVE') {
+      tenantInactive += 1;
+      continue;
+    }
     const label = bulkCommandFailureLabel(f.code);
     buckets[label] = (buckets[label] ?? 0) + 1;
   }
-  return Object.entries(buckets)
-    .map(([label, count]) => `${count} ${label}`)
-    .join('; ');
+  const parts = Object.entries(buckets).map(([label, count]) => `${count} ${label}`);
+  // A full sentence, shown as runAction shows the same code, with its count after it.
+  if (tenantInactive > 0) parts.push(`${i18n.t('errors:TENANT_INACTIVE')} (${tenantInactive})`);
+  return parts.join('; ');
 }
 
 function bulkCommandFailureLabel(code: BulkCommandFailureCode): string {
@@ -125,7 +133,9 @@ export type WakeFailureCode =
   | 'RELAY_OVERRIDE_INVALID'
   | 'WS_SEND_FAILED'
   | 'COMMAND_CANCELLED'
-  | 'DEVICE_PENDING_ASSIGNMENT';
+  | 'DEVICE_PENDING_ASSIGNMENT'
+  | 'WAKE_NOT_READY'
+  | 'WAKE_LOOKUP_FAILED';
 
 export interface WakeResponse {
   id: string;
@@ -164,6 +174,10 @@ export function wakeFriendlyErrorMessage(code: string | undefined): string | nul
       return 'Relay agent dropped connection during dispatch. Try again.';
     case 'TARGET_NOT_FOUND':
       return 'Device not found.';
+    case 'WAKE_NOT_READY':
+      return 'This device’s Wake-on-LAN policy only shows wake for devices that are ready. Check the policy’s Wake-on-LAN status.';
+    case 'WAKE_LOOKUP_FAILED':
+      return 'Could not check this device’s Wake-on-LAN policy. Try again.';
     default:
       return null;
   }
@@ -332,6 +346,10 @@ function bulkWakeFailureLabel(failure: BulkWakeFailed): string {
       return i18n.t('devices:devicesPage.wakeSkipReasons.removed');
     case 'RELAY_OVERRIDE_INVALID':
       return i18n.t('devices:devicesPage.wakeSkipReasons.invalidRelay');
+    case 'WAKE_NOT_READY':
+      return i18n.t('devices:devicesPage.wakeSkipReasons.policyNotReady');
+    case 'WAKE_LOOKUP_FAILED':
+      return i18n.t('devices:devicesPage.wakeSkipReasons.policyLookupFailed');
     default:
       return failure.message;
   }
@@ -532,7 +550,22 @@ export type LiveSession = {
   type: string;
   helperConnected: boolean;
   idleMinutes: number | null;
+  /**
+   * The Windows console at the sign-in screen: nobody is signed in and
+   * `username` is ''. A desktop target (connecting shows the sign-in screen);
+   * script pickers leave it out via `scriptTargetSessions`. Absent from agents
+   * older than #13072, which never list that session.
+   */
+  signInScreen?: boolean;
 };
+
+/**
+ * Sessions a user-context script can target: every live session except the
+ * sign-in screen console, which has no user to run as (#13072).
+ */
+export function scriptTargetSessions(sessions: LiveSession[]): LiveSession[] {
+  return sessions.filter((s) => !s.signInScreen);
+}
 
 /**
  * Synchronously probe the device's live interactive sessions (Task 2:

@@ -8,8 +8,6 @@ import { aiAgentRuns } from '../../db/schema';
 import {
   ALERT_CHILD_ORG_REWRITE_TABLES,
   CUSTOM_ORG_REWRITE_TABLES,
-  getDeviceCascadeDeleteTables,
-  DEVICE_DETACH_DEVICE_ID_TABLES,
   getDeviceOrgDenormalizedTables,
   getDeviceOrgMoveDeleteTables,
   CORE_DEVICE_ORG_MOVE_DELETE_TABLES,
@@ -17,6 +15,7 @@ import {
   DEVICE_ORG_FK_CASCADE_TABLES,
   DEVICE_SITE_DENORMALIZED_TABLES,
 } from './core';
+import { getDeviceCascadeDeleteTables, DEVICE_DETACH_DEVICE_ID_TABLES } from '../../services/deviceCascadeTables';
 import { TICKET_ORG_DENORMALIZED_TABLES } from '../../services/ticketOrgMoveLockOrder';
 
 /**
@@ -213,6 +212,8 @@ describe('getDeviceOrgDenormalizedTables() coverage', () => {
       'security_agent_device_status',
       'device_oem_update_status',
       'device_oem_policy_side',
+      'device_volume_usage_daily',
+      'device_volumes',
       'device_wake_attempts',
       'device_wake_status',
     ]);
@@ -388,6 +389,20 @@ describe('device org-move disposition (#8634)', () => {
     ).toEqual([]);
   });
 
+  /**
+   * Move-delete tables whose rows COULD be restamped but must not follow the
+   * device, with the reason. Every entry deletes ephemeral rows only.
+   */
+  const MOVE_DELETE_WITHOUT_SOURCE_ORG_FK: ReadonlyMap<string, string> = new Map([
+    [
+      'helper_principal_tokens',
+      // #13240 W04 (spec §4): a per-person Assist credential is minted for one
+      // org and revoked on a device move; it lives at most an hour and the
+      // agent mints a new one in the target org.
+      'short-lived credentials bound to the source org',
+    ],
+  ]);
+
   it('only deletes tables whose rows name a source-org row through a composite (x, org_id) FK', () => {
     // A move-delete table discards the device's rows on every org move. That
     // is only justified when a restamp is unrepresentable: a composite FK that
@@ -397,6 +412,7 @@ describe('device org-move disposition (#8634)', () => {
     const unjustified = CORE_DEVICE_ORG_MOVE_DELETE_TABLES.filter((name) => {
       const table = tableByName.get(name);
       if (!table) return false; // covered by the stale-entry test above
+      if (MOVE_DELETE_WITHOUT_SOURCE_ORG_FK.has(name)) return false;
       return !getTableConfig(table).foreignKeys.some((fk) => {
         const ref = fk.reference();
         const target = getTableName(ref.foreignTable);

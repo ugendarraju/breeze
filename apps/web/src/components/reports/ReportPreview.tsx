@@ -10,10 +10,21 @@ import {
   FileText
 } from 'lucide-react';
 import { cn, widthPercentClass } from '@/lib/utils';
-import { formatDateTime } from '@/lib/dateTimeFormat';
+import { formatDate, formatDateTime } from '@/lib/dateTimeFormat';
+import { isDateOnly } from '@/lib/dateOnly';
+import { DISPLAY_ACRONYMS } from '@/lib/displayAcronyms';
 import type { ReportType } from './ReportsList';
 import { TicketSlaPerformancePreview } from './TicketSlaPerformancePreview';
+import HardwareLifecycleStoragePreview from './HardwareLifecycleStoragePreview';
 import { useTranslation } from 'react-i18next';
+import {
+  deviceCountSourcesNote,
+  endpointCoverageCounts,
+  storageReportDay,
+  type HardwareLifecycleStorageSection,
+  type ThreatDetectionSummary,
+  type ThreatSourceStatus,
+} from '@breeze/shared';
 
 type PreviewMode = 'table' | 'chart';
 
@@ -99,6 +110,8 @@ export default function ReportPreview({
     if (value === null || value === undefined) return '-';
     if (typeof value === 'boolean') return value ? t('reports.reportPreview.values.yes') : t('reports.reportPreview.values.no');
     if (value instanceof Date) return formatDateTime(value, { timeZone: effectiveTimezone });
+    // A bare calendar date has no instant: format it in UTC so it cannot shift a day (#13284).
+    if (typeof value === 'string' && isDateOnly(value)) return formatDate(value, { timeZone: 'UTC' });
     if (typeof value === 'string' && value.match(/^\d{4}-\d{2}-\d{2}/)) {
       return formatDateTime(value, { timeZone: effectiveTimezone });
     }
@@ -112,8 +125,10 @@ export default function ReportPreview({
     return column
       .replace(/([A-Z])/g, ' $1')
       .replace(/_/g, ' ')
-      .replace(/^./, str => str.toUpperCase())
-      .trim();
+      .trim()
+      .split(/\s+/)
+      .map(word => DISPLAY_ACRONYMS[word.toLowerCase()] ?? word.charAt(0).toUpperCase() + word.slice(1))
+      .join(' ');
   };
 
   if (loading) {
@@ -262,8 +277,15 @@ export default function ReportPreview({
           computers?: { total?: number; byReplacement?: Record<string, number> };
           otherEquipmentCount?: number;
           recommendations?: string[];
+          generatedAt?: string;
+          storage?: HardwareLifecycleStorageSection | null;
         };
         const bands = s.computers?.byReplacement ?? {};
+        // A run stored before the Storage section existed has no `storage` key:
+        // it checked nothing, so it draws no section at all (never "nothing will fill").
+        const storage = typeof s.storage === 'object' && s.storage !== null && !Array.isArray(s.storage) ? s.storage : null;
+        // Relative labels count from the run's own generated day (UTC), never the clock.
+        const storageToday = storageReportDay(s.generatedAt) ?? storageReportDay(data.generatedAt) ?? storage?.forecastsComputedFor ?? null;
         const tiles: { key: string; value: number; tone: string }[] = [
           { key: 'onTrack', value: bands.supported ?? 0, tone: 'text-success' },
           { key: 'dueSoon', value: bands.due_soon ?? 0, tone: 'text-warning' },
@@ -291,6 +313,7 @@ export default function ReportPreview({
                 </ul>
               </div>
             )}
+            {storage && storageToday && <HardwareLifecycleStoragePreview storage={storage} today={storageToday} />}
           </div>
         );
       })()}
@@ -340,11 +363,14 @@ export default function ReportPreview({
             opened?: number | null; resolved?: number | null;
             meanResolveHours?: number | null; carriedIn?: number | null;
           };
-          agentCoverage?: { huntressAgents?: number | null; breezeDevices?: number | null; devicesWithoutAgent?: number | null };
+          agentCoverage?: ThreatDetectionSummary['agentCoverage'];
           dataGaps?: string[];
         };
         const na = t('reports.reportPreview.threatDetection.notMeasured');
         const show = (v: number | null | undefined) => (v === null || v === undefined ? na : String(v));
+        // #12046: the same reconciled device counts the PDF prints (with +
+        // without = managed), from the shared helper so the two cannot drift.
+        const fleet = endpointCoverageCounts(s.agentCoverage);
         const tiles: { key: string; value: string; unmeasured: boolean }[] = [
           { key: 'opened', value: show(s.incidents?.opened), unmeasured: s.incidents?.opened == null },
           { key: 'resolved', value: show(s.incidents?.resolved), unmeasured: s.incidents?.resolved == null },
@@ -355,14 +381,21 @@ export default function ReportPreview({
           ...(s.coverage?.carriedInIncluded === false
             ? []
             : [{ key: 'carriedIn', value: show(s.incidents?.carriedIn), unmeasured: s.incidents?.carriedIn == null }]),
-          { key: 'agents', value: show(s.agentCoverage?.huntressAgents), unmeasured: s.agentCoverage?.huntressAgents == null },
           // Breeze's OWN fleet count, which is measured even when the detection
           // source was never connected — the same tile the PDF prints, so the
           // preview and the delivered artifact cannot disagree.
-          { key: 'breezeDevices', value: show(s.agentCoverage?.breezeDevices), unmeasured: s.agentCoverage?.breezeDevices == null },
-          { key: 'devicesWithoutAgent', value: show(s.agentCoverage?.devicesWithoutAgent), unmeasured: s.agentCoverage?.devicesWithoutAgent == null },
+          { key: 'breezeDevices', value: show(fleet.managed), unmeasured: fleet.managed == null },
+          { key: 'devicesWithAgent', value: show(fleet.withAgent), unmeasured: fleet.withAgent == null },
+          { key: 'devicesWithoutAgent', value: show(fleet.withoutAgent), unmeasured: fleet.withoutAgent == null },
         ];
-        const gaps = Array.isArray(s.dataGaps) ? s.dataGaps.filter(Boolean) : [];
+        // #12046 follow-up: when the device tiles were counted without
+        // Huntress, the same English sentence the PDF prints (generated, like
+        // the dataGaps lines, not a UI string).
+        const sourcesNote = deviceCountSourcesNote(s.agentCoverage, s.coverage?.sourceStatus as ThreatSourceStatus | undefined);
+        const gaps = [
+          ...(Array.isArray(s.dataGaps) ? s.dataGaps.filter(Boolean) : []),
+          ...(sourcesNote ? [sourcesNote] : []),
+        ];
         return (
           <div className="space-y-4" data-testid="threat-detection-summary">
             {gaps.length > 0 && (

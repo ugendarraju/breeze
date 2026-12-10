@@ -303,6 +303,8 @@ type AuthRequest struct {
 	// helpers omit it and are never sent the verb.
 	SupportsPamDialogClose bool `json:"supportsPamDialogClose,omitempty"`
 
+	// Branding sync includes support at version 2 and the tray icon at version 3.
+	PromptIdentityProtocolVersion int `json:"promptIdentityProtocolVersion,omitempty"`
 	// PromptProtocolVersion advertises the prompt host contract this
 	// renderer speaks (ipc.PromptProtocolVersion; absent = 0 = none). The
 	// broker clamps it to its own. Additive (#10190).
@@ -323,6 +325,20 @@ type AuthRequest struct {
 	// prompt host negotiates it to a catalog locale (promptcatalog.Negotiate)
 	// for the strings it renders for this session. Additive (#10190 W03).
 	UILocale string `json:"uiLocale,omitempty"`
+
+	// LogindSessionID and SpawnTicket are presented only by the Linux
+	// per-session desktop helper (#12117): the logind session root spawned it
+	// into, and the single-use ticket root minted for that spawn. The broker
+	// treats both as claims; the ticket is checked against the kernel uid and
+	// root's own record. Any other helper presenting either is refused.
+	LogindSessionID string `json:"logindSessionId,omitempty"`
+	SpawnTicket     string `json:"spawnTicket,omitempty"`
+
+	// PrincipalTokenProtocolVersion is the per-person credential exchange an
+	// Assist build speaks (TypeHelperPrincipalToken); 0 or absent = none. The
+	// agent sends a per-person credential only to a session advertising 1 or
+	// more, and only the Assist role can claim it.
+	PrincipalTokenProtocolVersion int `json:"principalTokenProtocolVersion,omitempty"`
 }
 
 // AuthResponse is sent by the root daemon back to the user helper.
@@ -551,6 +567,14 @@ type RevocationLease struct {
 	HardDeadlineUnixMs int64  `json:"hardDeadlineUnixMs"`
 	RenewEverySec      int64  `json:"renewEverySec"`
 	GraceSec           int64  `json:"graceSec"`
+	// ExpiresInMs and HardDeadlineInMs carry the same two deadlines as the
+	// time remaining when the server sent them (#11840). They need no clock
+	// agreement, and when set they win over the absolute fields. Only the
+	// server-payload decoder fills them: the agent hands its helper deadlines
+	// already resolved to this machine's clock, in the absolute fields, so an
+	// older helper reads them correctly too.
+	ExpiresInMs      int64 `json:"expiresInMs,omitempty"`
+	HardDeadlineInMs int64 `json:"hardDeadlineInMs,omitempty"`
 }
 
 // DesktopStartResponse is returned by the user helper after creating the
@@ -751,6 +775,16 @@ type SessionInfoItem struct {
 	// IdleMinutes is minutes since last user input in the session, capped at
 	// one week. Nil when the platform could not measure input idle.
 	IdleMinutes *int `json:"idleMinutes,omitempty"`
+	// SignInScreen marks the physical console session while nobody is signed
+	// in to it (the Windows sign-in screen); Username is then "". It is the
+	// only user-less session listed: pre-allocated RDP sessions with no user
+	// are dropped. A desktop connect to it captures the sign-in screen. With
+	// no user to run as it is no use as a script target; the web script
+	// pickers leave it out (nothing on the agent or API enforces that).
+	// Omitted when false, so every other item keeps its old shape. An older
+	// server passes the item itself through without the flag, as a session
+	// with an empty username (#13072).
+	SignInScreen bool `json:"signInScreen,omitempty"`
 }
 
 // WatchdogPing is sent by the watchdog to the agent to request a liveness check.
@@ -782,6 +816,28 @@ type TokenUpdate struct {
 type HelperTokenUpdate struct {
 	Token     string `json:"token"`
 	ExpiresAt string `json:"expiresAt,omitempty"` // RFC3339, optional
+}
+
+// TypeHelperPrincipalToken carries the signed-in person's own Assist
+// credential (HelperPrincipalToken), sent only to that person's Assist
+// session and only when it advertised PrincipalTokenProtocolVersion >= 1.
+const TypeHelperPrincipalToken = "helper_principal_token"
+
+// HelperPrincipalToken is the per-person Assist credential for the account
+// signed in to the receiving session. An empty Token means the session has no
+// credential now. ExpiresAt is RFC3339. DisplayName is the agent-resolved
+// account name.
+type HelperPrincipalToken struct {
+	Token       string `json:"token"`
+	ExpiresAt   string `json:"expiresAt"`
+	DisplayName string `json:"displayName"`
+}
+
+// TypeAssistRequestsChanged signals a request revision to its owner's Assist session.
+const TypeAssistRequestsChanged = "assist_requests_changed"
+
+type AssistRequestsChanged struct {
+	Revision string `json:"revision"`
 }
 
 // WatchdogCommand is a command forwarded from the watchdog to the agent.
@@ -827,6 +883,13 @@ type StateSync struct {
 	// stale heartbeat (#8934). Same compatibility contract as AuthRejectedAt:
 	// older watchdogs ignore it and LastHeartbeat stays empty.
 	ServerUnavailableAt string `json:"serverUnavailableAt,omitempty"`
+	// ControlPlaneBlockedAt (RFC3339) is set instead of LastHeartbeat when the
+	// agent's heartbeat loop is alive but a network filter is blocking its
+	// control plane (#8868). The watchdog treats a fresh value as "running,
+	// blocked by the network" and does not restart the agent for its stale
+	// heartbeat. Same compatibility contract as ServerUnavailableAt: older
+	// watchdogs ignore it and LastHeartbeat stays empty.
+	ControlPlaneBlockedAt string `json:"controlPlaneBlockedAt,omitempty"`
 }
 
 // IntegrityCheck asks the agent to verify the integrity of the given targets.

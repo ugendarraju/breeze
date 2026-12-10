@@ -4,13 +4,15 @@
 // contract (positional mocks in securityComplianceReport.test.ts):
 //  1 organizations  2 devices  3 security_status  4 s1_agents  5 huntress_agents
 //  6 device_patches pending+severity  [edr gate + edr_endpoints, when allowed]
-//  7 dns  8 backup_configs  9 c2c  10 m365  11 google  12 pam_org_config
+//  7 dns  8 backup_configs  9 c2c (only while c2c_backup is previewed in the feature maturity registry)
+// 10 m365  11 google  12 pam_org_config
 // 13 pam_rules  14 elevation_requests  (15 loadPartnerPolicy)  16 posture snapshot
 // 17 cis (if includeCis)  [17b latest-scan findings, only if includeCisSafeguards]  18 device_patches scanned-set
 import { and, desc, eq, gte, inArray, ne } from 'drizzle-orm';
 import type { z } from 'zod';
 import { db } from '../db';
 import { isEnforcing, loadPartnerPolicy } from './authenticatorPolicy';
+import { isFeatureVisible } from './featureMaturity';
 import {
   backupConfigs,
   backupProviderDevices,
@@ -48,6 +50,7 @@ import { loadBackupConnectionFreshness } from './backupConnectionFreshness';
 import { loadBackupProviderEvidence } from './securityComplianceReportBackupProviders';
 import { EDR_PRODUCT_LABEL, loadEdrDeviceCoverage } from './securityComplianceReportEdr';
 import { classifyDeviceProtection } from './portal/protection';
+import { activeIntegrationIdsByVendor } from './securityIntegrationDisconnect';
 import { notParkedDeviceCondition } from './unassignedPool/selectorPredicate';
 import {
   CIS_BENCHMARK_CHECK_SAFEGUARDS, emptyControlEvidence, safeguardsForCheck, deriveBackupHealth, saasWorkloadLabel,
@@ -162,7 +165,28 @@ export interface PostureEvidence {
   controls: PostureControlEvidence;
   report: {
     reporting: number;
+    /**
+     * Report-only protection figures (#12044). A device is AV-assessed when it
+     * is EDR/AV-assessed (§19.7: a fresh status row, an agent row or a recent
+     * check-in) AND its protection is known — so a device with no status row
+     * and no agent, or a null real-time-protection reading, is NOT ASSESSED
+     * here, never unprotected. So is a device whose only evidence is a stale
+     * status row (not seen recently, no agent), even if that row says
+     * unprotected. `avAssessed` counts AV-assessed devices, `avProtected` the
+     * protected ones, and `unprotected` = avAssessed - avProtected. The shared
+     * `controls.endpoint_protection` (trust page) keeps its §19.7 semantics.
+     */
     unprotected: number;
+    avAssessed: number;
+    avProtected: number;
+    /**
+     * Report-only: EDR-assessed devices with an EDR product — an integration
+     * agent (Huntress, SentinelOne, EDR connector) OR an EDR provider the device
+     * itself reports with real-time protection on, so the figure reconciles with the
+     * product inventory, which lists both (#12044). The shared
+     * `controls.edr_coverage` still counts integration agents only.
+     */
+    edrProtected: number;
     cisIncluded: boolean;
     cisAssessedCount: number;
     edrUnknown: number;
@@ -323,6 +347,9 @@ export async function loadPostureEvidence(
     report: {
       reporting: 0,
       unprotected: 0,
+      avAssessed: 0,
+      avProtected: 0,
+      edrProtected: 0,
       cisIncluded: policy.includeCis,
       cisAssessedCount: 0,
       edrUnknown: 0,
@@ -387,11 +414,15 @@ export async function loadPostureEvidence(
       .from(backupConfigs)
       .where(and(eq(backupConfigs.orgId, orgId), eq(backupConfigs.isActive, true)))
       .limit(1);
-    const [c2c] = await db
-      .select({ status: c2cConnections.status, provider: c2cConnections.provider })
-      .from(c2cConnections)
-      .where(and(eq(c2cConnections.orgId, orgId), eq(c2cConnections.status, 'active')))
-      .limit(1);
+    // Cloud Backup is hidden by default in the feature maturity registry: while it is not
+    // previewed, its connections are not read and the report lists no SaaS backup entry.
+    const [c2c] = isFeatureVisible('c2c_backup')
+      ? await db
+        .select({ status: c2cConnections.status, provider: c2cConnections.provider })
+        .from(c2cConnections)
+        .where(and(eq(c2cConnections.orgId, orgId), eq(c2cConnections.status, 'active')))
+        .limit(1)
+      : [];
     const [m365] = await db
       .select({ status: m365Connections.status })
       .from(m365Connections)
@@ -469,15 +500,25 @@ export async function loadPostureEvidence(
 
   // 4 s1_agents, 5 huntress_agents
   const s1Rows = await db
-    .select({ deviceId: s1Agents.deviceId })
+    .select({ deviceId: s1Agents.deviceId, integrationId: s1Agents.integrationId })
     .from(s1Agents)
     .where(and(eq(s1Agents.orgId, orgId), inArray(s1Agents.deviceId, deviceIds)));
   const huntressRows = await db
-    .select({ deviceId: huntressAgents.deviceId })
+    .select({ deviceId: huntressAgents.deviceId, integrationId: huntressAgents.integrationId })
     .from(huntressAgents)
     .where(and(eq(huntressAgents.orgId, orgId), inArray(huntressAgents.deviceId, deviceIds)));
-  const s1Devices = new Set(s1Rows.map((r) => r.deviceId).filter(isString));
-  const huntressDevices = new Set(huntressRows.map((r) => r.deviceId).filter(isString));
+  // #12726: an agent of a disconnected integration is not managed protection.
+  // The lookup answers only for the integration ids on the rows just read.
+  const active = await activeIntegrationIdsByVendor({
+    sentinelone: s1Rows.map((r) => r.integrationId),
+    huntress: huntressRows.map((r) => r.integrationId),
+  });
+  const s1Devices = new Set(
+    s1Rows.filter((r) => active.sentinelone.has(r.integrationId)).map((r) => r.deviceId).filter(isString),
+  );
+  const huntressDevices = new Set(
+    huntressRows.filter((r) => active.huntress.has(r.integrationId)).map((r) => r.deviceId).filter(isString),
+  );
 
   // 6 device_patches pending + effective severity
   const patchRows = await db
@@ -510,7 +551,7 @@ export async function loadPostureEvidence(
   // Same device scoping as the Huntress/SentinelOne evidence above. The caller
   // decides the gate (a portal run honours the strict portal EDR flag).
   const edrDevices = opts.edrEvidenceAllowed && (await opts.edrEvidenceAllowed())
-    ? await loadEdrDeviceCoverage(orgId, deviceIds)
+    ? await loadEdrDeviceCoverage(orgId, deviceIds, asOf)
     : new Set<string>();
 
   // 7–16 org-wide
@@ -607,9 +648,10 @@ export async function loadPostureEvidence(
   controls.backups_verified = await loadBackupsVerifiedEvidence(orgId, deviceIds, asOf, policy.maxSecurityStatusAgeDays);
 
   let reporting = 0; // devices reporting a security_status row
-  let unprotected = 0;
+  let avAssessed = 0;
+  let avProtected = 0;
+  let edrProtected = 0;
   let edrUnknown = 0;
-  let anyAvUnknown = 0;
   const monitoringCutoff = asOf.getTime() - policy.monitoringWindowHours * 3600_000;
   const evidenceCutoff = asOf.getTime() - policy.maxSecurityStatusAgeDays * 86400000;
 
@@ -644,10 +686,6 @@ export async function loadPostureEvidence(
         });
 
     if (ss) reporting += 1;
-    // The report has no unknown protection bucket. An absent status row (and a
-    // null real-time-protection reading) has always counted as unprotected
-    // here, so preserve that public contract.
-    if (protection !== 'protected') unprotected += 1;
 
     // Firewall/encryption are live device states that stop updating when a device
     // goes offline, so a row older than the cutoff is treated as unknown rather
@@ -662,12 +700,22 @@ export async function loadPostureEvidence(
     const seenRecently = Number.isFinite(lastSeenMs) && lastSeenMs >= evidenceCutoff;
     const epAssessed = ssFresh || isManaged || seenRecently;
     const epEvidenceAt = ssFresh ? ss!.updatedAt : lastSeenAt;
-    if (!epAssessed) {
-      edrUnknown += 1;
-      anyAvUnknown += 1;
-    }
+    if (!epAssessed) edrUnknown += 1;
     bump(controls.edr_coverage, epAssessed, isManaged, epEvidenceAt);
     bump(controls.endpoint_protection, epAssessed, protection === 'protected', epEvidenceAt);
+
+    // Report-only figures (#12044): unknown protection is not assessed, never
+    // unprotected; an EDR the device reports itself counts as EDR coverage.
+    if (epAssessed && protection !== 'unknown') {
+      avAssessed += 1;
+      if (protection === 'protected') avProtected += 1;
+    }
+    // A self-reported EDR counts only while it is protecting (real-time on) and
+    // the row saying so is inside the evidence-age window — the same rule that
+    // marks it active in the product inventory. A product recorded long ago is
+    // not evidence of protection now (#12134).
+    const reportsEdrProduct = ssFresh && categoryForEndpointProvider(ss!.provider) === 'edr' && rtp === true;
+    if (epAssessed && (isManaged || reportsEdrProduct)) edrProtected += 1;
 
     const enc = ss?.encryptionStatus ?? 'unknown';
     bump(controls.disk_encryption, ssFresh && enc !== 'unknown', enc === 'encrypted', ss?.updatedAt);
@@ -758,7 +806,8 @@ export async function loadPostureEvidence(
     deviceProductEvidence.push({
       product: prettySecurityProvider(row.provider),
       category: categoryForEndpointProvider(row.provider),
-      active: row.realTimeProtection === true,
+      // A stale row still lists the product, but not as protecting (#12134).
+      active: row.realTimeProtection === true && withinDays(asOf, row.updatedAt, policy.maxSecurityStatusAgeDays),
       lastSyncStatus: null,
       deviceIds: [row.deviceId]
     });
@@ -778,11 +827,14 @@ export async function loadPostureEvidence(
     controls,
     report: {
       reporting,
-      unprotected,
+      unprotected: avAssessed - avProtected,
+      avAssessed,
+      avProtected,
+      edrProtected,
       cisIncluded: policy.includeCis,
       cisAssessedCount: cisByDevice.size,
       edrUnknown,
-      anyAvUnknown,
+      anyAvUnknown: deviceRows.length - avAssessed,
       orgWide,
       backupProviders,
       vulnByDevice,

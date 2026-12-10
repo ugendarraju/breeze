@@ -1,4 +1,4 @@
-import { Fragment, useState, useCallback, useMemo, useEffect, useRef } from 'react';
+import { Fragment, useState, useCallback, useMemo, useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   MessageSquare,
@@ -39,7 +39,6 @@ import {
   Activity,
   Layers,
   ScrollText,
-  CalendarClock,
   Download,
   ClipboardCheck,
   ScanSearch,
@@ -66,6 +65,8 @@ import {
   Sparkles,
   Workflow,
   Lock,
+  Printer,
+  FlaskConical,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useUiStore } from '../../stores/uiStore';
@@ -76,15 +77,20 @@ import type { PermissionGrant } from '@breeze/shared';
 import { fetchWithAuth, useAuthStore } from '../../stores/auth';
 import { getPartnersMe } from '../../lib/api/partnersMe';
 import { SERVICE_MANAGEMENT_MODES, useOrgStore, type ServiceManagementMode } from '../../stores/orgStore';
+import { navItemHref } from '../../lib/navGates';
 import { useToolSourcesGate, useFlowsGate, usePreAssignmentGate, useAiOperatorTasksGate } from '../../stores/featuresStore';
 import { useAutopayEnabled } from '../../lib/autopayVisibility';
 import { isNavGateVisible, type NavGateContext } from '../../lib/navGates';
 import { SETTINGS_CATALOG, sidebarSettingsEntries, type SettingsGroup } from '../../lib/settingsCatalog';
 import { WEB_VERSION } from '../../lib/version';
-import { semverCompare } from '@breeze/shared';
+import { semverCompare, type BetaFeatureKey, type FeatureKey } from '@breeze/shared';
+import MaturityBadge from '../shared/MaturityBadge';
+import { usePreviewFeatures } from '../../lib/featureMaturity';
 import { getJwtClaims } from '../../lib/authScope';
 import { REOPEN_EVENT } from '../whatsNew/WhatsNewSplash';
 import BrandHeader from './BrandHeader';
+import RailSectionFlyout from './RailSectionFlyout';
+import { tabbableNodes } from '../shared/tabbable';
 import { ENABLE_EDR_INTEGRATIONS } from '../../lib/featureFlags';
 import { useExtensionNavigation } from '../extensions/useExtensionNavigation';
 import '../../lib/i18n';
@@ -97,6 +103,9 @@ interface SidebarProps {
 }
 
 type SidebarMode = 'open' | 'hover' | 'collapsed';
+/** Where a nav link renders: the desktop sidebar (labels follow its mode), the
+ *  mobile drawer, or a rail section's flyout (both always labelled). */
+type NavSurface = 'sidebar' | 'mobile' | 'flyout';
 
 // ---------------------------------------------------------------------------
 // Hash tracking (#7900 W3): the Service Desk's typed entries share `/tickets`
@@ -214,6 +223,16 @@ type NavItem = {
   requiresToolSources?: boolean;
   /** #5218: gated on the SERVER's FLOWS_ENABLED via /config. */
   requiresFlows?: boolean;
+  /** #12310: the entry is shown to everyone but the feature is a preview. */
+  previewTag?: boolean;
+  /**
+   * #12437: the link target while the SERVER's FLOWS_ENABLED is on (see
+   * `navItemHref`); `href` stays the Flows-off target and the identity the
+   * active-state and section lookups use.
+   */
+  hrefWhenFlows?: string;
+  /** #12437: path prefixes that light this entry, in place of `href`'s path. */
+  activePaths?: readonly string[];
   requiresPreAssignment?: boolean;
   /** W06 R1b (#6171): gated on the SERVER's `features.aiOperatorTasks` via /config. */
   requiresAiOperatorTasks?: boolean;
@@ -248,6 +267,9 @@ type NavItem = {
   // #10135: this link is a settings hub for the named catalogue group; it is
   // hidden while none of that group's cards would be visible (see isNavItemVisible).
   hubGroup?: SettingsGroup;
+  // Feature maturity registry key: a beta key adds the Beta tag (and " (Beta)"
+  // to the accessible name); a hidden key hides the entry unless previewed.
+  feature?: FeatureKey;
 };
 
 // In-section group headings. A heading is a label, never a link or a page.
@@ -273,13 +295,14 @@ export const topLevelNav: NavItem[] = [
   // `renderRecentGroup` and Sidebar.recents.test.tsx.
   { name: 'Devices & Assets', labelKey: 'nav.devices', href: '/devices', icon: Monitor, requiredPermission: { resource: 'devices', action: 'read' } },
   { name: 'Alerts', labelKey: 'nav.alerts', href: '/alerts', icon: Bell, requiredPermission: { resource: 'alerts', action: 'read' } },
-  { name: 'Approvals', labelKey: 'nav.approvals', href: '/approvals', icon: ShieldCheck, badgeKind: 'approvals' },
-  { name: 'Security Incidents', labelKey: 'nav.incidents', href: '/incidents', icon: ShieldAlert, requiredPermission: { resource: 'alerts', action: 'read' } },
+  { name: 'Action approvals', labelKey: 'nav.approvals', href: '/approvals', icon: ShieldCheck, badgeKind: 'approvals' },
+  { name: 'Security Response', labelKey: 'nav.incidents', href: '/incidents', icon: ShieldAlert, requiredPermission: { resource: 'alerts', action: 'read' }, feature: 'security_incidents' },
   { name: 'Remote Access', labelKey: 'nav.remoteAccess', href: '/remote', icon: Terminal, requiredPermission: { resource: 'remote', action: 'access' } },
   { name: 'Scripts', labelKey: 'nav.scripts', href: '/scripts', icon: FileCode, requiredPermission: { resource: 'scripts', action: 'read' } },
-  // #5288 — Automations finally get a nav home, as Jobs. /automations redirects here.
-  { name: 'Jobs', labelKey: 'nav.jobs', href: '/jobs', icon: CalendarClock, requiredPermission: { resource: 'automations', action: 'read' } },
-  { name: 'Flows', labelKey: 'nav.flows', href: '/flows', icon: Workflow, requiresFlows: true, requiredPermission: { resource: 'automations', action: 'read' } },
+  // #12437 — one entry for Jobs and Flows (they are tabs of it, see
+  // AutomationsTabStrip). It opens Flows while the server has them on, else
+  // Jobs, and is lit on both sections' pages. /automations redirects here.
+  { name: 'Automations', labelKey: 'nav.automations', href: '/jobs', hrefWhenFlows: '/flows', activePaths: ['/jobs', '/flows'], icon: Workflow, requiredPermission: { resource: 'automations', action: 'read' } },
   { name: 'Patches', labelKey: 'nav.patches', href: '/patches', icon: Download, requiredPermission: { resource: 'devices', action: 'read' } },
   { name: 'Vulnerabilities', labelKey: 'nav.vulnerabilities', href: '/vulnerabilities', icon: Bug, requiredPermission: { resource: 'devices', action: 'read' } },
 ];
@@ -299,6 +322,21 @@ interface NavSection {
   requiresModule?: 'service_management';
   // Labels for the headings this section's items reference (`NavItem.heading`).
   headings?: Partial<Record<NavHeadingId, NavHeading>>;
+  // Feature maturity registry key for the whole section: the Beta tag on the
+  // header only. Hiding follows the items' own keys, so a section key must be
+  // a beta key; put a hidden key on each item instead.
+  feature?: BetaFeatureKey;
+}
+
+// Feature maturity keys for runtime-extension nav links, by extension name
+// (`/extensions/<name>/…`). Unlisted extensions carry no key.
+export const EXTENSION_NAV_FEATURE: Partial<Record<string, FeatureKey>> = { workspace: 'knowledge_sources' };
+
+/** Own keys only: an extension named `constructor` must not pick up an inherited member. */
+function extensionNavFeature(name: string | undefined): FeatureKey | undefined {
+  return name !== undefined && Object.prototype.hasOwnProperty.call(EXTENSION_NAV_FEATURE, name)
+    ? EXTENSION_NAV_FEATURE[name]
+    : undefined;
 }
 
 // Exported for structural nav tests (see Sidebar.nav.test.tsx).
@@ -323,7 +361,7 @@ export const navSections: NavSection[] = [
       // chat page and a bare "Permission denied" on send.
       // #10200: partner tokens only — grants are partner-staff only, so for
       // anyone else /wisp just forwards to /ai/chat.
-      { name: 'Wisp', labelKey: 'nav.wisp', href: '/wisp', icon: Sparkles, lockedWhenWispOff: true, partnerScopeOnly: true, requiredPermission: { resource: 'ai_sessions', action: 'use' } },
+      { name: 'Wisp', labelKey: 'nav.wisp', href: '/wisp', icon: Sparkles, lockedWhenWispOff: true, partnerScopeOnly: true, requiredPermission: { resource: 'ai_sessions', action: 'use' }, feature: 'wisp' },
       // The full-page multi-tab chat (formerly "AI Assistant" at /workspace,
       // then /wisp/chat — both redirect here, AI surface cohesion W05 #10136).
       { name: 'Breeze AI', labelKey: 'nav.breezeAi', href: '/ai/chat', icon: MessageSquare, requiredPermission: { resource: 'ai_sessions', action: 'use' } },
@@ -341,7 +379,9 @@ export const navSections: NavSection[] = [
       // time-saved report over the same runs, so it sits beside them.
       { name: 'Impact', labelKey: 'nav.impact', href: '/ai-agents/impact', icon: TrendingUp, heading: 'workers', requiredPermission: { resource: 'ai_agents', action: 'read' } },
       // A door for other people (end users in Office), not a worker.
-      { name: 'Breeze AI for Office', labelKey: 'nav.aiForOffice', href: '/ai-for-office', icon: FileSpreadsheet, partnerScopeOnly: true, requiresAiForOffice: true },
+      { name: 'Breeze AI for Office', labelKey: 'nav.aiForOffice', href: '/ai-for-office', icon: FileSpreadsheet, partnerScopeOnly: true, requiresAiForOffice: true, feature: 'ai_for_office' },
+      // Governance of the AI's own actions (tool tiers, guardrails, approvals history); un-headed so it sits after the Workers group.
+      { name: 'AI governance', labelKey: 'nav.aiRisk', href: '/ai-risk', icon: BrainCircuit, requiredPermission: { resource: 'devices', action: 'read' } },
     ],
   },
   {
@@ -365,10 +405,12 @@ export const navSections: NavSection[] = [
       // The Network page: assets, SNMP templates and check results;
       // checks are authored under Alerts → Monitors (W05e).
       { name: 'Network', labelKey: 'nav.networkMonitor', href: '/monitoring', icon: Activity, requiredPermission: { resource: 'devices', action: 'read' } },
+      // Printer supplies and page counts across the fleet (#13018).
+      { name: 'Printers', labelKey: 'nav.printers', href: '/monitoring/printers', icon: Printer, requiredPermission: { resource: 'devices', action: 'read' } },
       { name: 'Network Discovery', labelKey: 'nav.networkDiscovery', href: '/discovery', icon: Network, requiredPermission: { resource: 'devices', action: 'read' } },
       { name: 'OneDrive', labelKey: 'nav.oneDrive', href: '/onedrive', icon: Cloud, requiredPermission: { resource: 'devices', action: 'read' } },
       // Messages sent to people at their devices and their delivery history (#8742).
-      { name: 'Messages', labelKey: 'nav.endpointMessages', href: '/endpoint-messages', icon: MessageSquare, requiredPermission: { resource: 'endpoint_messages', action: 'read' } },
+      { name: 'Messages', labelKey: 'nav.endpointMessages', href: '/endpoint-messages', icon: MessageSquare, requiredPermission: { resource: 'endpoint_messages', action: 'read' }, feature: 'endpoint_messages' },
     ],
   },
   {
@@ -384,14 +426,13 @@ export const navSections: NavSection[] = [
       // YARA rule sets used by IOC scans (#6267).
       { name: 'Detection Rules', labelKey: 'nav.securityDetectionRules', href: '/security/detection-rules', icon: FileCode, requiredPermission: { resource: 'devices', action: 'read' } },
       ...(ENABLE_EDR_INTEGRATIONS
-        ? [{ name: 'EDR', labelKey: 'nav.edr', href: '/security/edr', icon: ShieldAlert, requiredPermission: { resource: 'devices', action: 'read' } } satisfies NavItem]
+        ? [{ name: 'EDR', labelKey: 'nav.edr', href: '/security/edr', icon: ShieldAlert, requiredPermission: { resource: 'devices', action: 'read' }, feature: 'edr_framework' } satisfies NavItem]
         : []),
       { name: 'DNS Security', labelKey: 'nav.dnsSecurity', href: '/dns-security', icon: Network, requiredPermission: { resource: 'devices', action: 'read' } },
-      { name: 'PAM', labelKey: 'nav.pam', href: '/pam', icon: KeyRound, requiredPermission: { resource: 'devices', action: 'read' } },
-      { name: 'User Risk', labelKey: 'nav.userRisk', href: '/security/user-risk', icon: UserCheck, requiredPermission: { resource: 'devices', action: 'read' } },
+      { name: 'PAM', labelKey: 'nav.pam', href: '/pam', icon: KeyRound, requiredPermission: { resource: 'devices', action: 'read' }, feature: 'pam' },
+      { name: 'User Risk', labelKey: 'nav.userRisk', href: '/security/user-risk', icon: UserCheck, requiredPermission: { resource: 'devices', action: 'read' }, feature: 'user_risk' },
       { name: 'Sensitive Data', labelKey: 'nav.sensitiveData', href: '/sensitive-data', icon: ScanSearch, requiredPermission: { resource: 'devices', action: 'read' } },
-      { name: 'Peripherals', labelKey: 'nav.peripherals', href: '/peripherals', icon: Usb, requiredPermission: { resource: 'devices', action: 'read' } },
-      { name: 'AI Risk', labelKey: 'nav.aiRisk', href: '/ai-risk', icon: BrainCircuit, requiredPermission: { resource: 'devices', action: 'read' } },
+      { name: 'Peripherals', labelKey: 'nav.peripherals', href: '/peripherals', icon: Usb, requiredPermission: { resource: 'devices', action: 'read' }, feature: 'peripheral_control' },
       { name: 'CIS Benchmarks', labelKey: 'nav.cisBenchmarks', href: '/cis-hardening', icon: ClipboardCheck, requiredPermission: { resource: 'devices', action: 'read' } },
       { name: 'Compliance Baselines', labelKey: 'nav.complianceBaselines', href: '/audit-baselines', icon: ListChecks, requiredPermission: { resource: 'devices', action: 'read' } },
     ],
@@ -404,8 +445,8 @@ export const navSections: NavSection[] = [
     // Backup/recovery surfaces are gated on the backup:read grant.
     items: [
       { name: 'Device Backup', labelKey: 'nav.deviceBackup', href: '/backup', icon: HardDrive, requiredPermission: { resource: 'backup', action: 'read' } },
-      { name: 'Cloud Backup', labelKey: 'nav.cloudBackup', href: '/c2c', icon: Cloud, requiredPermission: { resource: 'backup', action: 'read' } },
-      { name: 'Disaster Recovery', labelKey: 'nav.disasterRecovery', href: '/dr', icon: ShieldEllipsis, requiredPermission: { resource: 'backup', action: 'read' } },
+      { name: 'Cloud Backup', labelKey: 'nav.cloudBackup', href: '/c2c', icon: Cloud, requiredPermission: { resource: 'backup', action: 'read' }, feature: 'c2c_backup' },
+      { name: 'Disaster Recovery', labelKey: 'nav.disasterRecovery', href: '/dr', icon: ShieldEllipsis, requiredPermission: { resource: 'backup', action: 'read' }, feature: 'dr_plans' },
     ],
   },
   {
@@ -425,7 +466,7 @@ export const navSections: NavSection[] = [
       { name: 'Incidents', labelKey: 'nav.ticketsIncidents', href: '/tickets#type=incident', icon: Ticket, ticketType: 'incident', testId: 'nav-tickets-incident', requiredPermission: { resource: 'tickets', action: 'read' } },
       { name: 'Service Requests', labelKey: 'nav.ticketsServiceRequests', href: '/tickets#type=service_request', icon: Ticket, ticketType: 'service_request', testId: 'nav-tickets-service_request', requiredPermission: { resource: 'tickets', action: 'read' } },
       { name: 'Problems', labelKey: 'nav.ticketsProblems', href: '/tickets#type=problem', icon: Ticket, ticketType: 'problem', testId: 'nav-tickets-problem', requiredPermission: { resource: 'tickets', action: 'read' } },
-      { name: 'Changes', labelKey: 'nav.ticketsChanges', href: '/tickets#type=change', icon: Ticket, ticketType: 'change', testId: 'nav-tickets-change', requiredPermission: { resource: 'tickets', action: 'read' } },
+      { name: 'Change Requests', labelKey: 'nav.ticketsChanges', href: '/tickets#type=change', icon: Ticket, ticketType: 'change', testId: 'nav-tickets-change', requiredPermission: { resource: 'tickets', action: 'read' } },
       { name: 'Timesheets', labelKey: 'nav.timesheets', href: '/timesheet', icon: Clock, requiredPermission: { resource: 'time_entries', action: 'read' } },
     ],
   },
@@ -459,7 +500,7 @@ export const navSections: NavSection[] = [
     icon: BarChart3,
     items: [
       { name: 'Reports', labelKey: 'nav.reports', href: '/reports', icon: FileText, requiredPermission: { resource: 'reports', action: 'read' } },
-      { name: 'Analytics', labelKey: 'nav.analytics', href: '/analytics', icon: BarChart3, requiredPermission: { resource: 'reports', action: 'read' } },
+      { name: 'Analytics', labelKey: 'nav.analytics', href: '/analytics', icon: BarChart3, requiredPermission: { resource: 'reports', action: 'read' }, feature: 'analytics' },
       // Fleet migration/decommission posture report (#3244) — backed by
       // GET /devices/management-posture/summary, which enforces devices:read.
       { name: 'Fleet Posture', labelKey: 'nav.fleetPosture', href: '/devices/posture', icon: Radar, requiredPermission: { resource: 'devices', action: 'read' } },
@@ -505,7 +546,7 @@ export const navSections: NavSection[] = [
       // adds the console path once one exists. The SQL fallback documented in
       // docs/deploy/ai-kill-switch.md still works and remains the runbook.
       { name: 'AI Kill Switch', labelKey: 'nav.aiKillSwitch', href: '/admin/ai-kill-switch', icon: Power, platformAdminOnly: true },
-      { name: 'Wisp', labelKey: 'nav.wisp', href: '/admin/wisp', icon: Sparkles, platformAdminOnly: true },
+      { name: 'Wisp', labelKey: 'nav.wisp', href: '/admin/wisp', icon: Sparkles, platformAdminOnly: true, feature: 'wisp' },
       // System page (spec 2026-09-23-system-connections-page-design.md, D7):
       // deployment-wide Connections status plus the #6605 Deprecations report
       // as tabs. Replaces the standalone Deprecations entry; its old settings
@@ -514,6 +555,8 @@ export const navSections: NavSection[] = [
       // D4 (v0.116.0 sweep): the page existed (routes/admin/monitorConversion.ts,
       // platform-admin-gated) with no nav entry to reach it.
       { name: 'Monitor Conversion', labelKey: 'nav.monitorConversion', href: '/admin/monitor-conversion', icon: ArrowRightLeft, platformAdminOnly: true },
+      // #13604: switch a preview feature on for one partner.
+      { name: 'Preview Features', labelKey: 'nav.previewFeatures', href: '/admin/preview-features', icon: FlaskConical, platformAdminOnly: true },
     ],
   },
 ];
@@ -754,7 +797,13 @@ export default function Sidebar({ currentPath: initialPath = '/' }: SidebarProps
           label: 'Extensions',
           labelKey: 'nav.sectionExtensions',
           icon: Puzzle,
-          items: extensionNavLinks.map((link) => ({ name: link.name, href: link.href, icon: Puzzle })),
+          feature: 'extensions',
+          items: extensionNavLinks.map((link) => ({
+            name: link.name,
+            href: link.href,
+            icon: Puzzle,
+            feature: extensionNavFeature(link.href.split('/')[2]),
+          })),
         }
       : null;
 
@@ -763,6 +812,10 @@ export default function Sidebar({ currentPath: initialPath = '/' }: SidebarProps
   const [isTablet, setIsTablet] = useState(false);  // < 1024px
   const [isMobile, setIsMobile] = useState(false);   // < 768px
   const { isMobileMenuOpen, closeMobileMenu } = useUiStore();
+  // Tablet only: the labelled sidebar shown over the rail until dismissed.
+  // Never persisted — the saved mode is the desktop preference.
+  const [peek, setPeek] = useState(false);
+  const asideRef = useRef<HTMLElement>(null);
 
   const [brandName, setBrandName] = useState<string | null>(null);
   const [brandLogoUrl, setBrandLogoUrl] = useState<string | null>(null);
@@ -779,6 +832,8 @@ export default function Sidebar({ currentPath: initialPath = '/' }: SidebarProps
   const { enabled: flowsEnabled } = useFlowsGate();
   const { enabled: preAssignmentEnabled } = usePreAssignmentGate();
   const { enabled: aiOperatorTasksEnabled } = useAiOperatorTasksGate();
+  // Hidden features the server previews (/config, loaded by the gates above).
+  const previewFeatures = usePreviewFeatures();
   // #5075 W04 — persisted, so the first paint after a reload already has the
   // right sections; the /orgs/partners/me effect below refreshes it.
   const serviceManagementMode = useOrgStore((state) => state.serviceManagementMode);
@@ -884,12 +939,106 @@ export default function Sidebar({ currentPath: initialPath = '/' }: SidebarProps
     return () => document.removeEventListener('astro:after-swap', handleNav);
   }, [closeMobileMenu]);
 
-  // Compute the effective mode: on tablet force collapsed, on mobile hide entirely
-  const effectiveMode: SidebarMode = isMobile ? 'collapsed' : isTablet ? 'collapsed' : mode;
+  // The drawer exists only below 768px. Close it when the viewport grows past
+  // that (rotation, window resize) so it does not reappear unasked on the way
+  // back, and the menu button never reports an open drawer nobody can see.
+  useEffect(() => {
+    if (!isMobile && isMobileMenuOpen) closeMobileMenu();
+  }, [isMobile, isMobileMenuOpen, closeMobileMenu]);
+
+  // Mobile drawer is a modal dialog: focus moves in on open (the current page's
+  // link, else the first stop) and returns on close to whatever opened it —
+  // the header's menu button, which a tap on iOS never focuses, so it is also
+  // the fallback.
+  const mobileDrawerOpen = isMobile && isMobileMenuOpen;
+  const mobileDrawerRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (!mobileDrawerOpen) return;
+    const opener = document.activeElement;
+    const raf = requestAnimationFrame(() => {
+      const panel = mobileDrawerRef.current;
+      if (!panel) return;
+      const stops = tabbableNodes(panel);
+      const current = panel.querySelector<HTMLElement>('nav a[aria-current="page"]');
+      (current && stops.includes(current) ? current : stops[0] ?? panel).focus();
+    });
+    return () => {
+      cancelAnimationFrame(raf);
+      const target =
+        opener instanceof HTMLElement && opener !== document.body && opener.isConnected
+          ? opener
+          : document.querySelector<HTMLElement>('[data-testid="mobile-menu-toggle"]');
+      target?.focus();
+    };
+  }, [mobileDrawerOpen]);
+
+  const handleMobileDrawerKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
+    if (event.key === 'Escape') {
+      event.stopPropagation();
+      closeMobileMenu();
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    const stops = tabbableNodes(event.currentTarget);
+    if (stops.length === 0) return;
+    const first = stops[0]!;
+    const last = stops[stops.length - 1]!;
+    const active = document.activeElement;
+    if (active === event.currentTarget) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+    } else if (event.shiftKey && active === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && active === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+
+  // Compute the effective mode. Mobile renders only the drawer. Tablet ignores
+  // the saved desktop mode: the rail stays narrow (a 256px sidebar would eat a
+  // quarter of the viewport) and the toggle peeks the labelled sidebar over it.
+  const isTabletRail = isTablet && !isMobile;
+  const tabletPeek = isTabletRail && peek;
+  const effectiveMode: SidebarMode = isMobile ? 'collapsed' : isTablet ? (tabletPeek ? 'hover' : 'collapsed') : mode;
+  // Hover mode and the tablet rail float the sidebar over a fixed 64px spacer.
+  const overlayShell = effectiveMode === 'hover' || isTabletRail;
 
   // --- Derived state -------------------------------------------------------
-  const showLabels = effectiveMode === 'open' || (effectiveMode === 'hover' && hovered);
-  const isNarrow = effectiveMode !== 'open';
+  const showLabels = effectiveMode === 'open' || (effectiveMode === 'hover' && (hovered || tabletPeek));
+
+  // `hovered` only means something in hover mode. Leaving hover mode while the
+  // pointer is over the sidebar (the `[` shortcut, the toggle) never fires a
+  // mouseleave, so clear it — otherwise the next switch back to hover mode
+  // opens expanded with the pointer elsewhere.
+  useEffect(() => {
+    if (effectiveMode !== 'hover') setHovered(false);
+  }, [effectiveMode]);
+
+  useEffect(() => {
+    if (!isTabletRail) setPeek(false);
+  }, [isTabletRail]);
+
+  // The peek closes on Escape, a click outside the sidebar, or navigation.
+  useEffect(() => {
+    if (!tabletPeek) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setPeek(false);
+    };
+    const onMouseDown = (event: MouseEvent) => {
+      if (!asideRef.current?.contains(event.target as Node)) setPeek(false);
+    };
+    const onNavigate = () => setPeek(false);
+    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('mousedown', onMouseDown);
+    document.addEventListener('astro:after-swap', onNavigate);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('mousedown', onMouseDown);
+      document.removeEventListener('astro:after-swap', onNavigate);
+    };
+  }, [tabletPeek]);
 
   // Find the best matching active href. Includes the runtime-extension items
   // (not part of the static `allNavItems`) so an extension's own page/nav
@@ -910,7 +1059,9 @@ export default function Sidebar({ currentPath: initialPath = '/' }: SidebarProps
     for (const item of candidates) {
       const hrefPath = item.href.split('#')[0];
       let matches: boolean;
-      if (item.ticketType) {
+      if (item.activePaths) {
+        matches = item.activePaths.some((p) => resolvedPath === p || resolvedPath.startsWith(p + '/'));
+      } else if (item.ticketType) {
         matches = resolvedPath === hrefPath && hashType === item.ticketType;
       } else if (hrefPath === TICKETS_PATH) {
         matches = resolvedPath === TICKETS_PATH ? hashType === null : resolvedPath.startsWith(TICKETS_PATH + '/');
@@ -919,9 +1070,12 @@ export default function Sidebar({ currentPath: initialPath = '/' }: SidebarProps
       } else {
         matches = resolvedPath === hrefPath || resolvedPath.startsWith(hrefPath + '/');
       }
-      if (matches && hrefPath.length > bestLen) {
+      const matchLen = item.activePaths
+        ? Math.max(...item.activePaths.map((p) => p.length))
+        : hrefPath.length;
+      if (matches && matchLen > bestLen) {
         best = item.href;
-        bestLen = hrefPath.length;
+        bestLen = matchLen;
       }
     }
     return best;
@@ -972,9 +1126,16 @@ export default function Sidebar({ currentPath: initialPath = '/' }: SidebarProps
   }, [activeSectionId, extensionsSection]);
 
   // --- Sidebar mode cycling ------------------------------------------------
-  // Reads the ref (not `mode`) so the one-time window listener below never
-  // goes stale — the `[` shortcut dispatches SIDEBAR_CYCLE_MODE_EVENT.
+  // Reads refs (not state) so the one-time window listener below never goes
+  // stale — the `[` shortcut dispatches SIDEBAR_CYCLE_MODE_EVENT. On the tablet
+  // rail the same control toggles the peek instead of the desktop preference.
+  const isTabletRailRef = useRef(isTabletRail);
+  isTabletRailRef.current = isTabletRail;
   const cycleMode = useCallback(() => {
+    if (isTabletRailRef.current) {
+      setPeek((prev) => !prev);
+      return;
+    }
     const current = modeRef.current;
     const next: SidebarMode = current === 'open' ? 'hover' : current === 'hover' ? 'collapsed' : 'open';
     setMode(next);
@@ -1017,6 +1178,7 @@ export default function Sidebar({ currentPath: initialPath = '/' }: SidebarProps
     canManagePartnerWide,
     // Extension names from the validated `/extensions/<name>/…` nav hrefs.
     loadedExtensions: extensionNavLinks.map((link) => link.href.split('/')[2]).filter(Boolean),
+    previewFeatures,
   };
   const isNavItemVisible = (item: NavItem): boolean => {
     if (item.requiresAiOperatorTasks && !aiOperatorTasksEnabled) return false;
@@ -1035,11 +1197,11 @@ export default function Sidebar({ currentPath: initialPath = '/' }: SidebarProps
     return true;
   };
 
-  const renderNavItem = (item: NavItem, forMobileOverlay = false) => {
+  const renderNavItem = (item: NavItem, surface: NavSurface = 'sidebar') => {
     if (!isNavItemVisible(item)) return null;
     const isActive = item.href === activeHref;
-    const labels = forMobileOverlay ? true : showLabels;
-    const narrow = forMobileOverlay ? false : isNarrow;
+    const linkHref = navItemHref(item, flowsEnabled);
+    const labels = surface === 'sidebar' ? showLabels : true;
     const badgeCount =
       item.badgeKind === 'deletion-requests'
         ? deletionRequestsCount
@@ -1052,20 +1214,23 @@ export default function Sidebar({ currentPath: initialPath = '/' }: SidebarProps
     // the server has it off the entry stays, locked, with the reason. The link
     // still opens /wisp, which shows the same lock.
     const lockedReason = item.lockedWhenWispOff && wispServer === 'off' ? t('nav.wispLockedServer') : null;
+    // #12310: the icon rail has no room for the Preview tag, so its tooltip and
+    // accessible name carry it.
+    const railLabel = item.previewTag ? `${label} (${t('nav.previewTag')})` : label;
     return (
       <a
         data-testid={lockedReason ? 'nav-wisp-locked' : (item.testId ?? (item.href === '/billing/autopay' ? 'autopay-nav' : undefined))}
         key={item.name}
-        href={item.href}
+        href={linkHref}
         aria-current={isActive ? 'page' : undefined}
-        title={lockedReason ?? (narrow && !hovered ? label : undefined)}
+        title={lockedReason ?? (labels ? undefined : railLabel)}
         onClick={(event) => {
-          if (forMobileOverlay) closeMobileMenu();
+          if (surface === 'mobile') closeMobileMenu();
           // `/tickets#type=<t>` while already on /tickets: Astro's router would
           // pushState it silently (no hashchange), leaving TicketsPage's
           // useHashState filter stale (#8682 sweep). Cross-page clicks fall
           // through to the router untouched.
-          claimSamePageHashClick(event, item.href);
+          claimSamePageHashClick(event, linkHref);
         }}
         className={cn(
           'flex items-center gap-3 rounded-md py-2 text-sm font-medium transition-colors',
@@ -1078,14 +1243,26 @@ export default function Sidebar({ currentPath: initialPath = '/' }: SidebarProps
             : 'text-muted-foreground hover:bg-muted hover:text-foreground'
         )}
       >
-        <item.icon className="h-5 w-5 shrink-0" />
-        {labels && <span className="truncate flex-1">{label}</span>}
+        <item.icon className="h-5 w-5 shrink-0" aria-hidden="true" />
+        {/* The icon rail still names every link: the tooltip (`title`) is not
+            reliably announced, and is absent on touch. */}
+        {labels ? <span className="truncate flex-1">{label}</span> : <span className="sr-only">{railLabel}</span>}
+        {/* #12310: `currentColor` keeps the tag legible on the active (primary) row too. */}
+        {item.previewTag && labels && (
+          <span
+            data-testid="nav-preview-tag"
+            className="shrink-0 rounded border border-current px-1.5 chart-legend-xs font-medium opacity-80"
+          >
+            {t('nav.previewTag')}
+          </span>
+        )}
         {lockedReason && (
           <>
             {labels && <Lock data-testid="nav-wisp-lock-icon" className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
             <span className="sr-only">{lockedReason}</span>
           </>
         )}
+        {item.feature && <MaturityBadge feature={item.feature} variant="tag" iconRail={!labels} />}
         {labels && showBadge && (
           <span
             className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-amber-500/20 px-1.5 chart-legend-xs font-semibold text-amber-800 dark:bg-amber-500/30 dark:text-amber-200"
@@ -1157,10 +1334,37 @@ export default function Sidebar({ currentPath: initialPath = '/' }: SidebarProps
   const renderTopLevelNav = (forMobileOverlay = false) =>
     topLevelNav.map((item) => (
       <Fragment key={item.name}>
-        {renderNavItem(item, forMobileOverlay)}
+        {renderNavItem(item, forMobileOverlay ? 'mobile' : 'sidebar')}
         {item.href === '/' && renderRecentGroup(forMobileOverlay)}
       </Fragment>
     ));
+
+  // --- A section's links, grouped under their headings ----------------------
+  const renderSectionItems = (section: NavSection, surface: NavSurface) =>
+    groupByHeading(section.items).map((run) => {
+      if (!run.heading) return run.items.map((item) => renderNavItem(item, surface));
+      // A heading over nothing is noise (Review Focus 3): drop it
+      // when every member is hidden by its gates.
+      if (!run.items.some(isNavItemVisible)) return null;
+      const heading = section.headings?.[run.heading];
+      const headingId = `nav-heading-${section.id}-${run.heading}${surface === 'sidebar' ? '' : `-${surface}`}`;
+      return (
+        <div key={`heading:${run.heading}`} role="group" aria-labelledby={headingId}>
+          <div
+            id={headingId}
+            data-testid={`nav-heading-${run.heading}`}
+            className="px-3 pb-1 pt-2 text-xs font-medium text-muted-foreground/80"
+          >
+            {heading
+              ? t(/* i18n-dynamic */ heading.labelKey, { defaultValue: heading.label })
+              : run.heading}
+          </div>
+          <div className="ml-3 border-l pl-1">
+            {run.items.map((item) => renderNavItem(item, surface))}
+          </div>
+        </div>
+      );
+    });
 
   // --- Render a collapsible section ----------------------------------------
   const renderCollapsibleSection = (section: NavSection, forMobileOverlay = false) => {
@@ -1174,15 +1378,24 @@ export default function Sidebar({ currentPath: initialPath = '/' }: SidebarProps
 
     const expanded = isSectionExpanded(section.id);
     const labels = forMobileOverlay ? true : showLabels;
+    const surface: NavSurface = forMobileOverlay ? 'mobile' : 'sidebar';
+    const sectionLabel = section.labelKey
+      ? t(/* i18n-dynamic */ section.labelKey, { defaultValue: section.label })
+      : section.label;
 
     return (
       <div key={section.id} data-testid={`nav-section-${section.id}`}>
         <div className="my-2 border-t" />
-        {/* In collapsed mode (no labels), show only the section icon */}
+        {/* Icon rail: the section icon opens the section beside the sidebar. */}
         {!labels ? (
-          <div className="flex justify-center py-1.5">
-            <section.icon className="h-4 w-4 text-muted-foreground/70" />
-          </div>
+          <RailSectionFlyout
+            sectionId={section.id}
+            // A section key is a Beta key: the rail trigger and the flyout heading carry it.
+            label={section.feature ? `${sectionLabel} (${t('pages:maturity.beta')})` : sectionLabel}
+            icon={section.icon}
+            active={section.id === activeSectionId}
+            renderLinks={() => renderSectionItems(section, 'flyout')}
+          />
         ) : (
           <button
             data-testid={`nav-section-toggle-${section.id}`}
@@ -1191,7 +1404,10 @@ export default function Sidebar({ currentPath: initialPath = '/' }: SidebarProps
             className="flex items-center justify-between w-full px-2 py-1.5 text-xs font-medium uppercase tracking-wide text-muted-foreground hover:text-foreground cursor-pointer transition-colors"
             style={{ fontSize: '12px' }}
           >
-            <span>{section.labelKey ? t(/* i18n-dynamic */ section.labelKey, { defaultValue: section.label }) : section.label}</span>
+            <span className="flex items-center gap-2">
+              <span>{sectionLabel}</span>
+              {section.feature && <MaturityBadge feature={section.feature} variant="tag" />}
+            </span>
             <ChevronDown
               className={cn(
                 'h-3.5 w-3.5 transition-transform duration-200',
@@ -1210,32 +1426,7 @@ export default function Sidebar({ currentPath: initialPath = '/' }: SidebarProps
             aria-hidden={!expanded}
             inert={!expanded || undefined}
           >
-            <div>
-              {groupByHeading(section.items).map((run) => {
-                if (!run.heading) return run.items.map((item) => renderNavItem(item, forMobileOverlay));
-                // A heading over nothing is noise (Review Focus 3): drop it
-                // when every member is hidden by its gates.
-                if (!run.items.some(isNavItemVisible)) return null;
-                const heading = section.headings?.[run.heading];
-                const headingId = `nav-heading-${section.id}-${run.heading}${forMobileOverlay ? '-mobile' : ''}`;
-                return (
-                  <div key={`heading:${run.heading}`} role="group" aria-labelledby={headingId}>
-                    <div
-                      id={headingId}
-                      data-testid={`nav-heading-${run.heading}`}
-                      className="px-3 pb-1 pt-2 text-xs font-medium text-muted-foreground/80"
-                    >
-                      {heading
-                        ? t(/* i18n-dynamic */ heading.labelKey, { defaultValue: heading.label })
-                        : run.heading}
-                    </div>
-                    <div className="ml-3 border-l pl-1">
-                      {run.items.map((item) => renderNavItem(item, forMobileOverlay))}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
+            <div>{renderSectionItems(section, surface)}</div>
           </div>
         )}
         {/* In collapsed mode, show nothing for children */}
@@ -1244,8 +1435,12 @@ export default function Sidebar({ currentPath: initialPath = '/' }: SidebarProps
   };
 
   // --- Toggle button icon --------------------------------------------------
-  const ToggleIcon = effectiveMode === 'open' ? ChevronLeft : effectiveMode === 'hover' ? ChevronsLeft : ChevronRight;
-  const toggleTitle = effectiveMode === 'open' ? t('layout.sidebar.autoHide') : effectiveMode === 'hover' ? t('layout.sidebar.collapse') : t('layout.sidebar.expand');
+  const ToggleIcon = isTabletRail
+    ? (tabletPeek ? ChevronLeft : ChevronRight)
+    : effectiveMode === 'open' ? ChevronLeft : effectiveMode === 'hover' ? ChevronsLeft : ChevronRight;
+  const toggleTitle = isTabletRail
+    ? (tabletPeek ? t('layout.sidebar.collapse') : t('layout.sidebar.expand'))
+    : effectiveMode === 'open' ? t('layout.sidebar.autoHide') : effectiveMode === 'hover' ? t('layout.sidebar.collapse') : t('layout.sidebar.expand');
 
   // --- Shared CSS for expand/collapse animation ----------------------------
   const sectionAnimCss = (
@@ -1267,6 +1462,7 @@ export default function Sidebar({ currentPath: initialPath = '/' }: SidebarProps
   // --- Desktop sidebar shell -----------------------------------------------
   const sidebarContent = (
     <aside
+      ref={asideRef}
       className={cn(
         'flex h-full flex-col border-r bg-card transition-shadow duration-200',
         // Hide completely on mobile — the overlay handles it
@@ -1275,8 +1471,8 @@ export default function Sidebar({ currentPath: initialPath = '/' }: SidebarProps
         // invoice workspace header at z-20) must slide UNDER the popped-out
         // sidebar, not over it; page content < in-page sticky (10–20) <
         // chrome overlays (30–40) < modals/menus (50).
-        effectiveMode === 'hover' && 'absolute inset-y-0 left-0 z-30',
-        effectiveMode === 'hover' && hovered && 'shadow-xl',
+        overlayShell && 'absolute inset-y-0 left-0 z-30',
+        overlayShell && showLabels && 'shadow-xl',
         showLabels ? 'w-64' : 'w-16'
       )}
       onMouseEnter={effectiveMode === 'hover' ? () => setHovered(true) : undefined}
@@ -1299,16 +1495,18 @@ export default function Sidebar({ currentPath: initialPath = '/' }: SidebarProps
               <ChevronsDownUp className="h-5 w-5" />
             </button>
           )}
-          {/* Only show mode toggle on non-tablet viewports */}
-          {!isTablet && (
-            <button
-              onClick={cycleMode}
-              title={toggleTitle}
-              className="rounded-md p-1.5 hover:bg-muted"
-            >
-              <ToggleIcon className="h-5 w-5" />
-            </button>
-          )}
+          {/* Desktop: cycles the saved mode. Tablet: peeks the labelled sidebar. */}
+          <button
+            type="button"
+            data-testid="sidebar-mode-toggle"
+            onClick={cycleMode}
+            title={toggleTitle}
+            aria-label={toggleTitle}
+            aria-expanded={isTabletRail ? tabletPeek : undefined}
+            className="rounded-md p-1.5 hover:bg-muted"
+          >
+            <ToggleIcon className="h-5 w-5" aria-hidden="true" />
+          </button>
         </div>
       </div>
 
@@ -1351,34 +1549,47 @@ export default function Sidebar({ currentPath: initialPath = '/' }: SidebarProps
   );
 
   // --- Mobile overlay sidebar ----------------------------------------------
-  const mobileOverlay = isMobile && isMobileMenuOpen && (
+  const mobileOverlay = mobileDrawerOpen && (
     <>
       {/* Backdrop */}
       <div
         className="fixed inset-0 z-40 bg-background/80 backdrop-blur-xs"
         onClick={closeMobileMenu}
+        aria-hidden="true"
       />
       {/* Slide-out sidebar */}
-      <aside className="fixed inset-y-0 left-0 z-50 w-64 bg-card border-r shadow-lg overflow-y-auto">
+      <aside
+        ref={mobileDrawerRef}
+        id="mobile-nav-drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('layout.header.menu')}
+        tabIndex={-1}
+        onKeyDown={handleMobileDrawerKeyDown}
+        className="fixed inset-y-0 left-0 z-50 w-64 overflow-y-auto border-r bg-card shadow-lg focus:outline-hidden"
+      >
         {sectionAnimCss}
 
         <div className="flex h-16 items-center justify-between border-b px-4">
           <BrandHeader logoUrl={brandLogoUrl} name={brandName} showLabel />
           <div className="flex items-center gap-1">
             <button
+              type="button"
               onClick={collapseAllExceptActive}
               title={t('layout.sidebar.collapseSections')}
               aria-label={t('layout.sidebar.collapseSections')}
               className="rounded-md p-1.5 hover:bg-muted"
             >
-              <ChevronsDownUp className="h-5 w-5" />
+              <ChevronsDownUp className="h-5 w-5" aria-hidden="true" />
             </button>
             <button
+              type="button"
               onClick={closeMobileMenu}
               className="rounded-md p-1.5 hover:bg-muted"
               title={t('layout.sidebar.closeMenu')}
+              aria-label={t('layout.sidebar.closeMenu')}
             >
-              <X className="h-5 w-5" />
+              <X className="h-5 w-5" aria-hidden="true" />
             </button>
           </div>
         </div>
@@ -1399,16 +1610,15 @@ export default function Sidebar({ currentPath: initialPath = '/' }: SidebarProps
     return <>{mobileOverlay}</>;
   }
 
-  // In hover mode, wrap with a fixed-width spacer so content doesn't shift
-  if (effectiveMode === 'hover') {
-    return (
-      <div className="relative w-16 shrink-0">
-        {sidebarContent}
-      </div>
-    );
-  }
-
-  return sidebarContent;
+  // One wrapper in every desktop mode so switching modes never remounts the
+  // sidebar (a remount drops focus from the toggle the user just pressed and
+  // resets the nav's scroll). Overlay modes float the sidebar over a fixed
+  // 64px spacer so the page doesn't shift.
+  return (
+    <div data-testid="sidebar-shell" className={cn('relative flex shrink-0', overlayShell && 'w-16')}>
+      {sidebarContent}
+    </div>
+  );
 }
 
 export function VersionSpan({

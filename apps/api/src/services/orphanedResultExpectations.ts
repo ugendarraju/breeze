@@ -31,8 +31,15 @@
  * copy was taken, and consuming from both is what keeps that record
  * single-use. A peek returns the local copy when there is one and otherwise
  * reads Redis.
+ *
+ * The Redis value is sealed by the API (`serverSealedGrant`, bound to the
+ * agent + command key), so a result is honored only against a record the API
+ * itself wrote for that agent and command. Anything else in the store reads as
+ * no record.
  */
+import { MAX_AGENT_COMMAND_ID_LENGTH } from '../routes/agents/schemas';
 import { getRedis } from './redis';
+import { openServerSealedGrant, sealServerSealedGrant } from './serverSealedGrant';
 
 export const ORPHANED_RESULT_EXPECTATION_TTL_MS = 30 * 60 * 1000;
 
@@ -62,6 +69,14 @@ export type OrphanedResultExpectation =
 
 export function orphanedResultExpectationKey(agentId: string, commandId: string): string {
   return `${KEY_PREFIX}${agentId}:${commandId}`;
+}
+
+/**
+ * Every id recorded here is issued by the API and is short. A longer id has no
+ * record, so it is answered without building a key or calling Redis.
+ */
+function hasStorableCommandId(commandId: string): boolean {
+  return commandId.length <= MAX_AGENT_COMMAND_ID_LENGTH;
 }
 
 type ReadyRedis = NonNullable<ReturnType<typeof getRedis>>;
@@ -164,8 +179,17 @@ async function writeExpectation(key: string, expectation: OrphanedResultExpectat
     return;
   }
   const ttlMs = Math.max(1, expectation.expiresAt - Date.now());
+  let sealed: string;
   try {
-    const outcome = await withTimeout(ready.redis.set(key, JSON.stringify(expectation), 'PX', ttlMs));
+    sealed = sealServerSealedGrant('orphaned-result-expectation', key, { ...expectation }, {
+      ttlSeconds: Math.max(1, Math.ceil(ttlMs / 1000)),
+    });
+  } catch (err) {
+    holdLocally(key, expectation, `dispatch record could not be sealed: ${errorMessage(err)}`);
+    return;
+  }
+  try {
+    const outcome = await withTimeout(ready.redis.set(key, sealed, 'PX', ttlMs));
     if (outcome === TIMED_OUT) {
       holdLocally(key, expectation, `Redis write timed out after ${ORPHANED_RESULT_EXPECTATION_REDIS_TIMEOUT_MS} ms`);
     }
@@ -184,6 +208,10 @@ export function recordOrphanedResultExpectation(
   commandId: string,
   expectation: OrphanedResultExpectation,
 ): Promise<void> {
+  if (!hasStorableCommandId(commandId)) {
+    console.error(`[OrphanedResultExpectations] not recording command id longer than ${MAX_AGENT_COMMAND_ID_LENGTH} characters`);
+    return Promise.resolve();
+  }
   const key = orphanedResultExpectationKey(expectation.agentId, commandId);
   const write = writeExpectation(key, expectation);
   pendingRecords.set(key, write);
@@ -198,13 +226,8 @@ export function recordOrphanedResultExpectation(
 const EXPECTATION_KINDS = new Set(['snmp', 'monitor', 'probe']);
 
 function parseStored(raw: string, agentId: string, key: string): OrphanedResultExpectation | null {
-  let value: unknown;
-  try {
-    value = JSON.parse(raw);
-  } catch {
-    value = null;
-  }
-  const record = value as Partial<Record<string, unknown>> | null;
+  const opened = openServerSealedGrant('orphaned-result-expectation', key, raw);
+  const record = (opened.ok ? opened.claims : null) as Partial<Record<string, unknown>> | null;
   const valid = record !== null
     && typeof record === 'object'
     && record.agentId === agentId
@@ -253,6 +276,7 @@ export async function peekOrphanedResultExpectation(
   agentId: string,
   commandId: string,
 ): Promise<OrphanedResultExpectation | null> {
+  if (!hasStorableCommandId(commandId)) return null;
   const key = orphanedResultExpectationKey(agentId, commandId);
   await pendingRecords.get(key);
   const local = live(localExpectations.get(key));
@@ -269,6 +293,7 @@ export async function consumeOrphanedResultExpectation(
   agentId: string,
   commandId: string,
 ): Promise<OrphanedResultExpectation | null> {
+  if (!hasStorableCommandId(commandId)) return null;
   const key = orphanedResultExpectationKey(agentId, commandId);
   await pendingRecords.get(key);
   pruneLocal();

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { AGENT_STORAGE_SESSION_RATE_LIMIT } from './agentStorageSessionRateLimit';
-import { STORAGE_SESSION_CALL_BURST } from './backupStorageSessionBudget';
+import { readFileSync } from 'node:fs';
+import { STORAGE_SESSION_CALLS_PER_MINUTE, STORAGE_SESSION_CALL_BURST } from './backupStorageSessionBudget';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../db', () => ({
@@ -32,6 +32,7 @@ import {
   evaluateStorageSessionBudget,
   renewStorageSession,
   resolveStorageSessionObjects,
+  rfc3339,
   storageSessionBudgets,
   type BrokeredReadDeps,
   type BrokeredReadStore,
@@ -39,7 +40,12 @@ import {
   type StorageSnapshotRow,
 } from './backupStorageSessions';
 import { CommandDeliveryDeferredError, CommandDeliveryRefusedError } from './commandDeliveryRefusal';
+import { verificationDeadline } from '../routes/backup/verificationTimeout';
 import { BACKUP_HELPER_UPDATE_REQUIRED_MESSAGE } from './backupReadHelperGate';
+import {
+  HYPERV_CHECKPOINT_HELPER_UPDATE_REQUIRED_MESSAGE,
+  HYPERV_STAGING_HELPER_UPDATE_REQUIRED_MESSAGE,
+} from './backupWriteHelperGate';
 import type { IntegrityAttestationInput } from './backupRestoreIntegrity';
 import type { StoredRestoreAuthorization } from './backupRestoreAuthorization';
 import { RESTORE_HELPER_UPDATE_REQUIRED_MESSAGE, RESTORE_INTEGRITY_MESSAGES } from './backupRestoreGate';
@@ -81,7 +87,7 @@ type FakeState = {
     originKeyRoot?: { keyLayout: string; keyPrefix: string | null };
   }>;
   sessions: Map<string, StorageSessionRow>;
-  command: { status: string; deviceId: string } | null;
+  command: { status: string; deviceId: string; type: string } | null;
   revoked: Array<{ id: string; reason: string }>;
 };
 
@@ -174,7 +180,7 @@ function makeState(): FakeState {
       { originSnapshotId: 'snap-foreign', originOrgId: ORG, originDeviceId: OTHER_DEVICE, originStorageIdentity: IDENTITY },
     ],
     sessions: new Map(),
-    command: { status: 'sent', deviceId: EXEC_DEVICE },
+    command: { status: 'sent', deviceId: EXEC_DEVICE, type: 'backup_restore' },
     revoked: [],
   };
 }
@@ -380,7 +386,7 @@ describe('brokered read delivery', () => {
       ['baseUrl', 'capabilities', 'controlRate', 'deadline', 'deadlineIn', 'expiresAt', 'expiresIn', 'maxBatch', 'sessionId', 'token', 'version'],
     );
     expect(session.controlRate).toEqual({
-      perMinute: AGENT_STORAGE_SESSION_RATE_LIMIT,
+      perMinute: STORAGE_SESSION_CALLS_PER_MINUTE,
       burst: STORAGE_SESSION_CALL_BURST,
     });
     expect(session.token).toMatch(/^[A-Za-z0-9_-]{43,}$/);
@@ -633,6 +639,65 @@ describe('brokered read delivery', () => {
     // backup_restore runs on the 30-minute clock.
     expect(Date.parse(s.deadline)).toBeLessThanOrEqual(NOW.getTime() + 30 * 60_000);
     expect(Date.parse(s.expiresAt)).toBeLessThanOrEqual(Date.parse(s.deadline));
+  });
+
+  // #11813: the verification-timeout job fails the command of a verification
+  // past its deadline, and a failed command revokes its read session
+  // (`command_failed`, below). That timeout was 30 minutes while this session
+  // lived to the command's two-hour deadline, so every large snapshot lost its
+  // session partway and the rest of its resolves got 410. The verification
+  // deadline must never land before the deadline of the session it would end —
+  // and both follow the budget the command carries (timeBudgetSeconds), which
+  // scales with the snapshot.
+  describe.each([
+    ['backup_verify', 'integrity'],
+    ['backup_test_restore', 'test_restore'],
+  ] as const)('a %s session', (type, verificationType) => {
+    it.each([
+      ['no budget (2h base)', undefined, 2 * 60 * 60_000],
+      ['a 6h35m budget', 395 * 60, 395 * 60_000],
+      ['an over-cap budget (12h)', 48 * 3600, 12 * 60 * 60_000],
+    ] as const)('with %s lives to claim + budget and the verification deadline lands after it', async (_label, timeBudgetSeconds, expectedLifetimeMs) => {
+      const state = makeState();
+      const deps = makeDeps(state);
+      const payload = timeBudgetSeconds === undefined ? restorePayload() : { ...restorePayload(), timeBudgetSeconds };
+      const out = await deliverBrokeredReadCommand(payload, ctx({ type }), deps);
+      const s = out.storageSession as SessionDescriptor;
+      const sessionLifetimeMs = Date.parse(s.deadline) - NOW.getTime();
+      expect(sessionLifetimeMs).toBe(expectedLifetimeMs);
+      // The agent's forward wait is read from this field: it must survive delivery.
+      expect(out.timeBudgetSeconds).toBe(timeBudgetSeconds);
+      // The verification was created (and its clock would have started) well
+      // before delivery; its deadline runs from the claim (executed_at).
+      const { deadlineMs } = verificationDeadline({
+        verificationType,
+        startedAt: new Date(NOW.getTime() - 25 * 60_000),
+        details: timeBudgetSeconds === undefined ? {} : { timeBudgetSeconds },
+        command: { executedAt: NOW },
+      });
+      expect(deadlineMs).toBeGreaterThan(Date.parse(s.deadline));
+    });
+
+    // The stale-command reaper times a delivered command out at
+    // executed_at + budget (staleCommandReaper.ts). The refresher that mints
+    // this session runs after the claim stamped executed_at (seconds after,
+    // on a heartbeat that claims several commands), so a deadline measured
+    // from the mint instant outlived the command it belongs to.
+    it('ends no later than the claim (executed_at) + budget, however long after the claim it is minted', async () => {
+      const claimedAt = new Date(NOW.getTime() - 7_250);
+      const deps = makeDeps(makeState());
+      const out = await deliverBrokeredReadCommand({ ...restorePayload(), timeBudgetSeconds: 395 * 60 }, ctx({ type, claimedAt }), deps);
+      const s = out.storageSession as SessionDescriptor;
+      const reaperDeadline = claimedAt.getTime() + 395 * 60_000;
+      expect(Date.parse(s.deadline)).toBeLessThanOrEqual(reaperDeadline);
+      expect(Date.parse(s.deadline)).toBe(Math.floor(reaperDeadline / 1000) * 1000);
+    });
+  });
+
+  it('measures the deadline from the mint instant only when there is no claim', async () => {
+    const deps = makeDeps(makeState());
+    const out = await deliverBrokeredReadCommand(restorePayload(), ctx({ type: 'backup_verify', claimedAt: null }), deps);
+    expect(Date.parse((out.storageSession as SessionDescriptor).deadline)).toBe(NOW.getTime() + 2 * 3600_000);
   });
 });
 
@@ -948,7 +1013,7 @@ describe('storage session authentication', () => {
   it.each(['completed', 'failed', 'timeout', 'cancelled'])('revokes the session once the command is %s', async (status) => {
     const state = makeState();
     const { deps, desc } = await mintSession(state);
-    state.command = { status, deviceId: EXEC_DEVICE };
+    state.command = { status, deviceId: EXEC_DEVICE, type: 'backup_restore' };
     expect(await authenticateStorageSession({ sessionId: desc.sessionId, token: desc.token, agent }, deps)).toMatchObject({ ok: false, status: 410 });
     expect(state.revoked).toEqual([{ id: desc.sessionId, reason: `command_${status}` }]);
   });
@@ -956,7 +1021,7 @@ describe('storage session authentication', () => {
   it('revokes the session when the command row is gone or retargeted', async () => {
     const state = makeState();
     const { deps, desc } = await mintSession(state);
-    state.command = { status: 'sent', deviceId: OTHER_DEVICE };
+    state.command = { status: 'sent', deviceId: OTHER_DEVICE, type: 'backup_restore' };
     expect(await authenticateStorageSession({ sessionId: desc.sessionId, token: desc.token, agent }, deps)).toMatchObject({ ok: false, status: 410 });
     state.command = null;
     const again = await mintSession(state);
@@ -1175,7 +1240,7 @@ describe('a write session queued behind another backup (#11012)', () => {
     expect(await auth(desc, deps)).toMatchObject({ ok: false, status: 410, error: 'Storage session has been revoked' });
   });
 
-  it('leaves read sessions unchanged: an unused read session still expires with its lease', async () => {
+  it('leaves restore read sessions unchanged: an unused one still expires with its lease, renew included', async () => {
     const state = makeState();
     const { desc, row } = await mintSession(state);
     const stored = state.sessions.get(row.id)!;
@@ -1183,6 +1248,108 @@ describe('a write session queued behind another backup (#11012)', () => {
     expect(stored.callCount).toBe(0);
     const deps = makeDeps(state, { now: () => new Date(stored.expiresAt.getTime() + 1) });
     expect(await auth(desc, deps)).toMatchObject({ ok: false, status: 410, error: 'Storage session has expired' });
+    expect(await authenticateStorageSession({ sessionId: desc.sessionId, token: desc.token, agent, op: 'renew' }, deps))
+      .toMatchObject({ ok: false, status: 410, error: 'Storage session has expired' });
+  });
+});
+
+// #11813: a verification waits on the agent's verification lane (10 at a
+// time) before it reaches the helper. A bulk verify parks the rest there long
+// past their 15-minute read lease, and the helper's first call (a renew, since
+// it renews any lease with under a third left) got 410 and the run failed.
+describe('a verification read session queued on the agent (#11813)', () => {
+  const agent = { deviceId: EXEC_DEVICE, orgId: ORG };
+  const VERIFY_TYPES = ['backup_verify', 'backup_test_restore'] as const;
+
+  async function mintQueued(state: FakeState, type: string) {
+    state.command = { status: 'sent', deviceId: EXEC_DEVICE, type };
+    const { desc, row } = await mintSession(state, type);
+    const stored = state.sessions.get(row.id)!;
+    // A restore runs on a shorter clock; give it room so only the type
+    // decides whether the lapsed lease is exempt.
+    if (!(VERIFY_TYPES as readonly string[]).includes(type)) stored.deadline = new Date(NOW.getTime() + 24 * 3600_000);
+    // The helper finally starts it an hour after its lease lapsed, well
+    // inside the command's deadline.
+    const startedAt = new Date(stored.expiresAt.getTime() + 3600_000);
+    expect(startedAt.getTime()).toBeLessThan(stored.deadline.getTime());
+    return { desc, stored, deps: makeDeps(state, { now: () => startedAt }), startedAt };
+  }
+  const authAs = (desc: SessionDescriptor, deps: BrokeredReadDeps, op?: 'renew' | 'resolve' | 'object') =>
+    authenticateStorageSession({ sessionId: desc.sessionId, token: desc.token, agent, op }, deps);
+
+  it.each(VERIFY_TYPES)('accepts a renew of an unused %s session whose lease lapsed, and grants a fresh lease from now', async (type) => {
+    const state = makeState();
+    const { desc, deps, startedAt } = await mintQueued(state, type);
+
+    const result = await authAs(desc, deps, 'renew');
+    expect(result).toMatchObject({ ok: true });
+    if (!result.ok) return;
+    const renewed = await renewStorageSession(result.session, deps);
+    expect(renewed).toEqual({
+      status: 200,
+      body: { expiresAt: rfc3339(new Date(startedAt.getTime() + STORAGE_SESSION_LEASE_MS)), expiresIn: STORAGE_SESSION_LEASE_MS / 1000 },
+    });
+    expect(state.sessions.get(desc.sessionId)!.callCount).toBe(1);
+
+    // From here the lease is a liveness window like any running session.
+    expect(await authAs(desc, deps, 'resolve')).toMatchObject({ ok: true });
+    const lapsedAgain = makeDeps(state, { now: () => new Date(startedAt.getTime() + STORAGE_SESSION_LEASE_MS + 1) });
+    expect(await authAs(desc, lapsedAgain, 'renew')).toMatchObject({ ok: false, status: 410, error: 'Storage session has expired' });
+  });
+
+  it.each(VERIFY_TYPES)('refuses any call but renew on a lapsed unused %s session', async (type) => {
+    const state = makeState();
+    const { desc, deps } = await mintQueued(state, type);
+    for (const op of ['resolve', 'object', undefined] as const) {
+      expect(await authAs(desc, deps, op)).toMatchObject({ ok: false, status: 410, error: 'Storage session has expired' });
+    }
+    expect(state.revoked).toEqual([]);
+  });
+
+  it.each(['backup_restore', 'mssql_restore', 'mssql_verify'])('does not exempt a lapsed unused %s session, even on renew', async (type) => {
+    const state = makeState();
+    if (type.startsWith('mssql')) state.snapshots = [makeSnapshot({ metadata: { backupFileName: 'db.bak' } })];
+    const { desc, deps } = await mintQueued(state, type);
+    expect(await authAs(desc, deps, 'renew')).toMatchObject({ ok: false, status: 410, error: 'Storage session has expired' });
+  });
+
+  it.each([
+    ['has made a call', { callCount: 1 }],
+    ['has a recorded use', { lastUsedAt: NOW }],
+    ['has resumed', { resumedAt: NOW }],
+    ['has issued URLs', { urlHorizonAt: NOW }],
+  ])('refuses a renew of a lapsed verify session once it %s', async (_name, used) => {
+    const state = makeState();
+    const { desc, stored, deps } = await mintQueued(state, 'backup_verify');
+    Object.assign(stored, used);
+    expect(await authAs(desc, deps, 'renew')).toMatchObject({ ok: false, status: 410, error: 'Storage session has expired' });
+  });
+
+  it('refuses a renew of an unused verify session that was revoked', async () => {
+    const state = makeState();
+    const { desc, stored, deps } = await mintQueued(state, 'backup_verify');
+    stored.revokedAt = NOW;
+    expect(await authAs(desc, deps, 'renew')).toMatchObject({ ok: false, status: 410, error: 'Storage session has been revoked' });
+  });
+
+  it('refuses a renew of an unused verify session past its deadline', async () => {
+    const state = makeState();
+    const { desc, stored } = await mintQueued(state, 'backup_verify');
+    const late = makeDeps(state, { now: () => new Date(stored.deadline.getTime()) });
+    expect(await authAs(desc, late, 'renew')).toMatchObject({ ok: false, status: 410, error: 'Storage session has expired' });
+  });
+
+  it.each([
+    ['completed', { status: 'completed', deviceId: EXEC_DEVICE, type: 'backup_verify' }, 'command_completed'],
+    ['timed out', { status: 'timeout', deviceId: EXEC_DEVICE, type: 'backup_verify' }, 'command_timeout'],
+    ['retargeted', { status: 'sent', deviceId: OTHER_DEVICE, type: 'backup_verify' }, 'command_sent'],
+    ['gone', null, 'command_missing'],
+  ])('refuses and revokes a renew of an unused verify session whose command is %s', async (_name, command, reason) => {
+    const state = makeState();
+    const { desc, deps } = await mintQueued(state, 'backup_verify');
+    state.command = command;
+    expect(await authAs(desc, deps, 'renew')).toMatchObject({ ok: false, status: 410, error: 'Storage session has ended with its command' });
+    expect(state.revoked).toEqual([{ id: desc.sessionId, reason }]);
   });
 });
 
@@ -1314,6 +1481,162 @@ describe('storage session key grammar', () => {
     expect(deps.recordDispatch).toHaveBeenCalledWith(type, 'refused', 'invalid_snapshot_key');
     expect(deps.materializeLocalDestination).not.toHaveBeenCalled();
     expect(state.sessions.size).toBe(0);
+  });
+});
+
+describe('Hyper-V restore staging location at delivery (#13128)', () => {
+  const staged = () => ({ ...restorePayload(), vmName: 'vm-a', stagingDir: 'D:\\S' });
+
+  it('refuses a hyperv_restore with a staging location for a helper reporting write protocol 1', async () => {
+    const state = makeState();
+    const deps = makeDeps(state);
+    const err = await deliverBrokeredReadCommand(staged(), ctx({ type: 'hyperv_restore', reportedBackupWriteProtocolVersion: 1 }), deps)
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(CommandDeliveryRefusedError);
+    expect((err as Error).message).toBe(HYPERV_STAGING_HELPER_UPDATE_REQUIRED_MESSAGE);
+    expect(deps.recordDispatch).toHaveBeenCalledWith('hyperv_restore', 'refused', 'helper_staging_unsupported');
+    expect(state.sessions.size).toBe(0);
+  });
+
+  it('defers it for a device that has not reported its helper (it passed the request-time gate)', async () => {
+    const state = makeState();
+    const deps = makeDeps(state, { lookupDeviceWriteProtocol: vi.fn(async () => null) });
+    await expect(deliverBrokeredReadCommand(staged(), ctx({ type: 'hyperv_restore' }), deps))
+      .rejects.toBeInstanceOf(CommandDeliveryDeferredError);
+    expect(deps.recordDispatch).toHaveBeenCalledWith('hyperv_restore', 'deferred', 'helper_unreported');
+    expect(state.sessions.size).toBe(0);
+  });
+
+  it('refuses on the stored protocol when the heartbeat carries none', async () => {
+    const deps = makeDeps(makeState(), { lookupDeviceWriteProtocol: vi.fn(async () => 1) });
+    await expect(deliverBrokeredReadCommand(staged(), ctx({ type: 'hyperv_restore' }), deps))
+      .rejects.toThrow(HYPERV_STAGING_HELPER_UPDATE_REQUIRED_MESSAGE);
+  });
+
+  it('delivers it to a helper reporting write protocol 2', async () => {
+    const deps = makeDeps(makeState());
+    const out = await deliverBrokeredReadCommand(staged(), ctx({ type: 'hyperv_restore', reportedBackupWriteProtocolVersion: 2 }), deps);
+    expect(out.stagingDir).toBe('D:\\S');
+  });
+
+  it('leaves a restore without a staging location alone', async () => {
+    const lookup = vi.fn(async () => null);
+    const deps = makeDeps(makeState(), { lookupDeviceWriteProtocol: lookup });
+    await expect(deliverBrokeredReadCommand(restorePayload(), ctx({ type: 'hyperv_restore' }), deps)).resolves.toBeDefined();
+    expect(lookup).not.toHaveBeenCalled();
+  });
+});
+
+describe('Hyper-V checkpoint restore at delivery (#13125 W05a)', () => {
+  const checkpointRestore = () => ({ ...restorePayload(), vmName: 'vm-a', backupKind: 'hyperv_checkpoint' });
+
+  it('refuses delivery of a hyperv_restore of a hyperv_checkpoint snapshot to a helper reporting 0', async () => {
+    const state = makeState();
+    const deps = makeDeps(state);
+    const err = await deliverBrokeredReadCommand(
+      checkpointRestore(),
+      ctx({ type: 'hyperv_restore', reportedBackupHypervCheckpointProtocolVersion: 0 }),
+      deps,
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(CommandDeliveryRefusedError);
+    expect((err as Error).message).toBe(HYPERV_CHECKPOINT_HELPER_UPDATE_REQUIRED_MESSAGE);
+    expect(deps.recordDispatch).toHaveBeenCalledWith('hyperv_restore', 'refused', 'helper_checkpoint_unsupported');
+    expect(state.sessions.size).toBe(0);
+  });
+
+  it('defers it when the carrying beat reports null', async () => {
+    const state = makeState();
+    const lookup = vi.fn(async () => 1);
+    const deps = makeDeps(state, { lookupDeviceHypervCheckpointCapability: lookup });
+    await expect(deliverBrokeredReadCommand(
+      checkpointRestore(),
+      ctx({ type: 'hyperv_restore', reportedBackupHypervCheckpointProtocolVersion: null }),
+      deps,
+    )).rejects.toBeInstanceOf(CommandDeliveryDeferredError);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(state.sessions.size).toBe(0);
+  });
+
+  it('decides on the stored capability when the heartbeat carries none', async () => {
+    const deps = makeDeps(makeState(), { lookupDeviceHypervCheckpointCapability: vi.fn(async () => null) });
+    await expect(deliverBrokeredReadCommand(checkpointRestore(), ctx({ type: 'hyperv_restore' }), deps))
+      .rejects.toBeInstanceOf(CommandDeliveryDeferredError);
+  });
+
+  it('delivers it to a helper reporting 1', async () => {
+    const deps = makeDeps(makeState());
+    const out = await deliverBrokeredReadCommand(
+      checkpointRestore(),
+      ctx({ type: 'hyperv_restore', reportedBackupHypervCheckpointProtocolVersion: 1 }),
+      deps,
+    );
+    expect(out.backupKind).toBe('hyperv_checkpoint');
+  });
+
+  it('leaves a hyperv_export restore alone for a helper reporting 0', async () => {
+    const lookup = vi.fn(async () => 0);
+    const deps = makeDeps(makeState(), { lookupDeviceHypervCheckpointCapability: lookup });
+    await expect(deliverBrokeredReadCommand(
+      { ...restorePayload(), vmName: 'vm-a', backupKind: 'hyperv_export' },
+      ctx({ type: 'hyperv_restore', reportedBackupHypervCheckpointProtocolVersion: 0 }),
+      deps,
+    )).resolves.toBeDefined();
+    expect(lookup).not.toHaveBeenCalled();
+  });
+});
+
+// #13226 (W05a Task 3): a checkpoint restore reads every disk of the chain,
+// bases included, though no attachment names a base. Each is a `files[]` entry
+// of the manifest, so the file index is what authorizes the read.
+describe('hyperv_checkpoint brokered reads through the file index (#13226)', () => {
+  const CHECKPOINT_SNAPSHOT_ID = 'hyperv-app01-1764867000-a1b2c3d4';
+  const EXPECTED_CHECKPOINT_KEYS = [
+    'snapshots/hyperv-app01-1764867000-a1b2c3d4/files/Virtual Hard Disks/APP01.vhdx',
+    'snapshots/hyperv-app01-1764867000-a1b2c3d4/files/Virtual Hard Disks/APP01_6E1D2C3B-4A59-4F68-9C7B-8D0E1F2A3B4C.avhdx',
+    'snapshots/hyperv-app01-1764867000-a1b2c3d4/files/Virtual Hard Disks/data.vhdx',
+    'snapshots/hyperv-app01-1764867000-a1b2c3d4/files/Virtual Hard Disks/data~3.vhdx',
+    'snapshots/hyperv-app01-1764867000-a1b2c3d4/files/Virtual Machines/3F2504E0-4F89-41D3-9A0C-0305E82C3301.vmcx',
+    'snapshots/hyperv-app01-1764867000-a1b2c3d4/files/Virtual Machines/3F2504E0-4F89-41D3-9A0C-0305E82C3301.vmgs',
+    'snapshots/hyperv-app01-1764867000-a1b2c3d4/files/Virtual Machines/3F2504E0-4F89-41D3-9A0C-0305E82C3301.VMRS',
+  ];
+  const BASE_DISK_KEY = 'snapshots/hyperv-app01-1764867000-a1b2c3d4/files/Virtual Hard Disks/APP01.vhdx';
+
+  it('grants a brokered read of an ancestor disk through the file index', async () => {
+    // The index rows are the fixture's backupPaths, as hydration writes them.
+    const fixture = JSON.parse(readFileSync(
+      new URL('../../../../packages/shared/src/validators/__fixtures__/hyperv-checkpoint-manifest.v1.json', import.meta.url),
+      'utf8',
+    )) as { id: string; files: Array<{ backupPath: string; nodeId?: string }> };
+    expect(fixture.id).toBe(CHECKPOINT_SNAPSHOT_ID);
+    expect(fixture.files.map((f) => f.backupPath)).toEqual(EXPECTED_CHECKPOINT_KEYS);
+    expect(fixture.files.find((f) => f.nodeId === 'd0')?.backupPath).toBe(BASE_DISK_KEY);
+
+    const state = makeState();
+    state.snapshots = [makeSnapshot({ snapshotId: CHECKPOINT_SNAPSHOT_ID })];
+    state.indexed = new Map([[SNAPSHOT_DB_ID, fixture.files.map((f) => f.backupPath)]]);
+    const deps = makeDeps(state);
+    const out = await deliverBrokeredReadCommand(
+      { ...restorePayload(), snapshotId: CHECKPOINT_SNAPSHOT_ID, vmName: 'APP01', backupKind: 'hyperv_checkpoint' },
+      ctx({ type: 'hyperv_restore', reportedBackupHypervCheckpointProtocolVersion: 1 }),
+      deps,
+    );
+    const row = state.sessions.get((out.storageSession as SessionDescriptor).sessionId)!;
+    expect(row.useFileIndex).toBe(true);
+
+    const notIndexed = 'snapshots/hyperv-app01-1764867000-a1b2c3d4/files/Virtual Hard Disks/other.vhdx';
+    const result = await resolveStorageSessionObjects(row, [BASE_DISK_KEY, notIndexed], deps);
+    expect(result.status).toBe(200);
+    if (result.status !== 200) return;
+    expect(result.body.objects.map((o) => o.key)).toEqual([BASE_DISK_KEY]);
+    expect(result.body.denied).toEqual([notIndexed]);
+    expect(deps.store.filterIndexedKeys).toHaveBeenCalledWith(SNAPSHOT_DB_ID, [BASE_DISK_KEY, notIndexed], MANIFEST_SHA);
+
+    // Every file of the chain is readable the same way.
+    const all = await resolveStorageSessionObjects(row, EXPECTED_CHECKPOINT_KEYS, deps);
+    expect(all.status).toBe(200);
+    if (all.status !== 200) return;
+    expect(all.body.objects.map((o) => o.key)).toEqual(EXPECTED_CHECKPOINT_KEYS);
+    expect(all.body.denied).toEqual([]);
   });
 });
 

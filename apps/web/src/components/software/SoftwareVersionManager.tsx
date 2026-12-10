@@ -22,6 +22,7 @@ import {
 } from "@breeze/shared";
 import { applySilentArgsPrefill } from "@/lib/installerArgsPrefill";
 import { cn } from "@/lib/utils";
+import { showToast } from "../shared/Toast";
 import { fetchWithAuth } from "../../stores/auth";
 import { usePackageUploadsGate } from "../../stores/featuresStore";
 import { findUnknownTokens } from "@/lib/installerVariables";
@@ -153,6 +154,20 @@ function asFileType(raw: string): "" | SoftwareFileType {
     ? (raw as SoftwareFileType)
     : "";
 }
+/** Blank is allowed (an uploaded file can be the source). Otherwise require an
+ *  http(s) URL; `{{token}}` deploy-time variables are swapped for a placeholder
+ *  first so they don't trip the parser. */
+function isValidDownloadUrl(raw: string): boolean {
+  const value = raw.trim();
+  if (!value) return true;
+  try {
+    const url = new URL(value.replace(/\{\{[^}]*\}\}/g, "x"));
+    return url.protocol === "http:" || url.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 const EMPTY_FORM = {
   version: "",
   architecture: "x64" as Architecture,
@@ -210,6 +225,9 @@ export default function SoftwareVersionManager({
   const [versions, setVersions] = useState<VersionEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>();
+  // Submit failure (#12777): shown beside the submit button, not in the
+  // banner above the long form where it scrolls out of view.
+  const [formError, setFormError] = useState<string>();
   const [latestId, setLatestId] = useState<string>("");
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -235,6 +253,12 @@ export default function SoftwareVersionManager({
   // the progress bar already re-renders on every acknowledged chunk.
   const uploadAbortRef = useRef<AbortController | null>(null);
   const [formState, setFormState] = useState(EMPTY_FORM);
+  const [fieldErrors, setFieldErrors] = useState<{
+    version?: string;
+    downloadUrl?: string;
+  }>({});
+  const versionInputRef = useRef<HTMLInputElement>(null);
+  const downloadUrlWrapRef = useRef<HTMLDivElement>(null);
   const fetchVersions = useCallback(async () => {
     try {
       setLoading(true);
@@ -465,6 +489,8 @@ export default function SoftwareVersionManager({
       : formState.silentInstallArgs;
   const resetForm = () => {
     setFormState(EMPTY_FORM);
+    setFieldErrors({});
+    setFormError(undefined);
     setEditingVersionId("");
     if (fileInputRef.current) fileInputRef.current.value = "";
     setIsFormOpen(false);
@@ -516,6 +542,8 @@ export default function SoftwareVersionManager({
       ),
     );
     if (fileInputRef.current) fileInputRef.current.value = "";
+    setFieldErrors({});
+    setFormError(undefined);
     setIsFormOpen(true);
   };
   const openEditForm = (entry: VersionEntry) => {
@@ -544,6 +572,8 @@ export default function SoftwareVersionManager({
       ),
     );
     if (fileInputRef.current) fileInputRef.current.value = "";
+    setFieldErrors({});
+    setFormError(undefined);
     setIsFormOpen(true);
   };
 
@@ -590,12 +620,37 @@ export default function SoftwareVersionManager({
    *  real failures, which is what we want: a timeout is not a cancel. */
   const wasUserCancelled = (controller: AbortController | null) =>
     controller !== null && controller.signal.aborted;
+  const reportSubmitError = (message: string) => {
+    setFormError(message);
+    showToast({ message, type: "error" });
+  };
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!formState.version.trim()) return;
+    // Required-field / format feedback (#11606): never a silent no-op.
+    const nextErrors: { version?: string; downloadUrl?: string } = {};
+    if (!formState.version.trim()) {
+      nextErrors.version = i18n.t(
+        "policies:software.softwareVersionManager.versionRequired",
+      );
+    }
+    if (!isValidDownloadUrl(formState.downloadUrl)) {
+      nextErrors.downloadUrl = i18n.t(
+        "policies:software.softwareVersionManager.downloadUrlInvalid",
+      );
+    }
+    setFieldErrors(nextErrors);
+    if (nextErrors.version) {
+      versionInputRef.current?.focus();
+      return;
+    }
+    if (nextErrors.downloadUrl) {
+      downloadUrlWrapRef.current?.querySelector("input")?.focus();
+      return;
+    }
     if (!catalogId) return;
     if (!successExitCodesResult.ok) return;
     if (installSpecIssues.length > 0) return;
+    setFormError(undefined);
     // Edit mode: metadata PATCH — no file handling, empty string clears.
     if (editingVersionId) {
       try {
@@ -647,8 +702,10 @@ export default function SoftwareVersionManager({
         resetForm();
       } catch (err) {
         console.error("Failed to update version:", err);
-        setError(
-          err instanceof Error ? err.message : "Failed to update version",
+        reportSubmitError(
+          err instanceof Error
+            ? err.message
+            : i18n.t("policies:software.softwareVersionManager.failedToUpdateVersion"),
         );
       } finally {
         setSaving(false);
@@ -721,7 +778,13 @@ export default function SoftwareVersionManager({
               : typeof errData.message === "string"
                 ? errData.message
                 : "Failed to upload version";
-          throw new Error(`${detail} (HTTP ${response.status})`);
+          // The uploader already names the HTTP status when the body had no
+          // reason of its own; don't print it twice.
+          throw new Error(
+            detail.includes(`HTTP ${response.status}`)
+              ? detail
+              : `${detail} (HTTP ${response.status})`,
+          );
         }
         const newVersionData = await response.json();
         const newVersion = normalizeVersion(
@@ -790,7 +853,11 @@ export default function SoftwareVersionManager({
       // scary red banner behind.
       if (wasUserCancelled(controller)) return;
       console.error("Failed to create version:", err);
-      setError(err instanceof Error ? err.message : "Failed to create version");
+      reportSubmitError(
+        err instanceof Error
+            ? err.message
+            : i18n.t("policies:software.softwareVersionManager.failedToCreateVersion"),
+      );
     } finally {
       if (uploadAbortRef.current === controller) uploadAbortRef.current = null;
       setSaving(false);
@@ -913,19 +980,28 @@ export default function SoftwareVersionManager({
                 {i18n.t("policies:software.softwareVersionManager.version")}
               </label>
               <input
+                ref={versionInputRef}
                 type="text"
                 value={formState.version}
-                onChange={(event) =>
+                aria-invalid={fieldErrors.version ? true : undefined}
+                aria-describedby={fieldErrors.version ? "version-error" : undefined}
+                onChange={(event) => {
+                  setFieldErrors((prev) => ({ ...prev, version: undefined }));
                   setFormState((prev) => ({
                     ...prev,
                     version: event.target.value,
-                  }))
-                }
+                  }));
+                }}
                 placeholder={i18n.t(
                   "policies:software.softwareVersionManager.eG100",
                 )}
-                className="mt-2 h-10 w-full rounded-md border bg-background px-3 text-sm focus:outline-hidden focus:ring-2 focus:ring-ring"
+                className={`mt-2 h-10 w-full rounded-md border bg-background px-3 text-sm focus:outline-hidden focus:ring-2 focus:ring-ring ${fieldErrors.version ? "border-destructive/60" : ""}`}
               />
+              {fieldErrors.version && (
+                <p id="version-error" role="alert" className="mt-1 text-xs text-destructive">
+                  {fieldErrors.version}
+                </p>
+              )}
             </div>
             <div>
               <label className="text-xs font-semibold uppercase text-muted-foreground">
@@ -960,10 +1036,15 @@ export default function SoftwareVersionManager({
             <label className="text-xs font-semibold uppercase text-muted-foreground">
               {i18n.t("policies:software.softwareVersionManager.downloadURL")}
             </label>
-            <div className="mt-2">
+            <div className="mt-2" ref={downloadUrlWrapRef}>
               <VariableInput
                 value={formState.downloadUrl}
-                onChange={handleDownloadUrlChange}
+                invalid={Boolean(fieldErrors.downloadUrl)}
+                aria-describedby={fieldErrors.downloadUrl ? "download-url-error" : undefined}
+                onChange={(value) => {
+                  setFieldErrors((prev) => ({ ...prev, downloadUrl: undefined }));
+                  handleDownloadUrlChange(value);
+                }}
                 placeholder={i18n.t(
                   "policies:software.softwareVersionManager.httpsExampleComPackageV100",
                 )}
@@ -971,6 +1052,11 @@ export default function SoftwareVersionManager({
                 tenantVariables={tenantVariables}
               />
             </div>
+            {fieldErrors.downloadUrl && (
+              <p id="download-url-error" role="alert" className="mt-1 text-xs text-destructive">
+                {fieldErrors.downloadUrl}
+              </p>
+            )}
             <p className="mt-1 text-xs text-muted-foreground">
               {i18n.t(
                 "policies:software.softwareVersionManager.provideADirectDownloadURLOrUpload",
@@ -1345,6 +1431,15 @@ export default function SoftwareVersionManager({
             </div>
           )}
 
+          {formError && (
+            <div
+              role="alert"
+              data-testid="version-form-error"
+              className="mt-4 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+            >
+              {formError}
+            </div>
+          )}
           <div className="mt-4 flex items-center justify-end gap-2">
             <button
               type="button"

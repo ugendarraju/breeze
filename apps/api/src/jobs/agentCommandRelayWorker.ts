@@ -9,13 +9,34 @@ import { workerReadinessRegistry } from '../services/workerReadinessRegistry';
 import {
   agentCommandRelayQueueName,
   claimRelaySend,
+  claimRelaySendOnce,
   markRelaySendComplete,
   openRelayCommand,
+  RELAY_SEND_JOB_NAME,
   releaseRelaySendClaim,
   writeRelayAck,
+  writeRelayAckPayload,
   type DispatchOutcome,
   type RelayJobData,
+  type RelayQueueJobData,
 } from '../services/agentCommandRelay';
+// Read from the vocabulary module, not the relay module: the relay module's
+// unit tests mock it wholesale, and every job (not only a one-shot) compares
+// its name with this constant.
+import {
+  databaseTimeUpperBound,
+  RELAY_SEND_ONCE_JOB_NAME,
+  type RelayOnceAck,
+  type RelayOnceJobData,
+} from '../services/agentCommandOneShot';
+import { readOneShotDatabaseClock, verifyOneShotLease } from '../services/agentCommandOneShotGuard';
+import {
+  isValidEvictRequest,
+  parseRelayEvictJob,
+  RELAY_EVICT_JOB_NAME,
+  writeRelayEvictAck,
+  type EvictOutcome,
+} from '../services/agentCommandRelayEvict';
 import {
   RELAY_SHARD_REFRESH_INTERVAL_MS,
   RELAY_SHARD_SWEEP_INTERVAL_MS,
@@ -25,7 +46,13 @@ import {
   releaseRelayShard,
   sweepDeadRelayShards,
 } from '../services/agentCommandRelayShard';
-import { isAgentConnected, sendCommandToAgent } from '../routes/agentWs';
+import {
+  disconnectAgentConnection,
+  isAgentConnected,
+  sendCommandToAgent,
+  sendCommandToAgentOnce,
+  type AgentWsDisconnectResult,
+} from '../routes/agentWs';
 
 const READINESS_NAME = 'agentCommandRelay';
 
@@ -35,13 +62,37 @@ const READINESS_NAME = 'agentCommandRelay';
  * Runs ONLY on a process that may own sockets — registration in index.ts is
  * gated on `breezeRole() !== 'worker'`. It consumes only this instance's own
  * shard, `agent-command-relay-<INSTANCE_ID>` (#4134), so every job it sees was
- * routed here by a presence lease naming this instance. Presence merely
- * ADMITTED this job onto the queue; this process's in-memory socket map
- * (agentWs.isAgentConnected) is the actual authority for whether the send can
- * happen at all, and the lease/target-instance checks below re-verify the
- * routing decision wasn't made against a since-superseded lease. Those checks
- * are the fallback for a lease that moved after the job was built: the job
- * acks `owner_mismatch` and nothing is sent.
+ * routed here by a presence lease naming this instance.
+ *
+ * Dispatches on the BullMQ job name: `relay-send` runs
+ * {@link processRelaySendJob}, `relay-evict` (#4142) runs
+ * {@link processRelayEvictJob}, `relay-send-once` (#12956) runs
+ * {@link processRelaySendOnceJob}, and any other name (a newer producer's)
+ * acks `infrastructure_error` and does nothing.
+ */
+export async function processAgentCommandRelayJob(job: Job<RelayQueueJobData>): Promise<void> {
+  if (job.name === RELAY_EVICT_JOB_NAME) return processRelayEvictJob(job.data);
+  if (job.name === RELAY_SEND_ONCE_JOB_NAME) return processRelaySendOnceJob(job.data);
+  if (job.name !== RELAY_SEND_JOB_NAME) {
+    const relayId = (job.data as { relayId?: unknown } | undefined)?.relayId;
+    console.warn(`[AgentCommandRelayWorker] relay job name ${JSON.stringify(job.name)} is unknown to this build; nothing was sent`);
+    if (typeof relayId !== 'string' || relayId.length === 0) return;
+    return writeRelayAck(relayId, {
+      status: 'infrastructure_error',
+      message: `unknown relay job name ${job.name}: nothing was sent`,
+    });
+  }
+  return processRelaySendJob(job.data as RelayJobData);
+}
+
+/**
+ * A `relay-send` job. Presence merely ADMITTED it onto the queue; this
+ * process's in-memory socket map (agentWs.isAgentConnected) is the actual
+ * authority for whether the send can happen at all, and the
+ * lease/target-instance checks below re-verify the routing decision wasn't
+ * made against a since-superseded lease. Those checks are the fallback for a
+ * lease that moved after the job was built: the job acks `owner_mismatch` and
+ * nothing is sent.
  *
  * The local send path also records the orphaned-result expectation (the
  * dispatch record that authorizes the eventual `command_result`), which is why
@@ -49,8 +100,7 @@ const READINESS_NAME = 'agentCommandRelay';
  * socket write itself. That record lives in Redis (#4135), so the result is
  * honored on whichever replica the agent is connected to when it replies.
  */
-export async function processAgentCommandRelayJob(job: Job<RelayJobData>): Promise<void> {
-  const d = job.data;
+async function processRelaySendJob(d: RelayJobData): Promise<void> {
   const ack = (outcome: DispatchOutcome) => writeRelayAck(d.relayId, outcome);
 
   if (Date.now() > d.expiresAt) return ack({ status: 'expired' });
@@ -116,6 +166,218 @@ export async function processAgentCommandRelayJob(job: Job<RelayJobData>): Promi
 }
 
 /**
+ * A `relay-send-once` job (#12956 W03b, D6, B20): a one-shot delivery bound,
+ * at claim time, to one agent, this instance, one connection token and one
+ * absolute deadline. The producer treats every ack as "could not confirm";
+ * only `sent` is recorded as "the relay reported a write".
+ *
+ *   1. One reading of the database clock (unreadable → `not_sent
+ *      clock_unavailable`, no claim), then the deadline by database time
+ *      (expired → `expired`, no claim). The carried deadline is database
+ *      time; this process's wall clock never decides it.
+ *   2. The send claim, FIRST, before anything else that could lead to a
+ *      write. Same key family as `relay-send` (`agent-relay-claim:<agent>:<command>`),
+ *      so the two job kinds of one command id exclude each other. A claim
+ *      already present (claimed or sent) → `indeterminate`, nothing sent.
+ *      The claim is NEVER released on any path below, so a stalled job that
+ *      BullMQ hands out again can never write again.
+ *   3. The target instance, then the envelope (AAD binds agent, command,
+ *      target and deadline); a failure acks, claim kept.
+ *   4. The agent's current presence lease must still name this instance and
+ *      the carried token (`not_sent lease_changed` / `lease_unavailable`,
+ *      claim kept): read to refuse, never to re-bind.
+ *   5. `sendCommandToAgentOnce` with the CARRIED token and deadline and the
+ *      clock reading. It compares them with the LIVE connection synchronously
+ *      at the write and may refuse the binding; nothing here replaces it: no
+ *      fallback to `sendCommandToAgent`.
+ */
+async function processRelaySendOnceJob(raw: unknown): Promise<void> {
+  const d = parseRelayOnceJob(raw);
+  if (!d) {
+    const relayId = (raw as { relayId?: unknown } | undefined)?.relayId;
+    console.warn('[AgentCommandRelayWorker] relay-send-once job rejected: malformed job data; nothing was sent');
+    if (typeof relayId !== 'string' || relayId.length === 0) return;
+    return writeRelayAckPayload(relayId, {
+      status: 'infrastructure_error', message: 'relay-send-once job rejected: invalid job data',
+    } satisfies RelayOnceAck);
+  }
+  const ack = (outcome: RelayOnceAck) => writeRelayAckPayload(d.relayId, outcome);
+
+  // The deadline is database time: one reading of the database clock, and
+  // every comparison below adds the local monotonic time since it was issued.
+  const clock = await readOneShotDatabaseClock();
+  if (!clock) return ack({ status: 'not_sent', reason: 'clock_unavailable' });
+  if (!(databaseTimeUpperBound(clock) < d.deadlineAt)) return ack({ status: 'expired' });
+
+  let claim: Awaited<ReturnType<typeof claimRelaySendOnce>>;
+  try {
+    claim = await claimRelaySendOnce(d.agentId, d.commandId);
+  } catch (err) {
+    return ack({
+      status: 'infrastructure_error',
+      message: `send claim failed: ${err instanceof Error ? err.message : String(err)}`,
+    });
+  }
+  if (claim === 'already-sent') return ack({ status: 'indeterminate', reason: 'already_sent' });
+  if (claim === 'in-flight') return ack({ status: 'indeterminate', reason: 'claim_held' });
+
+  // From here the claim is held for good.
+  if (d.targetInstanceId !== INSTANCE_ID) return ack({ status: 'not_sent', reason: 'wrong_instance' });
+
+  let command;
+  try {
+    command = openRelayCommand(d.sealedCommand, {
+      agentId: d.agentId, commandId: d.commandId,
+      targetInstanceId: d.targetInstanceId, expiresAt: d.deadlineAt,
+    });
+  } catch (err) {
+    console.error('[AgentCommandRelayWorker] relay-send-once envelope failed to open', {
+      relayId: d.relayId,
+      commandId: d.commandId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    captureException(err instanceof Error ? err : new Error(String(err)));
+    return ack({ status: 'infrastructure_error', message: 'relay envelope failed to open (tamper or key mismatch)' });
+  }
+  if (command?.id !== d.commandId) return ack({ status: 'not_sent', reason: 'command_mismatch' });
+
+  const binding = { agentId: d.agentId, instanceId: INSTANCE_ID, connectionToken: d.connectionToken, deadlineAt: d.deadlineAt };
+  // The last await before the write: the agent's CURRENT presence lease must
+  // still name this instance and the carried token. A reconnect on another
+  // instance replaces the lease but closes nothing here, so the socket's own
+  // token check cannot see it. Read to refuse, never to re-bind.
+  const lease = await verifyOneShotLease(binding);
+  if (lease !== 'holds') return ack({ status: 'not_sent', reason: lease });
+
+  const written = sendCommandToAgentOnce(binding, command, clock);
+  switch (written.outcome) {
+    case 'written':
+      try {
+        await markRelaySendComplete(d.agentId, d.commandId);
+      } catch (err) {
+        // The write happened. The `claimed` state still blocks a second
+        // write until it lapses (as long as a `sent` marker), so only the
+        // marker's wording is lost.
+        console.error('[AgentCommandRelayWorker] relay-send-once: marking the claim sent failed after the write', {
+          relayId: d.relayId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        captureException(err instanceof Error ? err : new Error(String(err)));
+      }
+      return ack({ status: 'sent', via: 'relay' });
+    case 'not_sent':
+      return ack({ status: 'not_sent', reason: written.reason });
+    case 'could_not_confirm':
+      return ack({ status: 'could_not_confirm', reason: written.reason });
+    default:
+      written satisfies never;
+      return ack({ status: 'infrastructure_error', message: 'unknown one-shot write outcome' });
+  }
+}
+
+/** The job data, or `null` when any field is missing or of the wrong type. */
+function parseRelayOnceJob(raw: unknown): RelayOnceJobData | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const d = raw as Record<string, unknown>;
+  const text = (key: string) => typeof d[key] === 'string' && (d[key] as string).length > 0;
+  if (!['relayId', 'agentId', 'commandId', 'targetInstanceId', 'connectionToken', 'sealedCommand'].every(text)) return null;
+  if (typeof d.deadlineAt !== 'number' || !Number.isFinite(d.deadlineAt)) return null;
+  return {
+    relayId: d.relayId as string,
+    agentId: d.agentId as string,
+    commandId: d.commandId as string,
+    targetInstanceId: d.targetInstanceId as string,
+    connectionToken: d.connectionToken as string,
+    deadlineAt: d.deadlineAt,
+    sealedCommand: d.sealedCommand as string,
+  };
+}
+
+/**
+ * A `relay-evict` job (#4142): close each listed socket, but only the exact
+ * connection the producer's lease named (`disconnectAgentConnection` compares
+ * the job's `connectionToken` with the live connection record and closes in
+ * the same synchronous step). A job addressed to another instance closes
+ * nothing. The job shape is checked first (`parseRelayEvictJob`); each entry
+ * is then validated on its own (close-code allowlist, reason length, token),
+ * and expiry is re-checked right before each close.
+ *
+ * One outcome per entry is acked. A queued eviction (`awaitAck: false`) is
+ * acked to nobody, so what it could not close is logged here instead: this
+ * line is the only evidence of it. A `close()` that threw is reported to
+ * Sentry once per job, with the count, not once per socket.
+ */
+async function processRelayEvictJob(raw: unknown): Promise<void> {
+  const d = parseRelayEvictJob(raw);
+  if (!d) {
+    const relayId = (raw as { relayId?: unknown } | undefined)?.relayId;
+    console.warn('[AgentCommandRelayWorker] relay-evict job rejected: malformed job data; nothing was closed');
+    if (typeof relayId !== 'string' || relayId.length === 0) return;
+    return writeRelayAck(relayId, { status: 'infrastructure_error', message: 'relay-evict job rejected: invalid job data' });
+  }
+  // Keys are agent ids from the wire: no prototype for one to land on.
+  const outcomes: Record<string, EvictOutcome> = Object.create(null);
+  const elsewhere = d.targetInstanceId !== INSTANCE_ID;
+  for (const entry of d.entries) {
+    const agentId = typeof entry?.agentId === 'string' ? entry.agentId : null;
+    if (!agentId) continue;
+    if (elsewhere) {
+      outcomes[agentId] = { status: 'owner_mismatch' };
+      continue;
+    }
+    if (!isValidEvictRequest(entry) || typeof entry.connectionToken !== 'string' || entry.connectionToken.length === 0) {
+      outcomes[agentId] = { status: 'unavailable', reason: 'invalid_request' };
+      continue;
+    }
+    if (Date.now() > d.expiresAt) {
+      outcomes[agentId] = { status: 'expired' };
+      continue;
+    }
+    outcomes[agentId] = fencedCloseOutcome(
+      disconnectAgentConnection(agentId, entry.connectionToken, entry.code, entry.reason),
+    );
+  }
+
+  const notClosed = new Map<string, number>();
+  for (const outcome of Object.values(outcomes)) {
+    if (outcome.status === 'closed' || outcome.status === 'not_connected') continue;
+    const key = outcome.status === 'unavailable' ? `unavailable:${outcome.reason}` : outcome.status;
+    notClosed.set(key, (notClosed.get(key) ?? 0) + 1);
+  }
+  const total = Object.keys(outcomes).length;
+  const closeFailed = notClosed.get('close_failed') ?? 0;
+  if (closeFailed > 0) {
+    captureException(new Error(
+      `[AgentCommandRelayWorker] relay-evict ${d.relayId}: close() threw for ${closeFailed} of ${total} socket(s)`,
+    ));
+  }
+  if (!d.awaitAck) {
+    if (notClosed.size > 0) {
+      const tally = [...notClosed].map(([key, n]) => `${key}=${n}`).join(', ');
+      console.warn(`[AgentCommandRelayWorker] queued relay-evict ${d.relayId}: ${tally} (of ${total})`);
+    }
+    return;
+  }
+  await writeRelayEvictAck(d.relayId, outcomes);
+}
+
+function fencedCloseOutcome(result: AgentWsDisconnectResult | 'token_mismatch'): EvictOutcome {
+  switch (result) {
+    case 'closed':
+      return { status: 'closed', via: 'relay' };
+    case 'close-failed':
+      return { status: 'close_failed', via: 'relay' };
+    case 'token_mismatch':
+      return { status: 'owner_mismatch' };
+    case 'not-connected':
+      return { status: 'not_connected' };
+    default:
+      result satisfies never;
+      return { status: 'unavailable', reason: 'unexpected_error' };
+  }
+}
+
+/**
  * Thrown by initializeAgentCommandRelayWorker when the shard's owner key is
  * held by another consumer, or a consumer already runs (or lost its shard) in
  * this process. Also the error reported, not thrown, when the refresh finds
@@ -129,8 +391,8 @@ export class RelayShardConflictError extends Error {
 }
 
 /** Builds a Worker on THIS instance's shard. The ownership guard lives in initialize. */
-export function createAgentCommandRelayWorker(): Worker<RelayJobData> {
-  return new Worker<RelayJobData>(agentCommandRelayQueueName(INSTANCE_ID), processAgentCommandRelayJob, {
+export function createAgentCommandRelayWorker(): Worker<RelayQueueJobData> {
+  return new Worker<RelayQueueJobData>(agentCommandRelayQueueName(INSTANCE_ID), processAgentCommandRelayJob, {
     connection: getBullMQConnection(),
     // ws.send is fast; 25 is deliberately conservative — tune from queue-age
     // measurements after 3.5d rolls out, mirroring eventDispatchWorker's note.
@@ -139,7 +401,7 @@ export function createAgentCommandRelayWorker(): Worker<RelayJobData> {
 }
 
 interface RelayConsumer {
-  worker: Worker<RelayJobData>;
+  worker: Worker<RelayQueueJobData>;
   sweepTimer: ReturnType<typeof setInterval>;
   sweeping: Promise<void> | null;
   /** Ownerless queues from the last sweep: removed if still ownerless on the next. */
@@ -310,7 +572,7 @@ export async function initializeAgentCommandRelayWorker(): Promise<void> {
   }
   starting = true;
   let state: RelayShardState | null = null;
-  let worker: Worker<RelayJobData> | null = null;
+  let worker: Worker<RelayQueueJobData> | null = null;
   try {
     state = await claimShard();
     worker = createAgentCommandRelayWorker();

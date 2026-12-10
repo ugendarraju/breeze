@@ -94,7 +94,8 @@ vi.mock('../../jobs/alertCorrelation', () => ({ enqueueAlertCorrelation: vi.fn(a
 import { closeDb, db, withDbTransaction, withSystemDbAccessContext } from '../../db';
 import {
   alertRules, alertTemplates, alerts, configPolicyAssignments, configPolicyFeatureLinks,
-  configPolicyMonitors, configurationPolicies, deviceEventLogs, devices, metricAnomalies, monitorDefinitions,
+  configPolicyMonitors, configurationPolicies, deviceEventLogs, devices, hardwareAlertRetirementOutbox,
+  metricAnomalies, monitorDefinitions,
   userNotifications,
 } from '../../db/schema';
 import { enqueueAlertCorrelation } from '../../jobs/alertCorrelation';
@@ -112,6 +113,7 @@ import { registerEventSubscriber } from '../../services/eventSubscriberRegistry'
 import {
   createNotificationWorker, handleAlertLifecycleEvent, shutdownNotificationDispatcher,
 } from '../../services/notificationDispatcher';
+import { ALERT_OUTBOX_DRAIN_BATCH } from '../../services/alertOutboxStaging';
 import { drainSubjectAlertOutbox } from '../../services/subjectAlertOutbox';
 import { closeRedis } from '../../services/redis';
 import { createOrganization, createPartner, createSite, createUser } from './db-utils';
@@ -342,7 +344,7 @@ runDb('#10926 — alert.triggered reaches process-alert only after the alert row
 
     const alertId = await createWithTransactionHeldOpen(() => emitPatchJobFailureAlert({
       orgId: f.orgId, deviceId: f.deviceId, patchJobId: randomUUID(), hostname: 'publish-after-commit',
-      failedCount: 2, errorExcerpt: null,
+      failedCount: 2, errorMessage: null,
     }));
 
     const [row] = await withSystemDbAccessContext(() => db.select().from(alerts).where(eq(alerts.id, alertId)));
@@ -410,6 +412,37 @@ runDb('#10926 — alert.triggered reaches process-alert only after the alert row
     await expectDelivered(alertId);
   });
 
+  // #13616 — the sweep tick reads this to decide whether device jobs must
+  // drain their own device again (`alertWorker.ts`).
+  it('a drain reports a backlog only when a step claimed a full batch', async () => {
+    const f = await seedOrgWithRecipient();
+    const stageRetirements = (count: number) => withSystemDbAccessContext(() =>
+      db.insert(hardwareAlertRetirementOutbox).values(Array.from({ length: count }, () => {
+        const eventId = randomUUID();
+        return {
+          id: eventId, orgId: f.orgId,
+          envelope: {
+            eventId, eventType: 'alert.resolved', siteId: null, cooldownMinutes: 0,
+            payload: { alertId: randomUUID(), deviceId: f.deviceId, ruleId: null, subjectKey: null },
+          },
+        };
+      })));
+    const waiting = () => withSystemDbAccessContext(() => db.select({ id: hardwareAlertRetirementOutbox.id })
+      .from(hardwareAlertRetirementOutbox).where(eq(hardwareAlertRetirementOutbox.orgId, f.orgId)));
+
+    await stageRetirements(ALERT_OUTBOX_DRAIN_BATCH + 1);
+    // A full batch was claimed and one row is left: more is waiting.
+    expect(await drainSubjectAlertOutbox(f.deviceId)).toEqual({ backlog: true });
+    expect(await waiting()).toHaveLength(1);
+
+    // The remainder is less than a batch: nothing more is waiting.
+    expect(await drainSubjectAlertOutbox(f.deviceId)).toEqual({ backlog: false });
+    expect(await waiting()).toHaveLength(0);
+
+    // An empty outbox is not a backlog.
+    expect(await drainSubjectAlertOutbox(f.deviceId)).toEqual({ backlog: false });
+  });
+
   it('a rolled-back savepoint inside a committed transaction announces nothing', async () => {
     const f = await seedOrgWithRecipient();
     let alertId: string | null = null;
@@ -448,14 +481,21 @@ runDb('#10926 — alert.triggered reaches process-alert only after the alert row
       return created;
     });
 
-    // 105 ids queue for one dispatch loop that takes them 100 at a time.
-    await expect.poll(() => ids.filter((id) => deliveriesFor(id).length === 0).length, {
-      timeout: 30_000, interval: 200,
-    }).toBe(0);
+    // 105 ids queue for one dispatch loop that takes them 100 at a time. The
+    // loop publishes a row (the subscriber records the delivery inside that
+    // publish) and only then acknowledges it in a transaction of its own. So
+    // the last delivery is visible before its acknowledgement commits. Wait
+    // until the loop has finished both, then count deliveries.
+    const pendingEnvelopes = async () => {
+      const [row] = await withSystemDbAccessContext(() => db.execute<{ n: number }>(sql`
+        SELECT count(*)::int AS n FROM alerts WHERE org_id = ${f.orgId} AND context ? '_subjectDispatch'`));
+      return row?.n;
+    };
+    await expect.poll(async () => ({
+      undelivered: ids.filter((id) => deliveriesFor(id).length === 0).length,
+      pending: await pendingEnvelopes(),
+    }), { timeout: 30_000, interval: 200 }).toEqual({ undelivered: 0, pending: 0 });
     expect(ids.every((id) => deliveriesFor(id).length === 1)).toBe(true);
-    const pending = await withSystemDbAccessContext(() => db.execute(sql`
-      SELECT count(*)::int AS n FROM alerts WHERE org_id = ${f.orgId} AND context ? '_subjectDispatch'`));
-    expect(pending).toEqual([{ n: 0 }]);
   });
 
   it('a rolled-back transaction announces nothing', async () => {
@@ -518,7 +558,7 @@ runDb('#10926 — alert.triggered reaches process-alert only after the alert row
     try {
       alertId = await createWithTransactionHeldOpen(() => emitPatchJobFailureAlert({
         orgId: f.orgId, deviceId: f.deviceId, patchJobId: randomUUID(), hostname: 'publish-after-commit',
-        failedCount: 1, errorExcerpt: null,
+        failedCount: 1, errorMessage: null,
       }));
     } finally {
       h.dropAlertDispatch = false;
@@ -543,7 +583,7 @@ runDb('#10926 — alert.triggered reaches process-alert only after the alert row
     try {
       alertId = await createWithTransactionHeldOpen(() => emitPatchJobFailureAlert({
         orgId: f.orgId, deviceId: f.deviceId, patchJobId: randomUUID(), hostname: 'publish-after-commit',
-        failedCount: 1, errorExcerpt: null,
+        failedCount: 1, errorMessage: null,
       }));
       // Published and delivered, but the acknowledgement failed: the envelope
       // stays for a replay, and the effects wait for that replay.

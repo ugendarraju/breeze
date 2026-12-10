@@ -44,6 +44,8 @@ vi.mock('../db', () => ({
   runOutsideDbContext: vi.fn((fn: any) => fn()),
   withDbAccessContext: vi.fn(async (_ctx: unknown, fn: () => Promise<unknown>) => fn()),
   withSystemDbAccessContext: vi.fn(async (fn: () => Promise<unknown>) => fn()),
+  // No context is held here, so the save path's savepoint runs directly.
+  withDbTransactionIfHeld: vi.fn(async (fn: () => Promise<unknown>) => fn()),
   db: { select: vi.fn(), insert: vi.fn(), update: vi.fn(), delete: deleteSpy, transaction: vi.fn() },
 }));
 const resolverMock = vi.hoisted(() => vi.fn());
@@ -72,6 +74,11 @@ vi.mock('./filterEngine', async (importOriginal) => {
   return { ...actual, evaluateFilterWithPreview: (...args: unknown[]) => (previewMock as any)(...args) };
 });
 vi.mock('../routes/patches/helpers', () => patchHelperMocks);
+// Catalog visibility has its own tests (aiToolsFleet.test.ts); every requested
+// patch is visible here.
+vi.mock('../routes/patches/catalogVisibility', () => ({
+  visibleCatalogIds: vi.fn(async (_auth: unknown, ids: readonly string[]) => new Set(ids)),
+}));
 
 import { db } from '../db';
 import { registerFleetTools } from './aiToolsFleet';
@@ -95,7 +102,7 @@ function deviceBoundAuth(overrides: Partial<AuthContext> = {}): AuthContext {
   return {
     principal: { kind: 'ai_agent', agentId: 'ag-1', runId: 'run-1' },
     user: { id: 'ag-1', email: 'a@b.c', name: 'A', isPlatformAdmin: false },
-    token: null, partnerId: 'p1', orgId: 'org-1', scope: 'organization',
+    token: { mfa: true }, partnerId: 'p1', orgId: 'org-1', scope: 'organization',
     accessibleOrgIds: ['org-1'], partnerOrgAccess: null,
     orgCondition: () => undefined, canAccessOrg: () => true,
     allowedSiteIds: ['site-1'], canAccessSite: (site?: string | null) => site === 'site-1',
@@ -281,23 +288,25 @@ describe('manage_deployments — control actions carry the device axis', () => {
     mockDb.update.mockReturnValue({ set: () => ({ where: () => Promise.resolve() }) });
   }
 
-  it('denies start when the deployment includes a sibling device at the same site', async () => {
-    mockDeployment([{ deviceId: 'dev-1', siteId: 'site-1' }, { deviceId: 'dev-2', siteId: 'site-1' }]);
+  // Creating or driving a deployment is an organization-wide change, so a run
+  // carrying an exact-device ceiling is refused before the deployment is read,
+  // whatever its members are (same rule as routes/deployments.ts).
+  it.each([
+    [[{ deviceId: 'dev-1', siteId: 'site-1' }, { deviceId: 'dev-2', siteId: 'site-1' }]],
+    [[{ deviceId: 'dev-1', siteId: 'site-1' }]],
+  ])('refuses start for a device-bound run (members %j)', async (members) => {
+    mockDeployment(members);
     const r = await handlerFor('manage_deployments')({ action: 'start', deploymentId: 'dep-1' }, deviceBoundAuth());
-    expect(JSON.parse(r).error).toContain('access denied');
+    expect(JSON.parse(r).error).toMatch(/cannot modify organization-wide settings/);
+    expect(mockDb.select).not.toHaveBeenCalled();
     expect(mockDb.update).not.toHaveBeenCalled();
   });
 
-  it('still starts a deployment made only of the run device', async () => {
-    mockDeployment([{ deviceId: 'dev-1', siteId: 'site-1' }]);
-    const r = await handlerFor('manage_deployments')({ action: 'start', deploymentId: 'dep-1' }, deviceBoundAuth());
-    expect(JSON.parse(r).success).toBe(true);
-  });
-
-  it('denies cancel for a device-LESS run whose deployment reaches other devices', async () => {
+  it('refuses cancel for a device-LESS run', async () => {
     mockDeployment([{ deviceId: 'dev-2', siteId: 'site-9' }]);
     const r = await handlerFor('manage_deployments')({ action: 'cancel', deploymentId: 'dep-1' }, deviceLessRunAuth());
-    expect(JSON.parse(r).error).toContain('access denied');
+    expect(JSON.parse(r).error).toMatch(/cannot modify organization-wide settings/);
+    expect(mockDb.update).not.toHaveBeenCalled();
   });
 
   it('device_status narrows the per-device rows to the allowlist', async () => {
@@ -324,7 +333,7 @@ describe('manage_automations — run/enable carry the device axis', () => {
 
   function mockAutomation() {
     mockDb.select.mockReturnValue({
-      from: () => ({ where: () => ({ limit: () => Promise.resolve([AUTOMATION]) }) }),
+      from: () => ({ where: () => ({ limit: () => Object.assign(Promise.resolve([AUTOMATION]), { for: () => Promise.resolve([AUTOMATION]) }) }) }),
     });
     mockDb.update.mockReturnValue({ set: () => ({ where: () => Promise.resolve() }) });
     mockDb.insert.mockReturnValue({ values: () => ({ returning: () => Promise.resolve([{ id: 'run-1' }]) }) });
@@ -788,7 +797,11 @@ describe('manage_groups update/delete — the device axis covers the membership'
       }
       return { from: () => ({ where: () => Promise.resolve(memberIds.map((deviceId) => ({ deviceId }))) }) };
     });
-    mockDb.update.mockReturnValue({ set: () => ({ where: () => Promise.resolve() }) });
+    // An update goes through the group save path: one row update in a
+    // transaction, returning the saved row.
+    const saved = { id: 'g1', name: 'renamed', orgId: 'org-1', siteId: 'site-1', type: 'static', filterConditions: null };
+    mockDb.update.mockReturnValue({ set: () => ({ where: () => ({ returning: () => Promise.resolve([saved]) }) }) });
+    (mockDb as any).transaction.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) => fn(mockDb));
   }
 
   it('denies delete when the group holds a sibling device at the same site', async () => {

@@ -14,8 +14,10 @@ import { claimPendingCommandForDelivery, releaseClaimedCommandDelivery } from '.
 import { cancelledCommandError } from './commandCancelMessage';
 import { isAgentConnected, sendCommandToAgent } from '../routes/agentWs';
 import { isParkedDevice, PARKED_DEVICE_COMMAND_REFUSAL_MESSAGE } from './unassignedPool/deliveryEligibility';
+import { deviceTenantAcceptsCommand, TENANT_INACTIVE_COMMAND_REFUSAL_MESSAGE } from './tenantWorkEligibility';
 import { markRequestAuditWritten } from './auditRequestTracking';
 import { captureException } from './sentry';
+import { resolveWakeAvailability, WAKE_LOOKUP_FAILED_AVAILABILITY, type WakeAvailability } from './wakeAvailability';
 
 export type WakeFailureCode =
   | 'TARGET_NOT_FOUND'
@@ -32,7 +34,13 @@ export type WakeFailureCode =
    */
   | 'COMMAND_CANCELLED'
   /** Target or relay is parked in a holding org: lifecycle removal only. */
-  | 'DEVICE_PENDING_ASSIGNMENT';
+  | 'DEVICE_PENDING_ASSIGNMENT'
+  /** Target or relay belongs to an organization or partner that is not active. */
+  | 'TENANT_INACTIVE'
+  /** The device's Wake-on-LAN policy only shows wake for devices that are ready (#10838). */
+  | 'WAKE_NOT_READY'
+  /** The Wake-on-LAN policy lookup failed; nothing was attempted and nothing is recorded. */
+  | 'WAKE_LOOKUP_FAILED';
 
 export interface WakeSuccess {
   ok: true;
@@ -357,6 +365,10 @@ interface DispatchWakeOptions {
    *  details so ops can group N per-device wake audit entries to a single bulk click.
    *  Undefined for single-device wake (audit row carries no bulkId field). */
   bulkId?: string;
+  /** Operator asked for a test wake: honoured only when the device's availability says testWakeAllowed. */
+  testWake?: boolean;
+  /** Pre-resolved by the bulk caller (one lookup for N devices). */
+  availability?: WakeAvailability;
 }
 
 export async function dispatchWake(
@@ -379,11 +391,29 @@ export async function dispatchWake(
   if (await isParkedDevice(db, target.id)) {
     return { ok: false, code: 'DEVICE_PENDING_ASSIGNMENT', message: PARKED_DEVICE_COMMAND_REFUSAL_MESSAGE };
   }
+  // A device of a tenant that is not active is not woken.
+  if (!(await deviceTenantAcceptsCommand({ deviceId: target.id, commandType: CommandTypes.WAKE_ON_LAN }))) {
+    return { ok: false, code: 'TENANT_INACTIVE', message: TENANT_INACTIVE_COMMAND_REFUSAL_MESSAGE };
+  }
 
   const refuse = async (failure: WakeFailure): Promise<WakeFailure> => {
     await recordWakeRefusal({ deviceId: target.id, orgId: target.orgId, requestedBy: userId, bulkId: options.bulkId, code: failure.code });
     return failure;
   };
+
+  const avail = options.availability
+    ?? (await resolveWakeAvailability([target.id])).get(target.id)
+    ?? WAKE_LOOKUP_FAILED_AVAILABILITY;
+  if (avail.state === 'lookup_failed') {
+    return { ok: false, code: 'WAKE_LOOKUP_FAILED', message: 'Could not check this device\'s Wake-on-LAN policy. Try again.' };
+  }
+  if (!avail.show && !(options.testWake && avail.testWakeAllowed)) {
+    return refuse({
+      ok: false,
+      code: 'WAKE_NOT_READY',
+      message: 'This device\'s Wake-on-LAN policy only shows wake for devices that are ready. Check the policy\'s Wake-on-LAN status.',
+    });
+  }
 
   const macs = await resolveTargetMacs(target.id, target.orgId);
   if (macs.length === 0) {
@@ -463,6 +493,9 @@ export async function dispatchWake(
   // if that invariant ever changes — kept so the write is gated either way.
   if (await isParkedDevice(db, relay.deviceId)) {
     return { ok: false, code: 'DEVICE_PENDING_ASSIGNMENT', message: PARKED_DEVICE_COMMAND_REFUSAL_MESSAGE };
+  }
+  if (!(await deviceTenantAcceptsCommand({ deviceId: relay.deviceId, commandType: CommandTypes.WAKE_ON_LAN }))) {
+    return { ok: false, code: 'TENANT_INACTIVE', message: TENANT_INACTIVE_COMMAND_REFUSAL_MESSAGE };
   }
 
   const { attemptId: wakeAttemptId, joined } = await openOrJoinWakeAttempt({

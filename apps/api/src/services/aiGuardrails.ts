@@ -12,14 +12,17 @@
 
 import type { AiApprovalScope } from '@breeze/shared/types/ai';
 import type { AiAgentMode, AiAgentProtectedResources, RiskTier } from '@breeze/shared';
+import { changesOrgBillingContact } from '@breeze/shared';
 import { getToolTier } from './aiTools';
 import { getUserPermissions, hasPermission } from './permissions';
 import { rateLimiter } from './rate-limit';
 import { TOOL_RATE_LIMITS, resolveToolRateLimitMultiplier, scaleToolRateLimit, type ToolRateLimitScope } from './aiToolRateLimits';
 export { listEffectiveToolRateLimits, type EffectiveToolRateLimit } from './aiToolRateLimits';
 import { getRedis } from './redis';
-import { describePax8Action, describePax8Submit, humanizeToolAction } from './actionIntents/actionLabel';
+import { describePax8Action, describePax8Submit, humanizeToolAction, patchInstallHeadline } from './actionIntents/actionLabel';
 import { isSecretBearingTool } from './actionIntents/secretBearingTools';
+import { isWispLanePromotion } from './actionIntents/selfApprovalPolicy';
+import { TICKET_REQUESTER_FIELD_KEYS, TOOL_ACTION_INPUT_KEYS, resolveActionForTool } from './aiToolActionKey';
 import { WORKSPACE_TOOL_NAMES } from './workspace/workspaceToolNames';
 import { isFlowToolName } from './flows/toolNames';
 import type { AuthContext } from '../middleware/auth';
@@ -28,7 +31,7 @@ import { envFlag } from '../config/env';
 import { resolveActOperation } from './aiAgents/actManifest';
 import { warrantyHpCmslRequested } from '@breeze/shared/validators';
 import { getCachedAiKillStateSnapshot } from './aiKillState';
-import { AGENT_COORDINATOR_CARRIER_TOOLS, AGENT_HUMAN_ONLY_ACTIONS, AGENT_HUMAN_ONLY_TOOLS, AGENT_DENIED_READ_TOOLS } from './aiToolExposure';
+import { BLOCKED_TOOLS, AGENT_COORDINATOR_CARRIER_TOOLS, AGENT_HUMAN_ONLY_ACTIONS, AGENT_HUMAN_ONLY_TOOLS, AGENT_DENIED_READ_TOOLS } from './aiToolExposure';
 // Leaf data module (no imports) — the specialist kind table, so the tier
 // tables below derive from it instead of re-typing kind names.
 import {
@@ -38,42 +41,35 @@ import {
   isSpecialistKind,
 } from './wisp/specialistPolicy';
 import { LIVE_READ_INPUT_FLAGS, requestsLiveDeviceRead } from './aiLiveDeviceReads';
-import { classifyChatReadOnlyEventLogsQuery, type PinnedEventLogsQuery } from './aiChatEventLogsReadOnly';
+import {
+  classifyChatReadOnlyDeviceEventLogRead,
+  classifyChatReadOnlyEventLogsQuery,
+  type PinnedDeviceEventLogRead,
+  type PinnedEventLogsQuery,
+} from './aiChatEventLogsReadOnly';
 import { classifyWispUnattendedRead, type WispUnattendedRead } from './wisp/unattendedReads';
 import { ONBOARDING_ORG_LIMIT } from './wisp/assessableOrgs';
 // Env-only operator knob; the module imports nothing but @breeze/shared.
 import { iocHuntFourEyesDeviceThreshold } from './securityScanSweepConfig';
 import { IOC_HUNT_RUN_ACTION } from './iocHuntActions';
 import { PORTAL_TOOL_SENSITIVE_LABELS } from './portal/portalSensitiveParents';
+import { describeGroupSaveHeadline } from './deviceGroupRuleText';
+import { versionCreateChangesInstaller, versionUpdateChangesInstaller } from './softwareInstallerChange';
 
 // Re-exported so every existing importer of AGENT_HUMAN_ONLY_TOOLS keeps
 // working unchanged after the move to aiToolExposure.ts (W01 quorum
 // amendment WQ4, #6755): the two agent-denial registries now live in one
 // data-only file, enforced here.
-export { AGENT_HUMAN_ONLY_ACTIONS, AGENT_HUMAN_ONLY_TOOLS, AGENT_DENIED_READ_TOOLS };
+export { BLOCKED_TOOLS, AGENT_HUMAN_ONLY_ACTIONS, AGENT_HUMAN_ONLY_TOOLS, AGENT_DENIED_READ_TOOLS };
 // Re-exported for the tier-parity contract tests, which read every tier table
 // from this module.
 export { LIVE_READ_INPUT_FLAGS, requestsLiveDeviceRead };
 
 type AiToolTier = 1 | 2 | 3 | 4;
 
-// Tools that are always blocked (Tier 4)
-export const BLOCKED_TOOLS: ReadonlySet<string> = new Set<string>([
-  // No tools are explicitly blocked at the tool level —
-  // cross-org access is enforced by orgCondition in each handler
-]);
-
-// Sub-operation discriminator key per tool. Most action-multiplexed tools
-// carry their sub-operation in `action`; execute_command multiplexes on
-// `commandType` (#3088) — that string selects the agent-side command handler,
-// so it is a real dispatch discriminator, not a heuristic over command text.
-// The TIER1/2/3_ACTIONS tables are indexed by the value found under this key.
-// Exported for the tier-parity contract tests (aiGuardrailsTierParity.shared.ts).
-export const TOOL_ACTION_INPUT_KEYS: Record<string, string> = {
-  execute_command: 'commandType',
-  // Wisp W07: launch_specialist is multiplexed on the specialist KIND.
-  launch_specialist: 'kind',
-};
+// TOOL_ACTION_INPUT_KEYS and resolveActionForTool live in the import-free
+// leaf ./aiToolActionKey (#12774) and are re-exported here unchanged.
+export { TOOL_ACTION_INPUT_KEYS, resolveActionForTool };
 
 // Actions that are Tier 2 (auto-execute + audit):
 //   manage_alerts: acknowledge/resolve/suppress are low-risk mutations
@@ -289,13 +285,11 @@ export const TIER2_ACTIONS: Record<string, string[]> = {
   // create stays here as the base class and escalates through
   // isInputAwareTier3 when ownerScope === 'partner'.
   manage_backup_profiles: ['create'],
-  // Notification channel & saved filter tools — Tier 2 actions.
   // manage_notification_channels `test` stays tier 2 ONLY because the AI
   // handler is a lookup stub that sends nothing (W02-D9, pinned by
   // aiToolsAlerts.channelSecrets.test.ts); create/update/delete are tier 3
   // below (W02, #6756).
   manage_notification_channels: ['test'],
-  manage_saved_filters: ['create', 'delete'],
 };
 
 // #3130: Tier-2 entries that are strictly READ-ONLY. Tier 2 as a whole means
@@ -318,7 +312,8 @@ export const TIER2_READONLY_ACTIONS: Record<string, string[]> = {
   // Full-control W14 PR B (#6784): what the next billing run would bill — no write anywhere.
   manage_contracts: ['preview_invoice'],
   execute_command: ['event_logs_list', 'file_list', 'list_processes'],
-  // Full-control W13 PR B (#6783): channel names and sizes only; query / get_event return event text and are tier 3.
+  // Full-control W13 PR B (#6783): channel names and sizes only; query / get_event return event text and are tier 3
+  // (#12453: a chat-session System / Setup query / get_event resolves Tier-2 read-only in checkGuardrails instead).
   browse_device_event_log: ['list_logs'],
   file_operations: ['list'],
   manage_processes: ['list'],
@@ -498,7 +493,6 @@ export const TIER1_READ_ACTIONS: Record<string, readonly string[]> = {
   // manage_processes:list and manage_scheduled_tasks:list are NOT here: they
   // run a live command on the device, so they sit in TIER2_ACTIONS (+ the
   // read-only allowlist) with file_operations:list / manage_services:list.
-  manage_saved_filters: ['list', 'get'],
   manage_service_monitors: ['list'],
   manage_software_policies: ['list', 'get'],
   manage_ticket_checklist: ['list', 'list_templates', 'get_template'],
@@ -1106,7 +1100,8 @@ export const TIER3_SUPERVISED_ACTIONS: Record<string, string[]> = {
   manage_device_warranty: ['refresh'],
   // Full-control W13 PR B (#6783, plan class review + quorum QW1/QW2/QW6). One approver (the requester):
   // - an event-log query / event read returns event TEXT from any channel (Security / Application logs can carry
-  //   credentials and PII) — the execute_command event_logs_query base class, without its chat-only exemption;
+  //   credentials and PII) — the execute_command event_logs_query base class. #12453 added the same chat-only
+  //   System / Setup exemption (checkGuardrails, aiChatEventLogsReadOnly.ts); every other channel stays here;
   // - a tenant-variable value is substituted into every script dispatched to the org's devices ({{var.<key>}}), and
   //   a delete loses the value (the tool never touches secrets or existing partner-wide rows, W13-D7/D13);
   // - ending a support session self-destructs the temporary client and decommissions it (irreversible).
@@ -1169,6 +1164,11 @@ export const TIER3_SUPERVISED_TOOLS = new Set<string>([
   // the approver). launch_specialist is NOT here: its base tier is 2, and its
   // tier-3 kinds are classified by TIER3_SUPERVISED_ACTIONS above.
   'wisp_specialist_request',
+  // AI-run helpdesk loop W06 (#4176, W00 C8): the AI reply carrier — one
+  // approver, the same tier a customer-visible AI-composed comment already has
+  // (manage_tickets comment escalation below). The ticket_comments guard pins
+  // the exact text by digest, so no effect-digest pin is needed here.
+  'ticket_ai_reply',
   // Full-control W16 PR A (#6786), Decision 1: a RECORDED EXCEPTION to the class rule. A launch cannot be undone
   // (credits) and it can notify people, which the rule would make four-eyes. Supervised instead, because what each
   // launches is findings or per-effect approvals: a patch run executes nothing (patchLimits pins the run loop to 0
@@ -1339,9 +1339,6 @@ export const TIER3_INPUT_AWARE_ACTIONS: ReadonlySet<string> = new Set<string>([
  * stray featureType or inlineSettings argument would be escalated into an
  * approval that the MCP transport then denies outright.
  */
-/** `manage_tickets update_fields` keys that change who receives requester email (W02, #6756). */
-const TICKET_REQUESTER_FIELD_KEYS = ['submittedBy', 'submitterName', 'submitterEmail'] as const;
-
 export function isInputAwareTier3(
   toolName: string,
   action: string | undefined,
@@ -1513,7 +1510,12 @@ export type ProposalContextDenyReason =
  * so the risk tier here is always the tier a completed review actually wrote.
  */
 export interface GuardrailContext {
-  proposal?: { riskTier: RiskTier; strictHits: string[] };
+  /**
+   * `goal` is the proposal's human title (the heading of its detail page). It
+   * names the script on the approval headline (#11979); a proposal has no
+   * library `scriptId` for the headline to fall back on.
+   */
+  proposal?: { riskTier: RiskTier; strictHits: string[]; goal?: string };
   /**
    * Set only when `proposal` is undefined AND the loader actually resolved a
    * specific reason (vs. no context being supplied at all) — lets the tier-4
@@ -1525,7 +1527,8 @@ export interface GuardrailContext {
    * #7906: set ONLY by the interactive chat gate (`createSessionPreToolUse` /
    * its postToolUse twin in aiAgentSdk.ts) for a `user_session` principal
    * that is not a Helper session. Opts the call in to the payload-aware
-   * read-only `event_logs_query` classification. MCP, intents, the agent
+   * read-only `event_logs_query` classification and (#12453) the System /
+   * Setup `browse_device_event_log` query / get_event classification. MCP, intents, the agent
    * catalog and headless runs never set it — `checkAgentGuardrails` strips
    * it — so they keep the base Tier 3.
    */
@@ -2010,6 +2013,9 @@ export const TOOL_PERMISSIONS: Record<string, { resource: string; action: string
   // human — not tool gates.
   launch_specialist: { resource: 'ai_sessions', action: 'use' },
   wisp_specialist_request: { resource: 'ai_sessions', action: 'use' },
+  // AI-run helpdesk loop W06 (#4176, W00 C8): the reply carrier is approved by
+  // whoever may write the ticket — the same permission as "Send as me".
+  ticket_ai_reply: { resource: 'tickets', action: 'write' },
   // Full-control W16 PR A (#6786): = requirePermission on POST /ai/patch-plan/runs and POST /ai/operator/tasks.
   run_patch_plan: { resource: 'ai_agents', action: 'write' },
   create_operator_task: { resource: 'ai_agents', action: 'write' },
@@ -2480,13 +2486,6 @@ export const TOOL_PERMISSIONS: Record<string, { resource: string; action: string
     create: { resource: 'alerts', action: 'write' },
     update: { resource: 'alerts', action: 'write' },
     delete: { resource: 'alerts', action: 'write' },
-  },
-  // Saved filter tools
-  manage_saved_filters: {
-    list: { resource: 'devices', action: 'read' },
-    get: { resource: 'devices', action: 'read' },
-    create: { resource: 'devices', action: 'write' },
-    delete: { resource: 'devices', action: 'write' },
   },
   // CIS hardening tools
   get_cis_compliance: { resource: 'devices', action: 'read' },
@@ -3085,6 +3084,11 @@ const TOOL_EXTRA_PERMISSIONS: Record<string, { resource: string; action: string 
     { resource: 'devices', action: 'write' },
     { resource: 'alerts', action: 'write' },
   ],
+  // Flows completion W01b (#12435, Decision P20): primary automations.write in
+  // TOOL_PERMISSIONS, plus read. The REST twins (routes/flows.ts POST / and
+  // PUT /:id) inherit the router-level requirePermission('automations', 'read'),
+  // so the tool requires both, as aiGuardrails.routeBinding.contract.test.ts binds.
+  draft_flow: [{ resource: 'automations', action: 'read' }],
   restore_snapshot: [{ resource: 'backup', action: 'read' }],
   restore_as_vm: [{ resource: 'backup', action: 'read' }],
   instant_boot_vm: [{ resource: 'backup', action: 'read' }],
@@ -3131,6 +3135,16 @@ export const TOOL_ACTION_EXTRA_PERMISSIONS: Record<
   string,
   Record<string, { resource: string; action: string }[]>
 > = {
+  // POST /software/catalog/:id/versions/:versionId/promote needs devices:execute in its handler (a promote changes
+  // what armed auto-install and `latest` deployments run; services/softwareInstallerChange.ts).
+  manage_software_catalog: {
+    promote_version: [{ resource: 'devices', action: 'execute' }],
+    // POST/PATCH/DELETE /software/catalog/:id/install-methods require devices:execute: the auto-install resolver
+    // takes an enabled install method before the latest version, so each write changes what armed auto-install runs.
+    add_install_method: [{ resource: 'devices', action: 'execute' }],
+    update_install_method: [{ resource: 'devices', action: 'execute' }],
+    delete_install_method: [{ resource: 'devices', action: 'execute' }],
+  },
   // Full-control W18 PR B (#6789, Decision 5): a recipient add or convert is a scheduled delivery of report data out
   // of Breeze, the bulk output reports:export gates on the download and generate paths (recipientGate.ts). REST
   // requires it only on a series child's add; the tool requires it on every add and convert (tool-only, declared).
@@ -3225,6 +3239,13 @@ interface GuardrailCheckCommon {
    */
   pinnedEventLogsQuery?: PinnedEventLogsQuery;
   /**
+   * #12453: set only on the chat-session read-only `browse_device_event_log`
+   * query / get_event resolution (System / Setup) — the strictly-parsed read
+   * the call was classified on, with the canonical channel name. The chat gate
+   * pins it on the ToolExecutionContext so dispatch uses exactly these values.
+   */
+  pinnedDeviceEventLogRead?: PinnedDeviceEventLogRead;
+  /**
    * #10973: set only when `wispUnattendedReads` lowered a Security query to Tier
    * 2. The chat gate dispatches this classified call, never the raw input.
    */
@@ -3317,26 +3338,6 @@ export type GuardrailDisposition = 'allow' | 'propose' | 'deny' | 'act';
 export type AgentGuardrailCheck = GuardrailCheck & { disposition: GuardrailDisposition };
 
 /**
- * The sub-operation discriminator for a tool call, resolved EXACTLY the way
- * `checkGuardrails` and `checkAgentGuardrails` each used to do inline (two
- * byte-identical copies, now one). `TOOL_ACTION_INPUT_KEYS` overrides the
- * default `action` key for a multiplexer keyed on something else
- * (`execute_command`'s `commandType`, #3088). A non-string value at that key
- * resolves to `undefined`, not a coerced string — callers fall back to
- * whatever "no action" means for them (checkGuardrails: the tool's base
- * tier; checkAgentGuardrails: a hard deny on a multiplexed tool;
- * policyDecide.ts: no `tool:action` key, so a bare-tool registry lookup).
- *
- * Exported so `policyDecide.ts`'s canonical-key derivation reuses this
- * instead of a third inline copy (wave 5 Part B, #3827).
- */
-export function resolveActionForTool(toolName: string, input: Record<string, unknown>): string | undefined {
-  const actionKey = TOOL_ACTION_INPUT_KEYS[toolName] ?? 'action';
-  const actionValue = input[actionKey];
-  return typeof actionValue === 'string' ? actionValue : undefined;
-}
-
-/**
  * The model-actionable `run_script { proposalId }` deny message (#7129). Three
  * distinct, model-actionable outcomes instead of one catch-all:
  * - `proposal_not_found` — no such id in the caller's org. Deliberately the
@@ -3416,7 +3417,7 @@ export function checkGuardrails(
       tier: 1,
       allowed: true,
       requiresApproval: false,
-      description: buildApprovalDescription(toolName, action, input)
+      description: buildApprovalDescription(toolName, action, input, context)
     };
   }
 
@@ -3430,8 +3431,28 @@ export function checkGuardrails(
       allowed: true,
       requiresApproval: true,
       approvalScope: resolveApprovalScope(toolName, action, input, context),
-      description: buildApprovalDescription(toolName, action, input)
+      description: buildApprovalDescription(toolName, action, input, context)
     };
+  }
+
+  // #12453: chat-only System / Setup reads of browse_device_event_log. Its
+  // query / get_event are in TIER3_ACTIONS (the base tier is 1), so the
+  // classification must run before that table, unlike #7906's execute_command
+  // block below. After the input-aware escalation above, so that still wins.
+  // Every other channel, a missing one, and every non-chat principal fall
+  // through to the TIER3_ACTIONS approval.
+  if (context?.chatSession === true) {
+    const pinnedDeviceEventLogRead = classifyChatReadOnlyDeviceEventLogRead(toolName, input);
+    if (pinnedDeviceEventLogRead) {
+      return {
+        tier: 2,
+        allowed: true,
+        requiresApproval: false,
+        readOnly: true,
+        pinnedDeviceEventLogRead,
+        description: buildApprovalDescription(toolName, action, input, context)
+      };
+    }
   }
 
   if (action && TIER3_ACTIONS[toolName]?.includes(action)) {
@@ -3440,7 +3461,7 @@ export function checkGuardrails(
       allowed: true,
       requiresApproval: true,
       approvalScope: resolveApprovalScope(toolName, action, input, context),
-      description: buildApprovalDescription(toolName, action, input)
+      description: buildApprovalDescription(toolName, action, input, context)
     };
   }
 
@@ -3450,7 +3471,7 @@ export function checkGuardrails(
       allowed: true,
       requiresApproval: false,
       ...(TIER2_READONLY_ACTIONS[toolName]?.includes(action) ? { readOnly: true } : {}),
-      description: buildApprovalDescription(toolName, action, input)
+      description: buildApprovalDescription(toolName, action, input, context)
     };
   }
 
@@ -3464,7 +3485,7 @@ export function checkGuardrails(
       allowed: true,
       requiresApproval: false,
       readOnly: true,
-      description: buildApprovalDescription(toolName, action, input)
+      description: buildApprovalDescription(toolName, action, input, context)
     };
   }
 
@@ -3480,7 +3501,7 @@ export function checkGuardrails(
         requiresApproval: false,
         readOnly: true,
         pinnedEventLogsQuery,
-        description: buildApprovalDescription(toolName, action, input)
+        description: buildApprovalDescription(toolName, action, input, context)
       };
     }
 
@@ -3496,7 +3517,7 @@ export function checkGuardrails(
           allowed: true,
           requiresApproval: false,
           wispUnattendedRead,
-          description: buildApprovalDescription(toolName, action, input)
+          description: buildApprovalDescription(toolName, action, input, context)
         };
       }
     }
@@ -3511,18 +3532,21 @@ export function checkGuardrails(
       allowed: true,
       requiresApproval: true,
       approvalScope: resolveApprovalScope(toolName, action, input, context),
-      description: buildApprovalDescription(toolName, action, input)
+      description: buildApprovalDescription(toolName, action, input, context)
     };
   }
 
   if (baseTier === 4) {
-    // Only tier 3 gets a scope — a base-Tier-4 tool has no approval path at
-    // all, not a bigger approval scope.
+    // #11989: Tier 4 is blocked. A tool registered at base Tier 4 (the
+    // extension SDK admits `tier: 4`) has no approval path at all, so it is
+    // refused here like the blocked/unknown arms above. The chat gate, the
+    // agent gate and the MCP route refuse on `!allowed` before any approval
+    // card or durable intent.
     return {
       tier: 4,
-      allowed: true,
-      requiresApproval: true,
-      description: buildApprovalDescription(toolName, action, input)
+      allowed: false,
+      requiresApproval: false,
+      reason: `Tool "${toolName}" is registered at Tier 4 and is not available`
     };
   }
 
@@ -3531,7 +3555,7 @@ export function checkGuardrails(
     allowed: true,
     requiresApproval: false,
     ...(baseTier === 2 && TIER2_READONLY_TOOLS.has(toolName) ? { readOnly: true } : {}),
-    description: buildApprovalDescription(toolName, action, input)
+    description: buildApprovalDescription(toolName, action, input, context)
   };
 }
 
@@ -3722,6 +3746,17 @@ function registryKeyIsProtected(candidate: string, protectedKey: string): boolea
  * Stays a pure function with no DB or registry import
  * (`aiGuardrails.imports.contract.test.ts`).
  */
+/**
+ * The form a service name is compared in: trimmed, lower-cased, without one
+ * trailing `.service`. `manage_services` sends the trimmed name, and on Linux
+ * without that suffix (#12956 W02), so every spelling that reaches the same
+ * service on any platform matches its protected entry. Wider than any one
+ * platform's rule on purpose: an extra match refuses, it never permits.
+ */
+function protectedServiceForm(name: string): string {
+  return name.trim().toLowerCase().replace(/\.service$/, '');
+}
+
 export function touchesProtectedNames(
   names: {
     services?: readonly string[];
@@ -3732,8 +3767,9 @@ export function touchesProtectedNames(
   protectedResources: AiAgentProtectedResources,
 ): string | null {
   for (const serviceName of names.services ?? []) {
+    const candidate = protectedServiceForm(serviceName);
     if (protectedResources.services.some(
-      (protectedService) => protectedService.toLowerCase() === serviceName.toLowerCase(),
+      (protectedService) => protectedServiceForm(protectedService) === candidate,
     )) {
       return `service "${serviceName}" is protected`;
     }
@@ -3922,7 +3958,16 @@ export function checkAgentGuardrails(
    * switch, policy, enabled, mode) still applies; the agent path also
    * requires the allowlist (services/flows/agentFlowTools.ts).
    */
-  opts: { resolvedTier?: 1 } = {},
+  opts: {
+    resolvedTier?: 1;
+    /**
+     * #12956 W03b (plan B6): the kill row a caller read and locked on its own
+     * transaction (the unattended Wisp claim), used INSTEAD of the module
+     * cache. Absent everywhere else: every other caller keeps the cached
+     * snapshot exactly as before.
+     */
+    killState?: { killed: boolean; epoch: number | string | bigint };
+  } = {},
 ): AgentGuardrailCheck {
   // #7906: the chat-session opt-in is never honored for an agent run, even if
   // a caller hands it in — headless principals keep event_logs_query at Tier 3.
@@ -3949,7 +3994,7 @@ export function checkAgentGuardrails(
   // staleness bound and why its default is not-killed); this function stays
   // synchronous, unable to await a fresh DB read on every dispatch, exactly
   // like the env-flag check above it.
-  const killState = getCachedAiKillStateSnapshot();
+  const killState = opts.killState ?? getCachedAiKillStateSnapshot();
   if (killState.killed) {
     return deny(`Autonomous AI agents are kill-switched (epoch ${killState.epoch})`);
   }
@@ -4139,6 +4184,30 @@ function automationPermissionDenial(auth: Pick<AuthContext, 'principal'>): strin
     : 'AI agent principals are never granted user permissions';
 }
 
+/** The refusal a service key gets while the user recorded as its creator is not an active member. */
+export const SERVICE_KEY_OWNER_INACTIVE_DENIAL =
+  'The user recorded as this service key\'s owner is no longer an active member of the organization, '
+  + 'so tools that need a permission are refused. An administrator can adopt the key '
+  + '(POST /service-principals/:id/migrate-key), which issues a new secret under their own account.';
+
+/**
+ * An org service-principal key acts over MCP with the role of the user recorded
+ * as its creator (who adopted or last rotated it). Authentication does not ask
+ * about that user (a service key outlives its people), so the role is used only
+ * while the user is an active member of the key's organization: the same test
+ * that lets an administrator adopt the key. A failed read throws; every caller
+ * of the permission check already refuses on a throw.
+ */
+async function serviceKeyOwnerDenial(auth: AuthContext): Promise<string | null> {
+  const principal = auth.principal;
+  if (principal?.kind !== 'api_key' || !principal.servicePrincipalId) return null;
+  if (!auth.orgId) return SERVICE_KEY_OWNER_INACTIVE_DENIAL;
+  // Loaded on use: keeps the database modules out of this module's import graph.
+  const { readApiKeyCreatorActiveMember } = await import('./apiKeyAuthorization');
+  const active = await readApiKeyCreatorActiveMember({ createdBy: auth.user.id, orgId: auth.orgId });
+  return active ? null : SERVICE_KEY_OWNER_INACTIVE_DENIAL;
+}
+
 export async function checkPermissionRequirements(
   auth: AuthContext,
   requirements: Array<{ resource: string; action: string }>
@@ -4150,6 +4219,16 @@ export async function checkPermissionRequirements(
     return automationPermissionDenial(auth);
   }
   if (requirements.length === 0) return null;
+  const ownerDenial = await serviceKeyOwnerDenial(auth);
+  if (ownerDenial) return ownerDenial;
+  return checkRoleRequirements(auth, requirements);
+}
+
+/** The role half of checkPermissionRequirements, once the principal checks have passed. */
+async function checkRoleRequirements(
+  auth: AuthContext,
+  requirements: Array<{ resource: string; action: string }>
+): Promise<string | null> {
   if (!auth.token) {
     const described = requirements.map((r) => `${r.resource}.${r.action}`).join(', ');
     console.warn(
@@ -4181,6 +4260,40 @@ type ToolPermissionRequirement = { resource: string; action: string };
 
 /** What a LIVE_READ_INPUT_FLAGS request requires in place of the tool's stored-read mapping. */
 const LIVE_DEVICE_READ_PERMISSION: ToolPermissionRequirement = { resource: 'devices', action: 'execute' };
+
+/**
+ * Extra permissions that depend on the INPUT: the action's REST route adds a second `requirePermission` only when
+ * the body carries certain fields. Like `TOOL_ACTION_EXTRA_PERMISSIONS`, these are resolved here and not in the
+ * handler, so the requester's check, approver eligibility and the re-check at release all see them.
+ *
+ * The route-binding contract reads only static `requirePermission` calls and cannot see a conditional gate, so each
+ * case here is pinned by its own tests (aiGuardrails.test.ts, orgBillingContactPermission.integration.test.ts).
+ */
+function inputConditionalExtraPermissions(
+  toolName: string,
+  action: string | undefined,
+  input: Record<string, unknown>,
+): ToolPermissionRequirement[] {
+  // PATCH /orgs/:orgId/billing-settings (routes/invoices/settings.ts): a billing-contact field needs billing:manage.
+  // `orgPatch` is read the way the handler reads it (aiToolsBillingSettings.ts, patchObject).
+  if (toolName === 'manage_billing_settings' && action === 'update_org') {
+    const patch = input.orgPatch;
+    if (typeof patch === 'object' && patch !== null && !Array.isArray(patch)
+      && changesOrgBillingContact(patch as Record<string, unknown>)) {
+      return [{ resource: 'billing', action: 'manage' }];
+    }
+  }
+  // POST/PATCH /software/catalog/:id/versions (services/softwareCatalogOps.ts): a version write that changes what
+  // runs needs devices:execute. Every create does (it becomes latest); for an edit the resolver runs before the
+  // version row is loaded, so any installer field counts.
+  if (toolName === 'manage_software_catalog') {
+    if ((action === 'add_version' && versionCreateChangesInstaller(input))
+      || (action === 'update_version' && versionUpdateChangesInstaller(input))) {
+      return [{ resource: 'devices', action: 'execute' }];
+    }
+  }
+  return [];
+}
 
 type ToolPermissionResolution =
   | { ok: true; requirements: ToolPermissionRequirement[] }
@@ -4230,10 +4343,11 @@ export function resolveToolPermissionRequirements(
   }
 
   const actionExtras = action ? (TOOL_ACTION_EXTRA_PERMISSIONS[toolName]?.[action] ?? []) : [];
+  const inputExtras = inputConditionalExtraPermissions(toolName, action, input);
 
   return {
     ok: true,
-    requirements: [required, ...(TOOL_EXTRA_PERMISSIONS[toolName] ?? []), ...actionExtras],
+    requirements: [required, ...(TOOL_EXTRA_PERMISSIONS[toolName] ?? []), ...actionExtras, ...inputExtras],
   };
 }
 
@@ -4271,6 +4385,10 @@ export async function checkToolPermission(
   if (isAutomationPrincipal(auth)) {
     return automationPermissionDenial(auth);
   }
+  // Before the token fallbacks below, so it never depends on the token's shape.
+  // Every tool that reaches this check has at least one requirement.
+  const ownerDenial = await serviceKeyOwnerDenial(auth);
+  if (ownerDenial) return ownerDenial;
   // Helper sessions use a synthetic auth with no roleId — tool access is
   // governed by the helper whitelist (helperToolFilter), not user RBAC.
   if (!auth.token) {
@@ -4285,7 +4403,7 @@ export async function checkToolPermission(
   // One getUserPermissions resolution covers the base requirement and every
   // extra permission; denials keep the same first-failure ordering as the
   // old per-requirement loop.
-  return checkPermissionRequirements(auth, resolution.requirements);
+  return checkRoleRequirements(auth, resolution.requirements);
 }
 
 /** Check a tool against an already-fresh permission resolution. */
@@ -4573,10 +4691,64 @@ export function describeSpecialistRequest(input: Record<string, unknown>, orgNam
   return text;
 }
 
+/**
+ * #11979: the `run_script` headline. A proposal-backed run has no `scriptId`,
+ * so it is named by the proposal's goal (model-written text: one line,
+ * bounded, quoted), else by its id stub. One device is named by the
+ * `on device <id>...` stub the approval surfaces swap for its name
+ * (approvalDeviceName.ts `argumentDeviceId`); more are counted.
+ */
+function describeRunScriptHeadline(input: Record<string, unknown>, context: GuardrailContext | undefined): string {
+  let script: string;
+  if (isProposalRunScript('run_script', input)) {
+    // `...` becomes `…` so the goal can never carry an `on device <id>...`
+    // stub that a label builder would mistake for the real one and rename.
+    const goal = context?.proposal?.goal?.replace(/\s+/g, ' ').replace(/\.\.\./g, '…').trim();
+    script = goal
+      ? `Run proposed script "${goal.length > 80 ? `${goal.slice(0, 80)}…` : goal}"`
+      : `Run proposed script ${(input.proposalId as string).slice(0, 8)}...`;
+  } else {
+    script = typeof input.scriptId === 'string' && input.scriptId.length > 0
+      ? `Run script ${input.scriptId.slice(0, 8)}...`
+      : 'Run script';
+  }
+  if (!Array.isArray(input.deviceIds)) return script;
+  const [only] = input.deviceIds;
+  return input.deviceIds.length === 1 && typeof only === 'string' && only.length > 0
+    ? `${script} on device ${only.slice(0, 8)}...`
+    : `${script} on ${input.deviceIds.length} device(s)`;
+}
+
+/**
+ * #12956 W03a (plan D7; review B-3): what the second person reads on a Wisp
+ * promotion's approval. The headline is the action label (capped at 140
+ * characters by buildActionLabel); the impact is the risk summary under it.
+ * Together they say what is approved, that nothing changes today, and what it
+ * will mean once unattended action is switched on (W03b). In words only: the
+ * operation is named by WISP_PROMOTION_OPERATION_WORDS, never by its key, and
+ * an operation with no words there gets a neutral phrase (only the pilot can
+ * be requested; `routes/aiAgents.ts` refuses the rest with `not_pilot`).
+ */
+const WISP_PROMOTION_OPERATION_WORDS: Readonly<Record<string, string>> = {
+  'manage_services:restart': 'restart services',
+};
+
+export function wispPromotionApprovalCopy(input: Record<string, unknown>): { headline: string; impact: string } {
+  const words = (typeof input.opKey === 'string' ? WISP_PROMOTION_OPERATION_WORDS[input.opKey] : undefined)
+    ?? 'take this kind of action';
+  return {
+    headline: `Promote Wisp: it has earned the right to ${words} without asking in this organization`,
+    impact: 'Nothing changes today: unattended action is off, so every action Wisp takes still needs a person to approve it. '
+      + `Once unattended action is switched on, Wisp may ${words} in this organization without asking first, `
+      + 'for as long as this promotion stays valid.',
+  };
+}
+
 export function buildApprovalDescription(
   toolName: string,
   action: string | undefined,
-  input: Record<string, unknown>
+  input: Record<string, unknown>,
+  context?: GuardrailContext,
 ): string {
   const parts: string[] = [];
 
@@ -4596,6 +4768,11 @@ export function buildApprovalDescription(
     case 'wisp_specialist_request':
     case 'launch_specialist': {
       parts.push(describeSpecialistRequest(input));
+      break;
+    }
+    // AI-run helpdesk loop W06 (#4176): the AI reply approval card.
+    case 'ticket_ai_reply': {
+      parts.push(`Send an AI reply (${String(input.replyClass ?? 'other')}) to ${String(input.recipientEmail ?? 'the requester')}`);
       break;
     }
     case 'execute_command': {
@@ -4633,8 +4810,7 @@ export function buildApprovalDescription(
     }
 
     case 'run_script':
-      parts.push(`Run script ${(input.scriptId as string)?.slice(0, 8) ?? 'unknown'}...`);
-      if (Array.isArray(input.deviceIds)) parts.push(`on ${input.deviceIds.length} device(s)`);
+      parts.push(describeRunScriptHeadline(input, context));
       break;
 
     case 'cancel_script_execution':
@@ -4683,6 +4859,16 @@ export function buildApprovalDescription(
       } else if (action === 'draft') {
         const kindLabel = input.kind === 'resolution_note' ? 'resolution note' : 'reply';
         parts.push(`Store AI ${kindLabel} draft on ticket #${shortTicketId}`);
+      } else if (action === 'edit_comment' || action === 'delete_comment') {
+        // #11674: these act on `expectedTicketId` and never read `ticketId`
+        // (intentRowTarget.ts), so the stub names that ticket. Never the
+        // replacement text, and not public/internal: the input does not say.
+        const commentTicketId = typeof input.expectedTicketId === 'string'
+          ? `${input.expectedTicketId.slice(0, 8)}...`
+          : 'unknown';
+        parts.push(action === 'edit_comment'
+          ? `Edit a comment on ticket #${commentTicketId} (replaces its text)`
+          : `Delete a comment on ticket #${commentTicketId}`);
       } else {
         parts.push(humanizeToolAction(toolName, action));
       }
@@ -4706,7 +4892,12 @@ export function buildApprovalDescription(
     // already has a row is a race against the release — stating the
     // conditional truth is honest at both moments.
     case 'manage_ai_agents':
-      if (action === 'authorize_supervised_key') {
+      // #12956 W03a (plan D7): a Wisp-lane request records a promotion and
+      // arms nothing, so it gets its own words (wispPromotionApprovalCopy),
+      // never the ordinary grant's sentence or its op key.
+      if (isWispLanePromotion(toolName, input)) {
+        parts.push(wispPromotionApprovalCopy(input).headline);
+      } else if (action === 'authorize_supervised_key') {
         parts.push(
           `Authorize the AI agent to run "${String(input.opKey ?? 'unknown')}" without an approval ` +
           'for this organization in future runs',
@@ -4772,7 +4963,8 @@ export function buildApprovalDescription(
       break;
 
     case 'manage_patches':
-      if (action === 'install') parts.push(`Install ${Array.isArray(input.patchIds) ? input.patchIds.length : 0} patch(es) on ${Array.isArray(input.deviceIds) ? input.deviceIds.length : 0} device(s)`);
+      // The intent service names the patches and the device in place of these (approvalPatchNames.ts).
+      if (action === 'install') parts.push(patchInstallHeadline(input));
       else if (action === 'scan') parts.push(`Trigger patch scan on ${Array.isArray(input.deviceIds) ? input.deviceIds.length : 0} device(s)`);
       else if (action === 'rollback') parts.push(`Rollback patch ${(input.patchId as string)?.slice(0, 8)}...`);
       else if (action === 'setup_auto_approval') parts.push(`Setup auto-approval for ${Array.isArray(input.autoApproveSeverities) ? (input.autoApproveSeverities as string[]).join(', ') : 'critical, important'} patches`);
@@ -4780,7 +4972,8 @@ export function buildApprovalDescription(
       break;
 
     case 'manage_groups':
-      if (action === 'create') parts.push(`Create ${input.type ?? 'static'} device group "${input.name}"`);
+      // The action and the group; the rule is in the impact text and on the chat card.
+      if (action === 'create' || action === 'update') parts.push(describeGroupSaveHeadline(action, input));
       else if (action === 'delete') parts.push(`Delete device group ${(input.groupId as string)?.slice(0, 8)}...`);
       else if (action === 'add_devices' || action === 'remove_devices') {
         const count = Array.isArray(input.deviceIds) ? input.deviceIds.length : 0;

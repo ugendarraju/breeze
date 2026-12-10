@@ -26,6 +26,7 @@ import {
 } from '../validators/enrollmentDefaults';
 
 export const CATALOG_TAB_KEYS = [
+  'company',
   'regional',
   'defaults',
   'eventLogs',
@@ -188,10 +189,18 @@ function unclassified(
   return { id, tab, paths, kind: 'unclassified', secret, projection: PRESENCE, orgSettingsHash: null };
 }
 
-function aiBudget(field: keyof AiBudgetDefaults, projection: ValueProjection): CatalogEntry {
+/**
+ * The id keeps the `aiBudgets.` prefix because it names the stored path (the
+ * settings JSON key), not the page tab; `tab` is where the field is edited.
+ */
+function aiBudget(
+  field: keyof AiBudgetDefaults,
+  projection: ValueProjection,
+  tab: CatalogTabKey = 'aiBudgets',
+): CatalogEntry {
   return {
     id: `aiBudgets.${field}`,
-    tab: 'aiBudgets',
+    tab,
     paths: [`aiBudgets.${field}`],
     kind: 'locks',
     platformDefault: AI_BUDGET_DEFAULTS[field],
@@ -229,6 +238,11 @@ const ENTRIES: CatalogEntry[] = [
   { id: 'regional.timeFormat', tab: 'regional', paths: ['timeFormat'], kind: 'partnerOnly', secret: false, projection: ENUM, orgSettingsHash: null },
   unclassified('regional', 'regional.language', ['language']),
   { id: 'regional.businessHours', tab: 'regional', paths: ['businessHours.preset', 'businessHours.custom'], kind: 'partnerOnly', secret: false, projection: PRESENCE, orgSettingsHash: null },
+
+  // Support contact: what a device shows a person to call or write. Partner-wide;
+  // no org value reaches the device (an org's portal contact is a separate field).
+  { id: 'contact.supportPhone', tab: 'company', paths: ['contact.supportPhone'], kind: 'partnerOnly', secret: false, projection: PRESENCE, orgSettingsHash: null },
+  { id: 'contact.supportEmail', tab: 'company', paths: ['contact.supportEmail'], kind: 'partnerOnly', secret: false, projection: PRESENCE, orgSettingsHash: null },
 
   // Security
   unclassified('security', 'security.minLength', ['security.minLength']),
@@ -310,6 +324,7 @@ const ENTRIES: CatalogEntry[] = [
 
   // Branding
   unclassified('branding', 'branding.logoUrl', ['branding.logoUrl']),
+  { id: 'branding.trayIconUrl', tab: 'branding', paths: ['branding.trayIconUrl'], kind: 'partnerOnly', secret: false, projection: PRESENCE, orgSettingsHash: null },
   unclassified('branding', 'branding.primaryColor', ['branding.primaryColor']),
   unclassified('branding', 'branding.secondaryColor', ['branding.secondaryColor']),
   unclassified('branding', 'branding.theme', ['branding.theme']),
@@ -322,7 +337,8 @@ const ENTRIES: CatalogEntry[] = [
   aiBudget('maxTurnsPerSession', NUMBER),
   aiBudget('messagesPerMinutePerUser', NUMBER),
   aiBudget('messagesPerHourPerOrg', NUMBER),
-  aiBudget('approvalMode', ENUM),
+  // Edited on the AI Approvals tab since #10988; the tab drives that tab's badge legend.
+  aiBudget('approvalMode', ENUM, 'aiApprovals'),
   aiBudget('alertThresholdPercents', PRESENCE),
   aiBudget('toolRateLimitMultiplier', NUMBER),
 

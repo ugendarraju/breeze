@@ -11,6 +11,8 @@ let dirGetThrows = false;
 
 const { authOverrides } = vi.hoisted(() => ({ authOverrides: { current: null as Record<string, unknown> | null } }));
 
+// The Breeze-managed org refusal is classified elsewhere (protectedOrg.test.ts); an ordinary org here.
+vi.mock('../services/unassignedPool/protectedOrg', () => ({ managedOrgRefusal: vi.fn(async () => null) }));
 vi.mock('../config/env', () => ({ GOOGLE_WORKSPACE_ENABLED: true }));
 vi.mock('../services/permissions', () => ({
   PERMISSIONS: {
@@ -22,6 +24,7 @@ vi.mock('../services/permissions', () => ({
 // the site-ceiling suite sets it per-test. Hoisted ref, not a module const —
 // vi.mock factories are hoisted above module initialisation.
 vi.mock('../middleware/auth', () => ({
+  withAuthDbAccessContext: vi.fn(async (_auth, fn) => fn()),
   authMiddleware: vi.fn((c: any, next: any) => {
     c.set('auth', {
       scope: 'organization', orgId: 'org-1', user: { id: 'user-1' },

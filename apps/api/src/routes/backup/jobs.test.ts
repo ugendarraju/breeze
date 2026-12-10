@@ -152,6 +152,7 @@ vi.mock('../../services/backupMetrics', () => ({
 import { createManualBackupJobIfIdle } from '../../services/backupJobCreation';
 import { resolveAllBackupAssignedDevices, resolveBackupConfigForDevice } from '../../services/featureConfigResolver';
 import { jobsRoutes } from './jobs';
+import { tenantReads, tenantStateByDevice } from '../../__tests__/tenantWorkFixture';
 
 describe('backup jobs routes', () => {
   let app: Hono;
@@ -336,6 +337,8 @@ describe('backup jobs routes', () => {
     expect(data[0].failureCategory).toBe('device_offline');
     // Explicit null, not a dropped key: "nothing failed" is an answer.
     expect(data[1]).toHaveProperty('failureCategory', null);
+    expect(data[0]).toHaveProperty('failureCause', null);
+    expect(data[1]).toHaveProperty('failureCause', null);
   });
 
   it('GET /jobs/:id returns failureCategory', async () => {
@@ -352,7 +355,30 @@ describe('backup jobs routes', () => {
     const res = await app.request('/jobs/job-1');
 
     expect(res.status).toBe(200);
-    expect((await res.json()).failureCategory).toBe('agent');
+    const body = await res.json();
+    expect(body.failureCategory).toBe('agent');
+    expect(body.failureCause).toBe('helper_stopped');
+  });
+
+  it('GET /jobs/:id classifies a Hyper-V staging abort as staging_volume_low', async () => {
+    // The agent's live-abort message (agent/cmd/breeze-backup/exec_hyperv_guard.go).
+    const errorLog = String.raw`staging_volume_low: the Hyper-V export of VM "Accounting VM" was stopped because free space on D:\ fell to 3.0 GiB, below the 25.0 GiB floor (staging in D:\Staging\breeze-hyperv-1234567890 needs about 41.0 GiB). The partial copy was removed. Free up space on D:\, or set backup_staging_dir in agent.yaml to a directory on a volume with more room`;
+    selectMock.mockReturnValueOnce(makeSelectChain([
+      {
+        job: makeJob({ status: 'failed', backupMode: 'hyperv', errorLog }),
+        deviceName: 'Device',
+        deviceHostname: 'host',
+        siteId: null,
+        configName: 'Primary Backup',
+      },
+    ]));
+
+    const res = await app.request('/jobs/job-1');
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.failureCategory).toBe('staging_volume_low');
+    expect(body.failureCause).toBeNull();
   });
 
   it('GET /jobs/:id returns dataAccounting and resumedAt', async () => {
@@ -408,6 +434,58 @@ describe('backup jobs routes', () => {
 
     expect(res.status).toBe(200);
     expect((await res.json()).resumedAt).toBeNull();
+  });
+
+  describe('writerWaitUntil (#12693)', () => {
+    const horizon = () => new Date(Date.now() + 3 * 60_000);
+    const sess = (id: string, over: Record<string, unknown> = {}) => ({
+      id, jobId: 'job-1', reservationSnapshotId: 'snap-1', revokedAt: null, createdAt: new Date(), urlHorizonAt: null, deletingSince: null, ...over,
+    });
+    const row = (status: string) => ({
+      job: makeJob({ status }), deviceName: 'Device', deviceHostname: 'host', siteId: null, configName: 'Primary Backup',
+    });
+
+    it('GET /jobs/:id says when a running job held back by an interrupted writer may start', async () => {
+      const h = horizon();
+      selectMock
+        .mockReturnValueOnce(makeSelectChain([row('running')]))
+        .mockReturnValueOnce(makeSelectChain([])) // resumedAt
+        .mockReturnValueOnce(makeSelectChain([sess('s-new')]))
+        .mockReturnValueOnce(makeSelectChain([
+          sess('s-new'),
+          sess('s-old', { jobId: 'job-0', revokedAt: new Date(), createdAt: new Date(Date.now() - 600_000), urlHorizonAt: h }),
+        ]));
+
+      const res = await app.request('/jobs/job-1');
+
+      expect((await res.json()).writerWaitUntil).toBe(new Date(h.getTime() + 15 * 60_000).toISOString());
+    });
+
+    it('GET /jobs/:id has no wait for a finished job and looks up no sessions for it', async () => {
+      selectMock
+        .mockReturnValueOnce(makeSelectChain([row('completed')]))
+        .mockReturnValueOnce(makeSelectChain([]));
+
+      const res = await app.request('/jobs/job-1');
+
+      expect((await res.json()).writerWaitUntil).toBeNull();
+      expect(selectMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('GET /jobs carries the wait on the running row', async () => {
+      const h = horizon();
+      selectMock
+        .mockReturnValueOnce(makeSelectChain([row('running')]))
+        .mockReturnValueOnce(makeSelectChain([sess('s-new')]))
+        .mockReturnValueOnce(makeSelectChain([
+          sess('s-new'),
+          sess('s-old', { jobId: 'job-0', urlHorizonAt: h }),
+        ]));
+
+      const res = await app.request('/jobs');
+
+      expect((await res.json()).data[0].writerWaitUntil).toBe(new Date(h.getTime() + 15 * 60_000).toISOString());
+    });
   });
 
   it('GET /jobs returns dataAccounting per row, a stored full-run reason included, and looks up no sessions', async () => {
@@ -566,7 +644,7 @@ describe('backup jobs routes', () => {
       { deviceId: 'device-offline', configId: 'config-1', featureLinkId: 'feature-1' } as any,
     ]);
     selectMock
-      .mockReturnValueOnce(makeSelectChain([{ id: 'device-online' }]))
+      .mockReturnValueOnce(makeSelectChain([{ id: 'device-online', status: 'online' }, { id: 'device-offline', status: 'offline' }]))
       .mockReturnValueOnce(makeSelectChain([]));
 
     const res = await app.request('/jobs/run-all/preview');
@@ -579,6 +657,103 @@ describe('backup jobs routes', () => {
       alreadyRunning: 0,
       offline: 1,
     });
+  });
+
+  // Strix on #13630: every preview count, not just the online subset, stays
+  // inside a site-restricted caller's sites. Out-of-site devices (one offline,
+  // one online with a running job) must not surface as `offline` or
+  // `alreadyRunning`.
+  it('run-all preview counts only devices in a site-restricted caller\'s sites', async () => {
+    permissionsState = { allowedSiteIds: [SITE_A] };
+    vi.mocked(resolveAllBackupAssignedDevices).mockResolvedValueOnce([
+      { deviceId: 'in-idle', configId: 'config-1', featureLinkId: 'feature-1' } as any,
+      { deviceId: 'in-running', configId: 'config-1', featureLinkId: 'feature-1' } as any,
+      { deviceId: 'in-offline', configId: 'config-1', featureLinkId: 'feature-1' } as any,
+      { deviceId: 'out-running', configId: 'config-1', featureLinkId: 'feature-1' } as any,
+      { deviceId: 'out-offline', configId: 'config-1', featureLinkId: 'feature-1' } as any,
+    ]);
+    selectMock
+      .mockReturnValueOnce(makeSelectChain([
+        { id: 'in-idle', siteId: SITE_A, status: 'online' },
+        { id: 'in-running', siteId: SITE_A, status: 'online' },
+        { id: 'in-offline', siteId: SITE_A, status: 'offline' },
+        { id: 'out-running', siteId: SITE_B, status: 'online' },
+        { id: 'out-offline', siteId: SITE_B, status: 'offline' },
+      ]))
+      .mockReturnValueOnce(makeSelectChain([{ deviceId: 'in-running' }, { deviceId: 'out-running' }]));
+
+    const res = await app.request('/jobs/run-all/preview');
+
+    expect(res.status).toBe(200);
+    const { data } = await res.json();
+    expect(data).toEqual({ deviceCount: 1, deviceIds: ['in-idle'], alreadyRunning: 1, offline: 1 });
+    // The three buckets add up to the in-site assigned devices, never the org's.
+    expect(data.deviceCount + data.alreadyRunning + data.offline).toBe(3);
+  });
+
+  it('run-all preview keeps every assigned device for an unrestricted caller', async () => {
+    vi.mocked(resolveAllBackupAssignedDevices).mockResolvedValueOnce([
+      { deviceId: 'a-idle', configId: 'config-1', featureLinkId: 'feature-1' } as any,
+      { deviceId: 'b-running', configId: 'config-1', featureLinkId: 'feature-1' } as any,
+      { deviceId: 'b-offline', configId: 'config-1', featureLinkId: 'feature-1' } as any,
+    ]);
+    selectMock
+      .mockReturnValueOnce(makeSelectChain([
+        { id: 'a-idle', siteId: SITE_A, status: 'online' },
+        { id: 'b-running', siteId: SITE_B, status: 'online' },
+        { id: 'b-offline', siteId: SITE_B, status: 'offline' },
+      ]))
+      .mockReturnValueOnce(makeSelectChain([{ deviceId: 'b-running' }]));
+
+    const res = await app.request('/jobs/run-all/preview');
+
+    expect(res.status).toBe(200);
+    expect((await res.json()).data).toEqual({ deviceCount: 1, deviceIds: ['a-idle'], alreadyRunning: 1, offline: 1 });
+  });
+
+  it('run-all neither runs nor counts devices outside a site-restricted caller\'s sites', async () => {
+    permissionsState = { allowedSiteIds: [SITE_A] };
+    vi.mocked(resolveAllBackupAssignedDevices).mockResolvedValueOnce([
+      { deviceId: 'in-online', configId: 'config-1', featureLinkId: 'feature-1' } as any,
+      { deviceId: 'in-offline', configId: 'config-1', featureLinkId: 'feature-1' } as any,
+      { deviceId: 'out-online', configId: 'config-1', featureLinkId: 'feature-1' } as any,
+      { deviceId: 'out-offline', configId: 'config-1', featureLinkId: 'feature-1' } as any,
+    ]);
+    selectMock.mockReturnValueOnce(makeSelectChain([
+      { id: 'in-online', siteId: SITE_A, status: 'online' },
+      { id: 'in-offline', siteId: SITE_A, status: 'offline' },
+      { id: 'out-online', siteId: SITE_B, status: 'online' },
+      { id: 'out-offline', siteId: SITE_B, status: 'offline' },
+    ]));
+    vi.mocked(createManualBackupJobIfIdle).mockResolvedValueOnce({
+      created: true,
+      job: {
+        id: 'job-in', orgId: 'org-a', configId: 'config-1', deviceId: 'in-online', status: 'pending', type: 'manual',
+        createdAt: new Date('2026-04-01T00:00:00Z'), updatedAt: new Date('2026-04-01T00:00:00Z'),
+      } as any,
+    } as any);
+
+    const res = await app.request('/jobs/run-all', { method: 'POST' });
+
+    expect(res.status).toBe(201);
+    const { data } = await res.json();
+    expect(data).toMatchObject({ created: 1, skipped: 1, skippedOffline: 1, skippedRunning: 0, skippedBrokenProfile: 0, jobIds: ['job-in'] });
+    expect(createManualBackupJobIfIdle).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(createManualBackupJobIfIdle).mock.calls[0]![0]).toMatchObject({ deviceId: 'in-online' });
+    expect(JSON.stringify(data)).not.toMatch(/out-/);
+  });
+
+  it('run-all reports no backup devices when none of the assigned devices is in the caller\'s sites', async () => {
+    permissionsState = { allowedSiteIds: [SITE_A] };
+    vi.mocked(resolveAllBackupAssignedDevices).mockResolvedValueOnce([
+      { deviceId: 'out-online', configId: 'config-1', featureLinkId: 'feature-1' } as any,
+    ]);
+    selectMock.mockReturnValueOnce(makeSelectChain([{ id: 'out-online', siteId: SITE_B, status: 'online' }]));
+
+    const res = await app.request('/jobs/run-all', { method: 'POST' });
+
+    expect(res.status).toBe(400);
+    expect(createManualBackupJobIfIdle).not.toHaveBeenCalled();
   });
 
   it('returns 409 without creating a job when the target device is offline', async () => {
@@ -625,6 +800,34 @@ describe('backup jobs routes', () => {
     expect(updateMock).toHaveBeenCalled();
   });
 
+  it('accepts a manual run without reading the tenant status; delivery is left to the worker', async () => {
+    vi.mocked(resolveBackupConfigForDevice).mockResolvedValueOnce(null);
+    selectMock
+      .mockReturnValueOnce(makeSelectChain([{ id: 'device-1', status: 'online' }]))
+      .mockReturnValueOnce(makeSelectChain([{ id: 'config-1' }]));
+    vi.mocked(createManualBackupJobIfIdle).mockResolvedValueOnce({
+      created: true,
+      job: {
+        id: 'job-1', orgId: 'org-a', configId: 'config-1', deviceId: 'device-1', featureLinkId: null, policyId: null,
+        snapshotId: null, status: 'pending', type: 'manual', startedAt: null, completedAt: null,
+        createdAt: new Date('2026-04-01T00:00:00Z'), updatedAt: new Date('2026-04-01T00:00:00Z'),
+        totalSize: null, fileCount: null, errorCount: null, errorLog: null,
+      } as any,
+    } as any);
+    enqueueBackupDispatchMock.mockResolvedValueOnce(undefined as never);
+    tenantStateByDevice.set('device-1', null);
+    tenantReads.length = 0;
+    try {
+      const res = await app.request('/jobs/run/device-1', { method: 'POST' });
+
+      expect(res.status).toBe(201);
+      expect(enqueueBackupDispatchMock).toHaveBeenCalledWith('job-1', 'config-1', expect.any(String), 'device-1');
+      expect(tenantReads).toEqual([]);
+    } finally {
+      tenantStateByDevice.delete('device-1');
+    }
+  });
+
   it('run-all skips offline devices and marks enqueue failures as failed jobs', async () => {
     vi.mocked(resolveAllBackupAssignedDevices).mockResolvedValueOnce([
       { deviceId: 'device-online', configId: 'config-1', featureLinkId: 'feature-1' } as any,
@@ -632,7 +835,7 @@ describe('backup jobs routes', () => {
       { deviceId: 'device-offline', configId: 'config-1', featureLinkId: 'feature-1' } as any,
     ]);
     selectMock.mockReturnValueOnce(
-      makeSelectChain([{ id: 'device-online' }, { id: 'device-failing' }])
+      makeSelectChain([{ id: 'device-online', status: 'online' }, { id: 'device-failing', status: 'online' }, { id: 'device-offline', status: 'offline' }])
     );
     vi.mocked(createManualBackupJobIfIdle)
       .mockResolvedValueOnce({
@@ -688,7 +891,7 @@ describe('backup jobs routes', () => {
     vi.mocked(resolveAllBackupAssignedDevices).mockResolvedValueOnce([
       { deviceId: 'device-file', configId: 'config-legacy', featureLinkId: 'feature-legacy' } as any,
     ]);
-    selectMock.mockReturnValueOnce(makeSelectChain([{ id: 'device-file' }]));
+    selectMock.mockReturnValueOnce(makeSelectChain([{ id: 'device-file', status: 'online' }]));
     vi.mocked(resolveBackupConfigForDevice).mockResolvedValueOnce({
       settings: null,
       featureLinkId: 'feature-1',
@@ -753,7 +956,7 @@ describe('backup jobs routes', () => {
     vi.mocked(resolveAllBackupAssignedDevices).mockResolvedValueOnce([
       { deviceId: 'device-broken', configId: 'config-legacy', featureLinkId: 'feature-legacy' } as any,
     ]);
-    selectMock.mockReturnValueOnce(makeSelectChain([{ id: 'device-broken' }]));
+    selectMock.mockReturnValueOnce(makeSelectChain([{ id: 'device-broken', status: 'online' }]));
     vi.mocked(resolveBackupConfigForDevice).mockResolvedValueOnce({
       settings: null,
       featureLinkId: 'feature-legacy',
@@ -788,7 +991,7 @@ describe('backup jobs routes', () => {
     vi.mocked(resolveAllBackupAssignedDevices).mockResolvedValueOnce([
       { deviceId: 'device-null', configId: 'config-1', featureLinkId: 'feature-1' } as any,
     ]);
-    selectMock.mockReturnValueOnce(makeSelectChain([{ id: 'device-null' }]));
+    selectMock.mockReturnValueOnce(makeSelectChain([{ id: 'device-null', status: 'online' }]));
     // No resolver override -> resolveBackupConfigForDevice returns null (legacy
     // single NULL-mode spec), falling back to the map's configId.
     vi.mocked(resolveBackupConfigForDevice).mockResolvedValueOnce(null as any);
@@ -822,7 +1025,7 @@ describe('backup jobs routes', () => {
     vi.mocked(resolveAllBackupAssignedDevices).mockResolvedValueOnce([
       { deviceId: 'device-multi', configId: 'config-legacy', featureLinkId: 'feature-legacy' } as any,
     ]);
-    selectMock.mockReturnValueOnce(makeSelectChain([{ id: 'device-multi' }]));
+    selectMock.mockReturnValueOnce(makeSelectChain([{ id: 'device-multi', status: 'online' }]));
     vi.mocked(resolveBackupConfigForDevice).mockResolvedValueOnce({
       settings: null,
       featureLinkId: 'feature-1',
@@ -921,7 +1124,7 @@ describe('backup jobs routes', () => {
       { deviceId: 'device-3', configId: 'config-1', featureLinkId: 'feature-1' } as any,
     ]);
     selectMock.mockReturnValueOnce(
-      makeSelectChain([{ id: 'device-1' }, { id: 'device-2' }, { id: 'device-3' }])
+      makeSelectChain([{ id: 'device-1', status: 'online' }, { id: 'device-2', status: 'online' }, { id: 'device-3', status: 'online' }])
     );
 
     const res = await app.request('/jobs/run-all', { method: 'POST' });

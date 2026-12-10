@@ -19,7 +19,8 @@ const limiter = vi.hoisted(() => ({
   }),
 }));
 vi.mock('../services/rate-limit', () => limiter);
-vi.mock('../services/clientIp', () => ({ getTrustedClientIp: () => '203.0.113.9', rateLimitIpKey: (ip: string) => ip }));
+const client = vi.hoisted(() => ({ ip: '203.0.113.9' }));
+vi.mock('../services/clientIp', () => ({ getTrustedClientIp: () => client.ip, rateLimitIpKey: (ip: string) => ip }));
 const ctx = vi.hoisted(() => ({ depth: 0, entered: 0 }));
 vi.mock('../db', () => ({
   runOutsideDbContext: (fn: () => unknown) => fn(),
@@ -44,6 +45,8 @@ const DOC = '0b9a4f4e-3b8e-4f2a-9c51-7d1f2c0e9a11';
 const PAYLOAD = {
   schemaVersion: 2, snapshotId: '2a9a4f4e-3b8e-4f2a-9c51-7d1f2c0e9a33',
   documents: [{ id: DOC, title: 'SOC 2', visibility: 'gated' }], access: { ndaText: null },
+  // Every v2 payload carries these (the schema requires them); the read-time CIS gate inspects them.
+  frameworks: [], controls: [], declaredControls: [], footer: { poweredByBreeze: true, frameworkAttributions: [] },
 };
 const GRANT = { requestId: 'r1', orgId: 'o', pageId: 'pg', requesterEmail: 'jane@example.test', documentId: DOC };
 const RESOLVED = { pageId: 'pg', orgId: 'o', partnerId: 'p', publishedAt: new Date(), searchIndexable: false, lastEvaluatedAt: new Date(), snapshotId: 's1', payload: PAYLOAD };
@@ -56,7 +59,7 @@ const post = (path: string, body: unknown) => app.request(`/trust/access${path}`
 });
 
 beforeEach(() => {
-  vi.clearAllMocks(); counts.clear(); ctx.entered = 0; depthAtLimit.length = 0;
+  vi.clearAllMocks(); counts.clear(); ctx.entered = 0; depthAtLimit.length = 0; client.ip = '203.0.113.9';
   serving.isServing.mockResolvedValue(true);
   resolve.resolvePublishedTrustPage.mockResolvedValue(RESOLVED);
   svc.acceptsAccessRequest.mockReturnValue(true);
@@ -100,6 +103,17 @@ describe('POST /requests', () => {
       expect.objectContaining({ email: 'jane@example.test' }), RESOLVED, expect.objectContaining({ schemaVersion: 2, snapshotId: PAYLOAD.snapshotId }), expect.any(Date),
     );
   });
+  it('#9087: the access flow reads the same CIS-gated payload the public page serves', async () => {
+    const prev = process.env.BREEZE_TRUST_CIS_FRAMEWORK_VIEW;
+    process.env.BREEZE_TRUST_CIS_FRAMEWORK_VIEW = 'false';
+    try {
+      resolve.resolvePublishedTrustPage.mockResolvedValueOnce({ ...RESOLVED, payload: { ...PAYLOAD, frameworks: ['cis_v8', 'nist_csf_2'] } });
+      expect((await post('/requests', validRequest())).status).toBe(202);
+      expect(svc.createAccessRequest).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.objectContaining({ frameworks: ['nist_csf_2'] }), expect.any(Date));
+    } finally {
+      if (prev === undefined) delete process.env.BREEZE_TRUST_CIS_FRAMEWORK_VIEW; else process.env.BREEZE_TRUST_CIS_FRAMEWORK_VIEW = prev;
+    }
+  });
   it('rate limits run before any DB context', async () => {
     await post('/requests', validRequest());
     const keys = limiter.rateLimiter.mock.calls.map((c) => c[1] as string);
@@ -131,11 +145,40 @@ describe('POST /requests', () => {
     expect(svc.createAccessRequest).not.toHaveBeenCalled();
     expect([...counts.keys()].some((k) => k.includes(':page:'))).toBe(false);
   });
-  it('the per-page budget (30 recorded requests a day) → 429', async () => {
-    counts.set('trust-access:req:page:nw/acme', 30);
+  it('the per-page budget of one source (30 recorded requests a day) → 429', async () => {
+    counts.set('trust-access:req:page:pg:src:203.0.113.9', 30);
     const res = await post('/requests', validRequest());
     expect(res.status).toBe(429);
     expect(svc.createAccessRequest).not.toHaveBeenCalled();
+  });
+  it('one source that spends its share of a page budget with many addresses leaves the page open to other sources', async () => {
+    client.ip = '198.51.100.7';
+    for (let i = 0; i < 40; i++) {
+      counts.forEach((_v, k) => { if (k.includes(':ip:')) counts.set(k, 0); });
+      await post('/requests', validRequest({ email: `r${i}@example.test` }));
+    }
+    expect(svc.createAccessRequest).toHaveBeenCalledTimes(30);
+    counts.forEach((_v, k) => { if (k.includes(':ip:')) counts.set(k, 0); });
+    expect((await post('/requests', validRequest({ email: 'r-extra@example.test' }))).status).toBe(429);
+
+    client.ip = '203.0.113.50';
+    const res = await post('/requests', validRequest({ email: 'someone-else@example.test' }));
+    expect(res.status).toBe(202);
+    expect(svc.createAccessRequest).toHaveBeenCalledTimes(31);
+  });
+  it('requests naming an address on one page do not silence that address on another page', async () => {
+    for (let i = 0; i < 3; i++) expect((await post('/requests', validRequest())).status).toBe(202);
+    counts.forEach((_v, k) => { if (k.includes(':ip:')) counts.set(k, 0); });
+    expect((await post('/requests', validRequest())).status).toBe(202);
+    expect(svc.createAccessRequest).toHaveBeenCalledTimes(3);
+
+    // Same source on the other page; only its hourly source counter is reset, so the
+    // request is admitted by the per-address budget of that page alone.
+    resolve.resolvePublishedTrustPage.mockResolvedValue({ ...RESOLVED, pageId: 'pg-other' });
+    counts.forEach((_v, k) => { if (k.includes(':ip:')) counts.set(k, 0); });
+    const res = await post('/requests', validRequest({ orgSlug: 'globex' }));
+    expect(res.status).toBe(202);
+    expect(svc.createAccessRequest).toHaveBeenCalledTimes(4);
   });
   it('an invalid body (or malformed JSON) is the generic 404, never a validation body', async () => {
     for (const body of [validRequest({ email: 'nope' }), validRequest({ extra: 1 }), '{not json']) {

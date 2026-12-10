@@ -81,6 +81,8 @@ function row(overrides: Partial<BackupHealthRow> = {}): BackupHealthRow {
     verifiedBootableAt: null,
     verifiedBootable: null,
     verifiedBootableFailedChecks: null,
+    lastTestRestoreAt: null,
+    lastTestRestoreStatus: null,
     ...overrides,
   } as BackupHealthRow;
 }
@@ -147,6 +149,23 @@ describe('generateBackupStatusReport', () => {
     expect(byDevice.get('C-WKS')).toMatchObject({ verifiedBootable: 'not_applicable', verifiedBootableAt: null, verifiedBootableFailedChecks: '' });
   });
 
+  it('exports the last test restore time and status on the flat CSV rows', async () => {
+    queueOrgSelect([{ id: ORG_ID, name: 'Acme Legal' }]);
+    vi.mocked(listBackupHealthRows).mockResolvedValueOnce({
+      rows: [
+        row({ key: 'breeze:d1', name: 'A-SRV', lastTestRestoreAt: '2026-11-20T04:00:00.000Z', lastTestRestoreStatus: 'passed' }),
+        row({ key: 'breeze:d2', name: 'B-SRV' }),
+      ],
+      nextCursor: null,
+    });
+
+    const result = await generateBackupStatusReport(ORG_ID, {}, authority('unrestricted'));
+
+    const byDevice = new Map((result.rows as Array<Record<string, unknown>>).map((r) => [r.device, r]));
+    expect(byDevice.get('A-SRV')).toMatchObject({ lastTestRestoreAt: '2026-11-20T04:00:00.000Z', lastTestRestoreStatus: 'passed' });
+    expect(byDevice.get('B-SRV')).toMatchObject({ lastTestRestoreAt: null, lastTestRestoreStatus: null });
+  });
+
   it('buckets statuses using the shared bucketForBackupStatus mapping, folding not_started and unknown into "other"', async () => {
     queueOrgSelect([{ id: ORG_ID, name: 'Acme Legal' }]);
     const rows = [
@@ -180,6 +199,24 @@ describe('generateBackupStatusReport', () => {
     expect(buckets.some((b) => b.key === 'other')).toBe(false);
     // The always-present buckets appear at count 0 too — only "other" is special-cased.
     expect(buckets.find((b) => b.key === 'no_backups')!.count).toBe(0);
+  });
+
+  it('counts a completed row with no recent success as overdue, not completed (#12025)', async () => {
+    queueOrgSelect([{ id: ORG_ID, name: 'Acme Legal' }]);
+    const rows = [
+      row({ key: 'a', status: 'completed', recency: 'under_24h' }),
+      row({ key: 'b', status: 'completed', recency: 'over_48h' }),
+      row({ key: 'c', status: 'completed', recency: 'never' }),
+    ];
+    vi.mocked(listBackupHealthRows).mockResolvedValueOnce({ rows, nextCursor: null });
+    vi.mocked(summarizeBackupHealth).mockResolvedValue(summary());
+
+    const result = await generateBackupStatusReport(ORG_ID, {}, authority('unrestricted'));
+
+    const buckets = summaryOf(result).statusBuckets;
+    expect(buckets.find((b) => b.key === 'completed')!.count).toBe(1);
+    expect(buckets.find((b) => b.key === 'overdue')!.count).toBe(2);
+    expect(buckets.map((b) => b.key)).toEqual(['no_backups', 'completed', 'overdue', 'completed_with_errors', 'in_progress', 'unsuccessful']);
   });
 
   it('computes bucket percentages rounded to one decimal', async () => {

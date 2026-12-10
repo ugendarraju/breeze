@@ -43,11 +43,13 @@
  * ceiling AND in every per-org term — it could be exercised in any of them.
  */
 import { createHash } from 'node:crypto';
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
+import { ASSESSMENT_AUTONOMY_LEVELS, toAssessmentAutonomyLevel, type AssessmentAutonomyLevel } from '@breeze/shared';
 import { db, getCurrentDbAccessContext, runOutsideDbContext, withSystemDbAccessContext } from '../../db';
 import { organizations } from '../../db/schema/orgs';
-import { organizationUsers, permissions, rolePermissions, users } from '../../db/schema/users';
+import { organizationUsers, users } from '../../db/schema/users';
+import { getRolesPermissionGrants } from '../roleInheritance';
 import { wispEnabled } from '../../config/env';
 import { wispGrantRevisions, wispGrants } from '../../db/schema/wisp';
 import type { WispCeilingSnapshot, WispGrantStatus } from '../../db/schema/wisp';
@@ -100,6 +102,13 @@ export type GrantCeiling = {
    * `resolveGrantCeiling` sets it; absent reads as off.
    */
   unattendedReads?: boolean;
+  /**
+   * #12956: the two grant terms of assessment autonomy, unmet. `pinned` is this
+   * revision's `ceiling_snapshot.assessmentAutonomy` (null = absent = 'ask');
+   * `live` is `wisp_grants.assessment_autonomy`. `resolveAssessmentAutonomy`
+   * meets them with the other terms; never read either alone as the level.
+   */
+  assessmentAutonomy: { pinned: AssessmentAutonomyLevel | null; live: AssessmentAutonomyLevel };
 };
 
 export type OrgCeilingTerm = {
@@ -222,6 +231,35 @@ export function assertWithinCeiling(ceiling: GrantCeiling, check: CeilingCheck):
  */
 export function assertReadWithinCeiling(ceiling: GrantCeiling, check: { orgId: string | null; siteId?: string | null }): void {
   assertTermsWithinCeiling(ceiling, check);
+}
+
+/**
+ * Wisp analysis sessions W02: the sites of `orgId` the ceiling reaches — the
+ * ceiling-wide allowlist ∩ the grantor's membership allowlist for that org —
+ * sorted. `null` = unrestricted on the site axis (NOT "no sites"); `[]` = no
+ * site at all. Admission feeds it to the analysis device frame so a
+ * site-limited grantor never gets a wider frame than they could see.
+ */
+export function ceilingSiteIdsForOrg(ceiling: Pick<GrantCeiling, 'siteIds' | 'orgTerms'>, orgId: string): string[] | null {
+  const sites = intersectSiteAllowlists(ceiling.siteIds, ceiling.orgTerms.get(orgId)?.siteIds ?? null);
+  return sites === null ? null : [...sites].sort();
+}
+
+/**
+ * Wisp analysis sessions W02: whether the ceiling holds `resource:action` for
+ * `orgId`, through the single comparator (`assertWithinCeiling`). A paused or
+ * ended ceiling, an org outside the ceiling and a site-restricted ceiling (the
+ * check names no site) all answer false: fail closed. Only a
+ * `CeilingViolationError` means "not held"; anything else is a bug and rethrows.
+ */
+export function ceilingHoldsPermission(ceiling: GrantCeiling, orgId: string, resource: string, action: string): boolean {
+  try {
+    assertWithinCeiling(ceiling, { orgId, permission: `${resource}:${action}` });
+    return true;
+  } catch (err) {
+    if (err instanceof CeilingViolationError) return false;
+    throw err;
+  }
 }
 
 /**
@@ -351,6 +389,10 @@ export function ceilingSnapshotHash(snapshot: WispCeilingSnapshot): string {
     partnerWide: snapshot.partnerWide === true,
     // Only when on, so every unflagged ceiling keeps the hash it already had.
     ...(snapshot.unattendedReads === true ? { unattendedReads: true } : {}),
+    // #12956: absent and 'ask' fold nothing, so every existing revision keeps its hash.
+    ...(snapshot.assessmentAutonomy && snapshot.assessmentAutonomy !== 'ask'
+      ? { assessmentAutonomy: snapshot.assessmentAutonomy }
+      : {}),
   });
   return createHash('sha256').update(canonical).digest('hex');
 }
@@ -584,7 +626,8 @@ function normalizeMembershipSites(raw: unknown): string[] | null {
 
 /**
  * The grantor's `organization_users` rows for `orgIds`, with their role keys
- * (the role → permissions read of permissions.ts buildPerms, batched). The
+ * (each role's runtime grants, inherited ones included, via
+ * services/roleInheritance.ts #11702 — what permissions.ts buildPerms resolves, batched). The
  * table has no (org_id, user_id) unique key; the resolver would pick one row
  * arbitrarily, so several rows for one org INTERSECT here (fail closed).
  * Must run inside the caller's system context.
@@ -600,16 +643,12 @@ async function readOrgMemberships(userId: string, orgIds: string[]): Promise<Liv
   if (withRole.length === 0) return [];
 
   const roleIds = [...new Set(withRole.map((r) => r.roleId))];
-  const rolePerms = await db
-    .select({ roleId: rolePermissions.roleId, resource: permissions.resource, action: permissions.action })
-    .from(rolePermissions)
-    .innerJoin(permissions, eq(rolePermissions.permissionId, permissions.id))
-    .where(inArray(rolePermissions.roleId, roleIds));
+  // Each role's runtime grants INCLUDING inherited ones (services/roleInheritance.ts,
+  // #11702) — the same set getUserPermissions resolves for that role.
+  const grantsByRole = await getRolesPermissionGrants(roleIds);
   const keysByRole = new Map<string, string[]>();
-  for (const p of rolePerms) {
-    const keys = keysByRole.get(p.roleId) ?? [];
-    keys.push(`${p.resource}:${p.action}`);
-    keysByRole.set(p.roleId, keys);
+  for (const [roleId, grants] of grantsByRole) {
+    keysByRole.set(roleId, grants.map((g) => `${g.resource}:${g.action}`));
   }
 
   const byOrg = new Map<string, LiveOrgMembership>();
@@ -645,6 +684,7 @@ export const wispCeilingSnapshotSchema = z.object({
   deniedTools: z.array(z.string()),
   partnerWide: z.boolean().optional(),
   unattendedReads: z.boolean().optional(),
+  assessmentAutonomy: z.enum(ASSESSMENT_AUTONOMY_LEVELS).optional(),
 });
 
 /**
@@ -664,7 +704,16 @@ export const wispCeilingSnapshotSchema = z.object({
 export async function resolveGrantCeiling(
   grantId: string,
   revisionId: string,
-  opts: { allowPaused?: boolean } = {},
+  opts: {
+    allowPaused?: boolean;
+    /**
+     * W03b (#12956, C11): judge `expires_at` by the database clock
+     * (`clock_timestamp()`, in the grant read itself) instead of this
+     * process's clock. The unattended eligibility function sets it, so its
+     * grant term and this ceiling agree whatever the worker's clock says.
+     */
+    databaseTime?: boolean;
+  } = {},
 ): Promise<GrantCeiling> {
   // Deployment switch: with Wisp off nothing runs under a grant, including
   // work admitted before the flag flipped. Runs and releases treat it as a
@@ -680,7 +729,9 @@ export async function resolveGrantCeiling(
           grantorUserId: wispGrants.grantorUserId,
           status: wispGrants.status,
           expiresAt: wispGrants.expiresAt,
+          unexpiredByDatabase: sql<boolean>`(${wispGrants.expiresAt} > clock_timestamp())`,
           unattendedReads: wispGrants.unattendedReads,
+          assessmentAutonomy: wispGrants.assessmentAutonomy,
         })
         .from(wispGrants)
         .where(eq(wispGrants.id, grantId))
@@ -699,7 +750,10 @@ export async function resolveGrantCeiling(
   }
   const readablePause = opts.allowPaused === true && grant.status === 'paused';
   if (grant.status !== 'active' && !readablePause) throw new GrantInactiveError(grantId, grant.status);
-  if (!(grant.expiresAt instanceof Date) || grant.expiresAt.getTime() <= Date.now()) {
+  const unexpired = opts.databaseTime === true
+    ? grant.unexpiredByDatabase === true
+    : grant.expiresAt instanceof Date && grant.expiresAt.getTime() > Date.now();
+  if (!unexpired) {
     throw new GrantInactiveError(grantId, 'expired');
   }
   const parsed = wispCeilingSnapshotSchema.safeParse(revision.ceilingSnapshot);
@@ -735,5 +789,11 @@ export async function resolveGrantCeiling(
     // 'paused' only for an allowPaused read; assertWithinCeiling refuses it.
     status: readablePause ? 'paused' : 'active',
     unattendedReads: grant.unattendedReads === true && snapshot.unattendedReads === true,
+    // The CHECK constraint names the four levels; anything else reads as the
+    // lowest, never higher (wave map C2: an unreadable level fails closed to 'record_only').
+    assessmentAutonomy: {
+      pinned: snapshot.assessmentAutonomy ?? null,
+      live: toAssessmentAutonomyLevel(grant.assessmentAutonomy),
+    },
   };
 }

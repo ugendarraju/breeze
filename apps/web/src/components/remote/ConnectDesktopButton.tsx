@@ -10,9 +10,11 @@ import { extractApiError } from '@/lib/apiError';
 import { showToast } from '@/components/shared/Toast';
 import { ActionMenu, type ActionMenuItem } from '@/components/shared/ActionMenu';
 import { runAction, ActionError } from '@/lib/runAction';
+import { usePermissions } from '@/lib/permissions';
 import { useTranslation } from 'react-i18next';
 import '@/lib/i18n';
 import SessionPickerModal from './SessionPickerModal';
+import MaturityBadge from '../shared/MaturityBadge';
 
 /**
  * A third-party remote tool this device can be opened with, as GET
@@ -27,6 +29,12 @@ export interface RemoteToolOption {
 
 /** What a connect attempt launches: whatever the default resolves to, or a pick from the menu. */
 type ConnectChoice = { kind: 'builtin' } | { kind: 'provider'; id: string };
+
+// #11621: the 403 code every remote-access route (/remote/*, and POST
+// /devices/:id/remote-access-launch) answers a caller without `remote:access`
+// with. Mirrors REMOTE_ACCESS_PERMISSION_REQUIRED_CODE in
+// apps/api/src/routes/remote/remoteAccessDenial.ts.
+const REMOTE_ACCESS_PERMISSION_REQUIRED = 'REMOTE_ACCESS_PERMISSION_REQUIRED';
 
 // 404 codes from POST /devices/:id/remote-access-launch meaning "the picked
 // tool cannot launch on this device any more" (the API's skip reasons), as
@@ -149,6 +157,19 @@ function desktopAccessUnavailableReason(
 
 export default function ConnectDesktopButton({ deviceId, className = '', compact = false, iconOnly = false, disabled = false, disabledTitle, isHeadless = false, desktopAccess = null, remoteAccessPolicy = null, helperLifecycleMode = null, remoteAccessProviders = null, remoteAccessDefaultProviderId = null }: Props) {
   const { t } = useTranslation('remote');
+  // #11621: every Connect entry point renders this component, so the
+  // `remote:access` gate lives here. Grants still loading (undefined) are not
+  // treated as missing — the server re-checks, and a refusal flips
+  // `serverDeniedRemoteAccess` so a stale client grant list can't keep
+  // offering a click that cannot succeed.
+  const { permissions, can } = usePermissions();
+  const [serverDeniedRemoteAccess, setServerDeniedRemoteAccess] = useState(false);
+  // A refusal reflects the grants as they were; a refreshed list (an admin
+  // added the permission, the user switched context) decides afresh.
+  useEffect(() => {
+    setServerDeniedRemoteAccess(false);
+  }, [permissions]);
+  const lacksRemoteAccess = serverDeniedRemoteAccess || (permissions !== undefined && !can('remote', 'access'));
   // #9026: the full-size button stays focusable while unavailable
   // (aria-disabled) and points at this visually-hidden reason.
   const reasonId = useId();
@@ -360,6 +381,14 @@ export default function ConnectDesktopButton({ deviceId, className = '', compact
     // should refresh. In every case, falling through to WebRTC would
     // mask the real failure mode.
     const failure = await launchRes.json().catch(() => ({})) as { code?: unknown };
+    // #11621: the caller's role lacks remote:access. Expected, not a fault:
+    // name the permission and switch the control to its unavailable state.
+    if (launchRes.status === 403 && failure.code === REMOTE_ACCESS_PERMISSION_REQUIRED) {
+      showToast({ type: 'error', message: t('connectDesktopButton.unavailable.remoteAccessPermission') });
+      setServerDeniedRemoteAccess(true);
+      setStatus('idle');
+      return;
+    }
     // A launcher-side 404 carries the resolver's skip reason as `code`; a
     // device that is gone ("Device not found") carries none.
     const toolGone = launchRes.status === 404
@@ -511,6 +540,7 @@ export default function ConnectDesktopButton({ deviceId, className = '', compact
           if (code === 'agent_upgrade_required') return t('connectDesktopButton.errors.agentUpgradeRequired');
           if (code === 'NOT_FOUND') return t('connectDesktopButton.errors.deviceNotFoundOrAccessDenied');
           if (code === 'ACCESS_DENIED') return t('connectDesktopButton.errors.siteAccessDenied');
+          if (code === REMOTE_ACCESS_PERMISSION_REQUIRED) return t('connectDesktopButton.unavailable.remoteAccessPermission');
           return undefined;
         },
         parseSuccess: (data) => data as { id: string },
@@ -623,6 +653,13 @@ export default function ConnectDesktopButton({ deviceId, className = '', compact
       // A 401 is the auth redirect's business; a non-401 ActionError was
       // already toasted by runAction, so only the inline label is set here.
       if (err instanceof ActionError && err.status === 401) return;
+      // #11621: a missing remote:access grant is not a connection failure —
+      // runAction already toasted the reason; show the control as unavailable.
+      if (err instanceof ActionError && err.code === REMOTE_ACCESS_PERMISSION_REQUIRED) {
+        setServerDeniedRemoteAccess(true);
+        setStatus('idle');
+        return;
+      }
       setError(
         err instanceof ActionError
           ? err.message
@@ -636,27 +673,31 @@ export default function ConnectDesktopButton({ deviceId, className = '', compact
 
   // Entry point for a connect click. RDS hosts open the session picker first;
   // everything else connects immediately (unchanged behavior).
+  // #11753: a connect already in flight swallows the click. The compact
+  // menuitem only sets aria-disabled (it stays clickable), so without this a
+  // double click created a second session and fired a second breeze:// link.
+  const connectInFlight = status === 'creating' || status === 'launching';
   const handleClick = useCallback(() => {
-    if (disabled) return;
+    if (disabled || connectInFlight) return;
     if (helperLifecycleMode === 'on-demand') {
       setPickerChoice(undefined);
       setPickerOpen(true);
       return;
     }
     void startConnect();
-  }, [disabled, helperLifecycleMode, startConnect]);
+  }, [disabled, connectInFlight, helperLifecycleMode, startConnect]);
 
   // #10922: the split button's menu. A third-party tool opens on its own, so
   // it never needs the RDS session picker; the built-in viewer still does.
   const handleChoose = useCallback((choice: ConnectChoice) => {
-    if (disabled) return;
+    if (disabled || connectInFlight) return;
     if (choice.kind === 'builtin' && helperLifecycleMode === 'on-demand') {
       setPickerChoice(choice);
       setPickerOpen(true);
       return;
     }
     void startConnect(undefined, choice);
-  }, [disabled, helperLifecycleMode, startConnect]);
+  }, [disabled, connectInFlight, helperLifecycleMode, startConnect]);
 
   const handleDismiss = useCallback(() => {
     setVncFallback(null);
@@ -778,6 +819,7 @@ export default function ConnectDesktopButton({ deviceId, className = '', compact
             {status === 'loginWindow'
               ? t('connectDesktopButton.loginWindow.title')
               : t('connectDesktopButton.loginWindow.unavailableTitle')}
+            {status === 'loginWindow' && <MaturityBadge feature="remote_prelogin" className="ml-2 align-middle" />}
           </p>
           <p className="mt-1 text-xs text-amber-700 dark:text-amber-400">
             {status === 'loginWindow'
@@ -1015,7 +1057,14 @@ export default function ConnectDesktopButton({ deviceId, className = '', compact
                         same card reappears on every attempt (issue #2614). */}
                     {downloadInfo.os === 'linux' && (
                       <>
-                        <p className="mt-2 text-xs text-amber-700 dark:text-amber-400">
+                        {/* The Linux viewer has no WebRTC, so it cannot open a
+                            device whose agent runs as a service, which is every
+                            Windows device (#9557, #11740). Say so before the
+                            download so nobody installs it for that purpose. */}
+                        <p className="mt-2 text-xs font-medium text-amber-800 dark:text-amber-300">
+                          {t('connectDesktopButton.fallback.linuxLimitation')}
+                        </p>
+                        <p className="mt-1.5 text-xs text-amber-700 dark:text-amber-400">
                           {t('connectDesktopButton.fallback.linuxFirstRun')}
                         </p>
                         {/* The AppImage mounts itself with FUSE 2, which current
@@ -1100,9 +1149,17 @@ export default function ConnectDesktopButton({ deviceId, className = '', compact
       ? t('connectDesktopButton.policyDisabledNamed', { name: remoteAccessPolicy.policyName })
       : t('connectDesktopButton.policyDisabled')
     : null;
-  const unavailableTitle = policyTitle ?? desktopAccessUnavailable ?? headlessTitle;
+  // #11621: the role-level reason wins — no device or policy state matters if
+  // the user may not start remote access at all.
+  const permissionTitle = lacksRemoteAccess ? t('connectDesktopButton.unavailable.remoteAccessPermission') : null;
+  const unavailableTitle = permissionTitle ?? policyTitle ?? desktopAccessUnavailable ?? headlessTitle;
+  // A device-side reason reads "Desktop unavailable"; a missing grant keeps
+  // the action's own name so the reason explains why it can't be used.
+  const unavailableLabel = permissionTitle
+    ? t('connectDesktopButton.connectDesktop')
+    : t('connectDesktopButton.desktopUnavailable');
 
-  if (policyDisabled || isHeadless || desktopAccessUnavailable) {
+  if (lacksRemoteAccess || policyDisabled || isHeadless || desktopAccessUnavailable) {
     if (iconOnly) {
       return (
         <div className={`relative ${className}`}>
@@ -1128,7 +1185,7 @@ export default function ConnectDesktopButton({ deviceId, className = '', compact
             className="flex w-full items-center gap-2 px-4 py-2 text-left text-sm text-muted-foreground cursor-not-allowed opacity-50"
           >
             <MonitorOff className="h-4 w-4" />
-            {t('connectDesktopButton.desktopUnavailable')}
+            {unavailableLabel}
           </button>
         </div>
       );
@@ -1144,7 +1201,7 @@ export default function ConnectDesktopButton({ deviceId, className = '', compact
           className="flex h-9 items-center gap-2 rounded-md border bg-background px-4 text-sm font-medium text-muted-foreground cursor-not-allowed"
         >
           <MonitorOff className="h-4 w-4" aria-hidden="true" />
-          {t('connectDesktopButton.desktopUnavailable')}
+          {unavailableLabel}
         </button>
         {unavailableTitle && <span id={reasonId} className="sr-only">{unavailableTitle}</span>}
       </div>
@@ -1152,13 +1209,16 @@ export default function ConnectDesktopButton({ deviceId, className = '', compact
   }
 
   // RDS host session picker — only mounted (isOpen-gated) for 'on-demand'
-  // devices. onSelect threads the chosen WTS session id into the deep link.
+  // devices. onSelect threads the chosen WTS session id into the deep link;
+  // the sign-in screen choice (#13072) omits it, so the agent's on-demand
+  // start falls back to the console session.
   const pickerModal = (
     <SessionPickerModal
       isOpen={pickerOpen}
       deviceId={deviceId}
       purpose="desktop"
       onSelect={(sessionId) => { setPickerOpen(false); void startConnect(sessionId, pickerChoice); }}
+      onSelectSignInScreen={() => { setPickerOpen(false); void startConnect(undefined, pickerChoice); }}
       onClose={() => { setPickerOpen(false); setPickerChoice(undefined); }}
     />
   );
@@ -1226,7 +1286,6 @@ export default function ConnectDesktopButton({ deviceId, className = '', compact
   // with except the one the primary click already launches, plus the built-in
   // viewer. Hidden while the button is disabled (offline): nothing in it could
   // run, and the primary button already carries the reason.
-  const inFlight = status === 'creating' || status === 'launching';
   const toolOptions = remoteAccessProviders ?? [];
   const showToolMenu = toolOptions.length > 0 && !disabled;
   const defaultTool = toolOptions.find((p) => p.id === remoteAccessDefaultProviderId) ?? null;
@@ -1239,7 +1298,7 @@ export default function ConnectDesktopButton({ deviceId, className = '', compact
             label: p.label,
             description: p.kind === 'web' ? t('connectDesktopButton.split.opensInBrowser') : undefined,
             onSelect: () => handleChoose({ kind: 'provider', id: p.id }),
-            disabled: inFlight,
+            disabled: connectInFlight,
             testId: `connect-desktop-tool-${p.id}`,
           })),
         {
@@ -1247,7 +1306,7 @@ export default function ConnectDesktopButton({ deviceId, className = '', compact
           label: t('connectDesktopButton.split.builtInViewer'),
           onSelect: () => handleChoose({ kind: 'builtin' }),
           separatorBefore: toolOptions.some((p) => p.id !== defaultTool?.id),
-          disabled: inFlight,
+          disabled: connectInFlight,
           testId: 'connect-desktop-tool-builtin',
         },
       ]
@@ -1267,7 +1326,7 @@ export default function ConnectDesktopButton({ deviceId, className = '', compact
         // #9026: `disabled` (offline etc.) keeps the button in the Tab order so
         // its reason is reachable; handleClick already ignores the click. Only
         // the in-flight states use the native attribute.
-        disabled={inFlight}
+        disabled={connectInFlight}
         aria-disabled={disabled || undefined}
         title={error || (disabled ? disabledTitle : undefined) || primaryTitle}
         aria-describedby={disabled && disabledTitle ? reasonId : undefined}

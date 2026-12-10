@@ -21,7 +21,7 @@ vi.mock('../../services/portalAccessPolicy', async (importOriginal) => {
     ...actual,
     resolvePortalAccessPolicy: async (orgId: string) => ({
       orgId, partnerId: 'partner-1', entraTenant: null,
-      ...actual.pickEffectivePortalAccessPolicy(null, null, actual.getPortalSignInCapabilities(), { entraTenantProven: false }),
+      ...actual.pickEffectivePortalAccessPolicy(null, null, actual.getPortalSignInCapabilities(), { entraTenantProven: false, googleDomainVerified: false }),
     }),
   };
 });
@@ -51,6 +51,7 @@ vi.mock('../../db', () => {
   return {
     db: { select: (columns: Record<string, unknown>) => chainFor(columns) },
     withDbAccessContext: (_context: unknown, fn: () => unknown) => fn(),
+    withRequestDbAccessContext: (_context: unknown, fn: () => unknown) => fn(),
     withSystemDbAccessContext: (fn: () => unknown) => fn(),
     runOutsideDbContext: <T,>(fn: () => T): T => fn(),
   };

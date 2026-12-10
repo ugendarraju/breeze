@@ -20,6 +20,8 @@ import { captureException } from "../services/sentry";
 import { ResponseTooLargeError, SsrfBlockedError } from "../services/urlSafety";
 import { getBinaryEdition } from "../services/binaryEdition";
 import { getBinarySource, getGithubReleaseVersion } from "../services/binarySource";
+import { isRetainableReleaseVersion, isSameRelease } from "../services/binaryStores";
+import { isS3Configured } from "../services/s3Storage";
 import {
   getPromotedComponentVersion,
   getPromotedAgentVersionForDisplay,
@@ -32,6 +34,8 @@ import {
   ReleaseManifestAssetLookupError,
   ReleaseManifestSignatureError,
   verifyManifestSignatureAgainstOfficialKeysOnly,
+  darwinMinOsRequired,
+  readManifestAssetMinOs,
 } from "../services/releaseArtifactManifest";
 import { EDITION_HOSTED, EDITION_SELF_HOST } from "../services/releaseAssetTrust";
 import {
@@ -96,7 +100,14 @@ const effectiveVersionsQuerySchema = z.object({
 });
 
 const downloadParamsSchema = z.object({
-  version: z.string().min(1).max(20),
+  // Public route: refuse control characters before the agent_versions query.
+  // Postgres rejects a NUL byte outright, which turned a malformed request
+  // into a database fault. No registered version contains one.
+  version: z
+    .string()
+    .min(1)
+    .max(20)
+    .regex(/^[^\x00-\x1f\x7f]+$/, "Invalid version"),
 });
 
 const downloadQuerySchema = z.object({
@@ -443,6 +454,24 @@ export function canonicalReleaseAssetName(
   return null;
 }
 
+/**
+ * #12169: the minimum OS a registered row's schema-v1 release manifest
+ * records for its asset (resolved the same way validateReleaseManifest
+ * resolves the asset name). Null for any other manifest shape.
+ */
+function manifestMinOsForRow(args: {
+  manifest: string | null | undefined;
+  component: string;
+  platform: string;
+  architecture: string;
+  downloadUrl: string;
+}): string | null {
+  const assetName =
+    canonicalReleaseAssetName(args.component, args.platform, args.architecture) ??
+    assetNameFromDownloadUrl(args.downloadUrl);
+  return assetName ? readManifestAssetMinOs(args.manifest, assetName) : null;
+}
+
 // Server-origin discovery for handing agents a download URL that matches
 // their configured control-plane host. The agent's downloadFromURL enforces
 // host equality with its ServerURL to prevent leaking the bearer token to a
@@ -529,16 +558,21 @@ function buildServerRelativeAgentDownloadUrl(
 
 // Which version (if any) to pin the server-relative download URL to.
 //
-// Only BINARY_SOURCE=github can honour a pin: that branch of the download
-// route builds a per-tag GitHub asset URL. Local mode streams the single
-// build baked into the binaries volume and has nothing to select from, so
-// passing a version there would only turn a working download into a 409.
+// GitHub mode always pins: that branch of the download route builds a per-tag
+// GitHub asset URL. Local mode serves the build staged in the binaries volume
+// unpinned, so a release other than the staged one is pinned only when object
+// storage could hold its kept copy (#12843): the route then serves that copy,
+// or refuses with a 409, instead of handing over the staged build's bytes
+// against this release's checksum (#13329, the deploy-before-promote window).
 // The "unknown" sentinel (binarySync's locally-registered rows with no
 // version file) is not a release tag either — see getRegisteredComponentVersion.
 function downloadUrlVersionPin(version: string): string | undefined {
-  if (getBinarySource() !== "github") return undefined;
   if (version === "unknown") return undefined;
-  return version;
+  if (getBinarySource() === "github") return version;
+  const staged = getGithubReleaseVersion();
+  return isS3Configured() && isRetainableReleaseVersion(version) && staged !== "latest" && !isSameRelease(staged, version)
+    ? version
+    : undefined;
 }
 
 export async function validateReleaseManifest(args: {
@@ -919,7 +953,8 @@ agentVersionRoutes.get(
     //
     // A version pin makes the question moot: the route then resolves that
     // exact row (getRegisteredComponentVersion) rather than the promoted one.
-    // What remains is local mode, where the route streams the single build in
+    // What remains is local mode without a pin (no object storage, or the
+    // staged build itself), where the route streams the single build in
     // the binaries volume — the env-resolved version, which is what this guard
     // has always compared against there.
     let backupVersionIsServableByVersionlessRoute = true;
@@ -1009,6 +1044,31 @@ agentVersionRoutes.post(
       );
     }
 
+    // #12169: the floor the (already verified) schema-v1 manifest records for
+    // this asset; null for a per-deployment manifest. A darwin row of a
+    // release that must record one but does not is refused, as the
+    // registration paths and POST /promote refuse it: written as-is, it
+    // would offer the build to every Mac, pinned or promoted, ungated.
+    const createMinOs = manifestMinOsForRow({
+      manifest: data.releaseManifest,
+      component: data.component,
+      platform: data.platform,
+      architecture: data.architecture,
+      downloadUrl: data.downloadUrl,
+    });
+    const createAssetName =
+      canonicalReleaseAssetName(data.component, data.platform, data.architecture) ??
+      assetNameFromDownloadUrl(data.downloadUrl);
+    if (createMinOs === null && createAssetName && darwinMinOsRequired(createAssetName, data.version)) {
+      return c.json(
+        {
+          error: "This darwin release must record its minimum macOS version (minOs) in a signed release manifest",
+          reason: "min_os_missing",
+        },
+        422,
+      );
+    }
+
     // If this version is marked as latest, unset isLatest for other versions
     // with the same platform/architecture/component/edition. Scoped by
     // edition too — otherwise promoting a "self-host" row could demote a
@@ -1044,6 +1104,7 @@ agentVersionRoutes.post(
         isLatest: data.isLatest ?? false,
         component: data.component,
         edition,
+        minOsVersion: createMinOs,
       })
       .returning();
     if (!newVersion) {
@@ -1252,6 +1313,7 @@ agentVersionRoutes.get("/", platformAdminMiddleware, async (c) => {
       isLatest: agentVersions.isLatest,
       fileSize: agentVersions.fileSize,
       releaseNotes: agentVersions.releaseNotes,
+      minOsVersion: agentVersions.minOsVersion,
       createdAt: agentVersions.createdAt,
     })
     .from(agentVersions)
@@ -1313,6 +1375,7 @@ agentVersionRoutes.post(
         releaseManifest: agentVersions.releaseManifest,
         manifestSignature: agentVersions.manifestSignature,
         signingKeyId: agentVersions.signingKeyId,
+        minOsVersion: agentVersions.minOsVersion,
       })
       .from(agentVersions)
       .where(
@@ -1359,6 +1422,19 @@ agentVersionRoutes.post(
       reason: string;
     }> = [];
     for (const row of targetRows) {
+      // #12169: a darwin row of a release that must record its minimum OS but
+      // does not would point Macs at a build the gate cannot judge. Refuse
+      // (fail closed) — e.g. a hosted build whose manifest was not stamped.
+      const rowAssetName = canonicalReleaseAssetName(row.component, row.platform, row.architecture);
+      if (row.minOsVersion == null && rowAssetName && darwinMinOsRequired(rowAssetName, row.version)) {
+        invalidTargets.push({
+          component: row.component,
+          platform: row.platform,
+          architecture: row.architecture,
+          reason: "min_os_missing",
+        });
+        continue;
+      }
       const check = await validateReleaseManifest({
         manifest: row.releaseManifest,
         signature: row.manifestSignature,

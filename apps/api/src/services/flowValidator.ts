@@ -41,11 +41,12 @@ import {
 import { eventDispatchMode, eventDispatchQueueSubscribers } from '../config/env';
 import { checkGuardrails, tierDecidingInputKeys } from './aiGuardrails';
 import { toolInputSchemas } from './aiToolSchemas';
+import { findUnknownInputKeys, formatUnknownKeyFinding } from './aiToolUnknownKeys';
 import { EVENT_TYPES } from './eventBus';
 import type { SubscriberId } from './eventSubscriberIds';
 import { FLOW_OWNED_REFERENCE_FIELDS, isRegisteredCoreTool, loadFlowCatalog, type FlowCatalog, type FlowCatalogEntry } from './flows/catalog';
-import { findOwnedDeviceGroupIds, findOwnedDeviceIds, findOwnedScriptIds, type ScriptReadExecutor } from './flows/ownedReferences';
-import { builtinApprovalScope, builtinStepTier, fleetBuiltinReferences, isFlowToolName, validateBuiltinStep, validateNoticesChannel } from './flows/validateBuiltins';
+import { findOwnedDeviceGroupIds, findOwnedDeviceIds, findOwnedScriptIds, type ReferenceCallerReach, type ScriptReadExecutor } from './flows/ownedReferences';
+import { builtinApprovalScope, builtinStepTier, checkFleetFilterGroups, fleetBuiltinReferences, isFlowToolName, validateBuiltinStep, validateNoticesChannel } from './flows/validateBuiltins';
 import {
   containsTemplate,
   escapePointerSegment,
@@ -73,6 +74,13 @@ export interface FlowValidationContext {
    * context; absent, validation is exactly as before.
    */
   scriptReadExecutor?: ScriptReadExecutor;
+  /**
+   * The site and exact-device reach of the person saving or validating a
+   * draft, when it is narrower than the owner organization
+   * (`restrictedReferenceReach`). Literal devices and device groups must then
+   * also be inside it. Absent for enable, read-back and run-time checks.
+   */
+  callerReach?: ReferenceCallerReach;
 }
 
 export type FlowDocumentValidation = FlowValidationResult & { document?: FlowDocumentV1 };
@@ -270,6 +278,9 @@ export async function validateFlowDocument(doc: unknown, ctx: FlowValidationCont
 
   if (document.notices) issues.push(...await validateNoticesChannel(document.notices.channelId, owner));
 
+  // One check for the whole document, for this validation only.
+  const fleetGroupChecks = owner.orgId ? await checkFleetFilterGroups(owner.orgId, document.steps) : undefined;
+
   for (const [i, step] of document.steps.entries()) {
     const base = `/steps/${i}/input`;
     const input = step.input;
@@ -294,7 +305,9 @@ export async function validateFlowDocument(doc: unknown, ctx: FlowValidationCont
       source = 'builtin';
       issues.push(...await validateBuiltinStep(step, i, {
         owner, catalog, earlierSteps: document.steps.slice(0, i),
+        ...(fleetGroupChecks ? { fleetGroupChecks } : {}),
         ...(ctx.scriptReadExecutor ? { scriptReadExecutor: ctx.scriptReadExecutor } : {}),
+        ...(ctx.callerReach ? { callerReach: ctx.callerReach } : {}),
       }));
       tier = builtinStepTier(step, catalog);
     } else if (entry.source === 'tenant') {
@@ -361,7 +374,10 @@ export async function validateFlowDocument(doc: unknown, ctx: FlowValidationCont
         issues.push(issue('group_in_partner_flow', 'A partner-wide flow cannot name one organization\'s device group; use a template.', { stepId: r.stepId, pointer: r.pointer }));
       }
     } else {
-      const ok = await findOwnedDeviceGroupIds(owner.orgId, groupRefs.map((r) => r.id));
+      const ids = groupRefs.map((r) => r.id);
+      const ok = ctx.callerReach
+        ? await findOwnedDeviceGroupIds(owner.orgId, ids, { reach: ctx.callerReach })
+        : await findOwnedDeviceGroupIds(owner.orgId, ids);
       for (const r of groupRefs) {
         if (!ok.has(r.id)) issues.push(issue('reference_not_owned', 'This device group is not available to the flow\'s owner.', { stepId: r.stepId, pointer: r.pointer }));
       }
@@ -373,7 +389,10 @@ export async function validateFlowDocument(doc: unknown, ctx: FlowValidationCont
         issues.push(issue('device_in_partner_flow', 'A partner-wide flow cannot name a specific device; use a template such as {{trigger.device.id}}.', { stepId: r.stepId, pointer: r.pointer }));
       }
     } else {
-      const ok = await findOwnedDeviceIds(owner.orgId, deviceRefs.map((r) => r.id));
+      const ids = deviceRefs.map((r) => r.id);
+      const ok = ctx.callerReach
+        ? await findOwnedDeviceIds(owner.orgId, ids, { reach: ctx.callerReach })
+        : await findOwnedDeviceIds(owner.orgId, ids);
       for (const r of deviceRefs) {
         if (!ok.has(r.id)) issues.push(issue('device_not_owned', 'This device is not in the flow\'s organization.', { stepId: r.stepId, pointer: r.pointer }));
       }
@@ -546,6 +565,11 @@ export async function revalidateRenderedStep(
     if (!schema) return { ok: false, code: 'tool_unavailable', message: TOOL_UNAVAILABLE_MESSAGE };
     if (pin.tool === 'run_script' && Object.hasOwn(rendered, 'proposalId')) {
       return { ok: false, code: 'input_invalid', message: 'Flows run library scripts only; use scriptId, not proposalId.' };
+    }
+    // #11861: dispatch refuses an argument the tool does not define; say so here first.
+    const unknown = findUnknownInputKeys(schema, rendered)[0];
+    if (unknown) {
+      return { ok: false, code: 'input_invalid', message: `${toPointer(unknown.path) || '/'}: ${formatUnknownKeyFinding({ ...unknown, path: [] })}` };
     }
     const parsed = schema.safeParse(rendered);
     if (!parsed.success) return { ok: false, code: 'input_invalid', message: zodMessage(parsed.error) };

@@ -54,18 +54,21 @@ vi.mock('../../services/portal/sessionRevocation', async (importOriginal) => ({
   revokePortalSessionDurably,
 }));
 
-vi.mock('../../db', () => ({
-  db: {
-    select: (columns: Record<string, unknown>) => ({
-      from: () => ({
-        where: () => ({ limit: () => Promise.resolve(project(columns)) }),
+vi.mock('../../db', () => {
+  const dbMock = {
+    db: {
+      select: (columns: Record<string, unknown>) => ({
+        from: () => ({
+          where: () => ({ limit: () => Promise.resolve(project(columns)) }),
+        }),
       }),
-    }),
-  },
-  withDbAccessContext: (_ctx: unknown, fn: () => unknown) => fn(),
-  withSystemDbAccessContext: (fn: () => unknown) => fn(),
-  runOutsideDbContext: <T,>(fn: () => T) => fn(),
-}));
+    },
+    withDbAccessContext: (_ctx: unknown, fn: () => unknown) => fn(),
+    withSystemDbAccessContext: (fn: () => unknown) => fn(),
+    runOutsideDbContext: <T,>(fn: () => T) => fn(),
+  };
+  return { ...dbMock, withRequestDbAccessContext: dbMock.withDbAccessContext };
+});
 vi.mock('../../db/schema', () => ({
   discoveredAssetTypeEnum: { enumValues: [] },
   portalUsers: {
@@ -113,7 +116,7 @@ function policyFor(orgId: string, mode: 'allowed' | 'sso_only') {
   const proven = mode === 'sso_only';
   return {
     orgId, partnerId: 'partner-1', entraTenant: proven ? { tenantId: PROVEN_TENANT_ID, provenAt: '2026-11-01T00:00:00.000Z' } : null,
-    ...pickEffectivePortalAccessPolicy(org, null, { entra: true, google: false, selfRegistration: false }, { entraTenantProven: proven }),
+    ...pickEffectivePortalAccessPolicy(org, null, { entra: true, google: false, selfRegistration: false }, { entraTenantProven: proven, googleDomainVerified: false }),
   };
 }
 const PROVEN_TENANT_ID = '72f988bf-86f1-41af-91ab-2d7cd011db47';

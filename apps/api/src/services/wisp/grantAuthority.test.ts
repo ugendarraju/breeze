@@ -22,6 +22,19 @@ vi.mock('../permissions', () => ({
   getUserPermissions: shared.getUserPermissions,
 }));
 
+// #11702: role grants come from the role-inheritance resolver. By default the
+// mock delegates to the queued `db.select` rows ({roleId, resource, action}),
+// so the existing cases keep feeding role permissions through the same queue;
+// the inheritance cases override it per call.
+vi.mock('../roleInheritance', () => ({
+  getRolesPermissionGrants: vi.fn(async (roleIds: string[]) => {
+    const rows = (await (shared.selectMock as any)()) as Array<{ roleId: string; resource: string; action: string }>;
+    const byRole = new Map<string, Array<{ resource: string; action: string }>>(roleIds.map((id) => [id, []]));
+    for (const r of rows) byRole.get(r.roleId)?.push({ resource: r.resource, action: r.action });
+    return byRole;
+  }),
+}));
+
 vi.mock('../../middleware/auth', () => ({
   computeAccessibleOrgIds: shared.computeAccessibleOrgIds,
 }));
@@ -39,6 +52,8 @@ import {
   assertToolCallWithinCeiling,
   assertWithinCeiling,
   ceilingAdmitsTool,
+  ceilingHoldsPermission,
+  ceilingSiteIdsForOrg,
   ceilingSnapshotHash,
   ceilingToolTermOf,
   computeLiveHumanTerm,
@@ -46,17 +61,47 @@ import {
   isNeverDelegableToolAction,
   resolveGrantCeiling,
   WISP_CHAT_CALLABLE_AGENT_DENIED_ACTIONS,
+  wispCeilingSnapshotSchema,
   CeilingViolationError,
   GrantInactiveError,
   type GrantCeiling,
 } from './grantAuthority';
 import { AGENT_DENIED_READ_TOOLS, AGENT_HUMAN_ONLY_TOOLS } from '../aiToolExposure';
 import type { WispCeilingSnapshot } from '../../db/schema/wisp';
+import { getRolesPermissionGrants } from '../roleInheritance';
 
 const ceiling = (o: Partial<GrantCeiling> = {}): GrantCeiling => ({
+  assessmentAutonomy: { pinned: null, live: 'ask' },
   grantId: 'g', revisionId: 'r', partnerId: 'p', grantorUserId: 'u1', scopeOrgId: null, partnerWide: true, status: 'active',
   orgIds: new Set(['org-a']), siteIds: null, permissionKeys: new Set(['devices:read', 'tickets:write']),
   toolAllowlist: null, deniedTools: new Set([...AGENT_HUMAN_ONLY_TOOLS, ...AGENT_DENIED_READ_TOOLS.keys()]), orgTerms: new Map(), ...o,
+});
+
+describe('ceilingSiteIdsForOrg / ceilingHoldsPermission (W02 analysis frame)', () => {
+  it('null when neither the ceiling nor the org term restricts sites', () => {
+    expect(ceilingSiteIdsForOrg(ceiling(), 'org-a')).toBeNull();
+  });
+  it('intersects the ceiling-wide sites with the org membership sites', () => {
+    const c = ceiling({ siteIds: new Set(['s1', 's2']), orgTerms: new Map([['org-a', { permissionKeys: new Set(['*:*']), siteIds: new Set(['s2', 's3']) }]]) });
+    expect(ceilingSiteIdsForOrg(c, 'org-a')).toEqual(['s2']);
+    expect(ceilingSiteIdsForOrg(c, 'org-without-term')).toEqual(['s1', 's2']);
+  });
+  it('an org membership restriction alone narrows, sorted', () => {
+    const c = ceiling({ orgTerms: new Map([['org-a', { permissionKeys: new Set(['*:*']), siteIds: new Set(['s9', 's3']) }]]) });
+    expect(ceilingSiteIdsForOrg(c, 'org-a')).toEqual(['s3', 's9']);
+  });
+  it('holds a permission the org term grants; not one it lacks; never for an inactive ceiling', () => {
+    const c = ceiling({ permissionKeys: new Set(['devices:*']), orgTerms: new Map([['org-a', { permissionKeys: new Set(['devices:read']), siteIds: null }]]) });
+    expect(ceilingHoldsPermission(c, 'org-a', 'devices', 'read')).toBe(true);
+    expect(ceilingHoldsPermission(c, 'org-a', 'devices', 'execute')).toBe(false);
+    expect(ceilingHoldsPermission({ ...c, status: 'paused' }, 'org-a', 'devices', 'read')).toBe(false);
+  });
+  it('never for an org outside the ceiling', () => {
+    expect(ceilingHoldsPermission(ceiling(), 'org-b', 'devices', 'read')).toBe(false);
+  });
+  it('fails closed for a site-restricted ceiling (coordinator gate 4 refuses those for every specialist)', () => {
+    expect(ceilingHoldsPermission(ceiling({ siteIds: new Set(['s1']) }), 'org-a', 'devices', 'read')).toBe(false);
+  });
 });
 
 describe('assertWithinCeiling', () => {
@@ -707,6 +752,27 @@ describe('computeLiveHumanTerm / resolveGrantCeiling — org memberships', () =>
     expect(c.partnerWide).toBe(true);
   });
 
+  it('#11702: a membership role holding its grants only through inheritance counts (role keys come from the resolver)', async () => {
+    queueResolve([{ orgId: 'o1', roleId: 'child', siteIds: null }], []);
+    vi.mocked(getRolesPermissionGrants).mockResolvedValueOnce(new Map([[
+      'child', [{ resource: 'ai_sessions', action: 'use' }, { resource: 'devices', action: 'read' }],
+    ]]));
+    const c = await resolveGrantCeiling('g1', 'r1');
+    expect(getRolesPermissionGrants).toHaveBeenCalledWith(['child']);
+    expect([...c.orgIds].sort()).toEqual(['o1', 'o2', 'o3']);
+    expect([...c.orgTerms.get('o1')!.permissionKeys]).toEqual(['devices:read']);
+  });
+
+  it('#11702: a membership role whose resolved grants lack ai_sessions:use still drops the org', async () => {
+    queueResolve([{ orgId: 'o1', roleId: 'child', siteIds: null }], []);
+    vi.mocked(getRolesPermissionGrants).mockResolvedValueOnce(new Map([[
+      'child', [{ resource: 'devices', action: 'read' }],
+    ]]));
+    const c = await resolveGrantCeiling('g1', 'r1');
+    expect([...c.orgIds].sort()).toEqual(['o2', 'o3']);
+    expect(c.orgTerms.has('o1')).toBe(false);
+  });
+
   it('two membership rows for one org intersect (fail closed, never the wider row)', async () => {
     queueResolve(
       [{ orgId: 'o1', roleId: 'wide', siteIds: null }, { orgId: 'o1', roleId: 'narrow', siteIds: ['s1'] }],
@@ -774,5 +840,81 @@ describe('unattended reads: pinned + live (#10973, Decision 7)', () => {
     expect(ceilingSnapshotHash(SNAPSHOT)).toBe(createHash('sha256').update(JSON.stringify({
       deniedTools: [], orgIds: ['o1'], permissionKeys: ['devices:read'], siteIds: null, toolAllowlist: null, version: 1, partnerWide: false,
     })).digest('hex'));
+  });
+});
+
+describe('assessment autonomy on the ceiling (#12956 W01)', () => {
+  const SNAP: WispCeilingSnapshot = {
+    version: 1, permissionKeys: ['devices:read'], orgIds: ['o1'], siteIds: null, toolAllowlist: null, deniedTools: [],
+  };
+  const grantRow = (o: Record<string, unknown> = {}) => ({
+    id: 'g1', partnerId: PARTNER, orgId: null, grantorUserId: USER, status: 'active', expiresAt: new Date(Date.now() + 86_400_000),
+    unattendedReads: false, assessmentAutonomy: 'ask', ...o,
+  });
+  const liveOk = () => {
+    queueSelect([{ status: 'active', partnerId: PARTNER }]);
+    shared.getUserPermissions.mockResolvedValueOnce(livePerms([
+      { resource: 'ai_sessions', action: 'use' }, { resource: 'devices', action: 'read' },
+    ]));
+    shared.computeAccessibleOrgIds.mockResolvedValueOnce({ orgIds: ['o1'], partnerOrgAccess: 'selected' });
+    queueSelect([{ id: 'o1' }]);
+    queueSelect([]); // organization_users
+  };
+  const resolveWith = async (live: unknown, snapshot: Record<string, unknown>) => {
+    queueSelect([grantRow({ assessmentAutonomy: live })]);
+    queueSelect([{ id: 'r1', grantId: 'g1', ceilingSnapshot: snapshot }]);
+    liveOk();
+    return (await resolveGrantCeiling('g1', 'r1')).assessmentAutonomy;
+  };
+  const CANONICAL = {
+    deniedTools: [], orgIds: ['o1'], permissionKeys: ['devices:read'], siteIds: null, toolAllowlist: null, version: 1, partnerWide: false,
+  };
+  const sha = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+  it('keeps every existing hash: absent and ask fold nothing', () => {
+    expect(ceilingSnapshotHash({ ...SNAP })).toBe(sha(CANONICAL));
+    expect(ceilingSnapshotHash({ ...SNAP, assessmentAutonomy: 'ask' })).toBe(sha(CANONICAL));
+    expect(ceilingSnapshotHash({ ...SNAP, unattendedReads: true, assessmentAutonomy: 'ask' }))
+      .toBe(ceilingSnapshotHash({ ...SNAP, unattendedReads: true }));
+  });
+
+  it('folds a level other than ask into the hash, after unattendedReads', () => {
+    for (const level of ['record_only', 'act_within_policy', 'full_auto'] as const) {
+      expect(ceilingSnapshotHash({ ...SNAP, assessmentAutonomy: level })).not.toBe(ceilingSnapshotHash(SNAP));
+    }
+    expect(ceilingSnapshotHash({ ...SNAP, unattendedReads: true, assessmentAutonomy: 'act_within_policy' }))
+      .toBe(sha({ ...CANONICAL, unattendedReads: true, assessmentAutonomy: 'act_within_policy' }));
+  });
+
+  it('the snapshot schema accepts the four levels and absence', () => {
+    expect(wispCeilingSnapshotSchema.safeParse(SNAP).success).toBe(true);
+    for (const level of ['record_only', 'ask', 'act_within_policy', 'full_auto']) {
+      const parsed = wispCeilingSnapshotSchema.safeParse({ ...SNAP, assessmentAutonomy: level });
+      expect(parsed.success).toBe(true);
+      expect(parsed.success && parsed.data.assessmentAutonomy).toBe(level);
+    }
+  });
+
+  it.each([['turbo'], [''], [null], [1], [true]])('fails closed on a malformed level (%j)', (bad) => {
+    expect(wispCeilingSnapshotSchema.safeParse({ ...SNAP, assessmentAutonomy: bad }).success).toBe(false);
+  });
+
+  it('resolveGrantCeiling returns the pinned and live levels: no pin reads as null', async () => {
+    await expect(resolveWith('record_only', SNAP)).resolves.toEqual({ pinned: null, live: 'record_only' });
+  });
+
+  it('resolveGrantCeiling returns a pinned level from the revision snapshot', async () => {
+    await expect(resolveWith('ask', { ...SNAP, assessmentAutonomy: 'act_within_policy' }))
+      .resolves.toEqual({ pinned: 'act_within_policy', live: 'ask' });
+  });
+
+  it.each([[undefined], ['turbo']])('a live value outside the four levels (%j) reads as record_only, never higher', async (bad) => {
+    await expect(resolveWith(bad, SNAP)).resolves.toEqual({ pinned: null, live: 'record_only' });
+  });
+
+  it('a malformed pinned level is a corrupt pin, never a level (GrantInactiveError)', async () => {
+    queueSelect([grantRow()]);
+    queueSelect([{ id: 'r1', grantId: 'g1', ceilingSnapshot: { ...SNAP, assessmentAutonomy: 'turbo' } }]);
+    await expect(resolveGrantCeiling('g1', 'r1')).rejects.toMatchObject({ kind: 'corrupt' });
   });
 });

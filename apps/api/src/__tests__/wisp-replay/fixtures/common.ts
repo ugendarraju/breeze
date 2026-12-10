@@ -52,6 +52,7 @@ export const INVENTORY: ReplayInventory = {
 /** A partner-wide, active grant over the three orgs, grantor = the technician chatting. */
 export function replayCeiling(over: Partial<GrantCeiling> = {}): GrantCeiling {
   return {
+    assessmentAutonomy: { pinned: null, live: 'ask' },
     grantId: GRANT_ID,
     revisionId: REVISION_ID,
     partnerId: PARTNER_ID,
@@ -89,6 +90,10 @@ export function standingFacts(over: Partial<StandingStateFacts> = {}): StandingS
     alerts: { critical: 0, high: 0 },
     recentAssessments: [{ orgName: 'Harbor Dental', at: minutesFromNow(-25) }],
     pictureUpdatedAt: minutesFromNow(-5),
+    userActions: [],
+    tickets: { urgent: 0, high: 0, other: 0, unassignedUrgentHigh: 0, pastResponse: 0, top: [] },
+    offlineDevices: { count: 0, top: [] },
+    approvals: { pending: 0 },
     ...over,
   };
 }

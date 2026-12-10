@@ -25,6 +25,7 @@ import { and, desc, eq, lt, sql } from 'drizzle-orm';
 import type { AiStreamEvent } from '@breeze/shared';
 import { wispEnabled } from '../../config/env';
 import { db, withDbAccessContext } from '../../db';
+import { runDetachedFromRequest } from '../../db/requestStatementBudget';
 import { aiMessages } from '../../db/schema/ai';
 import { safeErrorMessage } from '../aiModels/safeDbError';
 import { captureException } from '../sentry';
@@ -126,7 +127,9 @@ export async function runWispTurnEndBeforeDone(session: Session): Promise<WispDo
 /**
  * The standing instructions the model saved itself this turn with a successful
  * `remember`. The extractor's prompt asks it to skip those clauses and keep the
- * rest (per clause, not per turn); best-effort, not enforced.
+ * rest (per clause, not per turn); best-effort, not enforced. The extractor
+ * adds what earlier turns of the thread saved and drops a rule the thread
+ * already holds (#11614: `loadThreadSavedInstructions`).
  */
 export function rememberedStandingInstructions(outcomes: readonly WispTurnToolOutcome[]): string[] {
   const out: string[] = [];
@@ -174,7 +177,18 @@ function report(op: string, err: unknown, orgId: string, captureId?: string): vo
   captureException(err, undefined, { op, org_id: orgId, ...(captureId ? { capture_id: captureId } : {}) });
 }
 
+/**
+ * Fire-and-forget work once a Wisp turn has ended (spend check, standing
+ * instruction capture). Independent of any response, so it runs detached from
+ * a request statement budget (requestStatementBudget.ts). Today its only caller
+ * already runs detached, so this changes no limit; it is kept so the work stays
+ * independent of the request if the call site ever moves.
+ */
 export function scheduleWispTurnEndAfterDone(session: Session, extras: WispDoneExtras): void {
+  runDetachedFromRequest(() => scheduleDetached(session, extras));
+}
+
+function scheduleDetached(session: Session, extras: WispDoneExtras): void {
   const grant = session.wispGrant;
   if (!grant) return;
   const orgId = session.orgId;

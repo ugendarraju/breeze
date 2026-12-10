@@ -8,7 +8,6 @@ import {
   deviceCommands,
   deviceDisks,
   deviceFilesystemSnapshots,
-  automationPolicies,
   cisBaselines,
   cisBaselineResults,
   cisRemediationActions,
@@ -45,6 +44,7 @@ import {
 import { queueCommandForExecution } from '../../services/commandQueue';
 import { releaseFilesystemScanGenerationForCommand } from '../../services/filesystemScanGenerationRelease';
 import { parseCisCollectorOutput } from '../../services/cisHardening';
+import { VENDOR_STAGES, vendorStage } from '../../services/vendorCanary';
 import {
   claimFilesystemScanGeneration,
   setFilesystemScanGeneration,
@@ -65,6 +65,7 @@ import {
   matchesRoleOsFilter,
 } from '../../services/featureConfigResolver';
 import { resolveEffectiveWarrantyInlineSettings } from '../../services/warrantyPolicyResolution';
+import { resolveWakeOnLanSettingsForDevice } from '../../services/featureConfigResolver';
 import { hierarchyFor, type DeviceHierarchyOpts } from '../../services/deviceHierarchy';
 import { applicableCandidates, candidatesWithLink, policySetFor, type ApplicabilityRule, type DevicePolicySetOpts } from '../../services/devicePolicySet';
 import { devicePolicyCacheOrg, readDevicePolicyCache, writeDevicePolicyCache, type DevicePolicyCacheOpts } from '../../services/devicePolicyCache';
@@ -84,14 +85,15 @@ import { peekUserGroupMembershipCached, resolveUserGroupMembershipCached, type G
 import { captureException, captureMessage } from '../../services/sentry';
 import { orgAgentUpdateConfigCache } from '../../services/agentOrgSettingsCache';
 import { isParkedDevice } from '../../services/unassignedPool/deliveryEligibility';
+import { deviceTenantAcceptsCommand } from '../../services/tenantWorkEligibility';
 import { checkDeviceRemoteToolsPolicy } from '../../services/aiRemoteToolsPolicy';
 import { recordFilesystemAutoTriggerSkipped, type FilesystemAutoTrigger } from '../../services/filesystemAnalysisPolicyMetrics';
 import { getBinaryEdition } from '../../services/binaryEdition';
 import { isUpgradeTargetServable } from '../../services/localBinaryBuild';
+import { evaluateOsFloor, noteOsFloorHold, type DeviceOsFacts, type OsFloorHoldReason } from '../../services/agentOsFloor';
 import { redactSecretsDeep, redactOptionalSecretText } from '../../services/secretRedaction';
 import { CloudflareMtlsService, parseIssuedLeafCertificate } from '../../services/cloudflareMtls';
 import { recordIssuedCertificateForDevice, revokeInlineAfterContextExit } from '../../services/deviceMtlsCertificateIssuance';
-import { isAllowedPolicyConfigProbe } from './policyProbeSafety';
 import { resolveMonitorsForDevice } from '../../services/monitors/monitorResolver';
 import { MONITOR_KIND_SPECS, applyOverrides } from '../../services/monitors/kinds';
 import { monitorDefinitions } from '../../db/schema/monitorDefinitions';
@@ -102,6 +104,7 @@ import {
   type AgentVersionPins,
 } from '../../services/agentUpdateConfig';
 import { type AgentUpdateSettings } from './agentUpdatePolicy';
+import { payloadCarriesRestartSuspendKey } from '../../services/restartSuspendFence';
 import {
   normalizeScanPath,
   osRootScanPath,
@@ -110,9 +113,6 @@ import {
 import {
   type SecurityProviderValue,
   type SecurityStatusPayload,
-  type PolicyRegistryProbeUpdate,
-  type PolicyConfigProbeUpdate,
-  type PolicyProbeConfigUpdate,
   commandResultSchema,
   securityStatusIngestSchema,
   securityCommandTypes,
@@ -371,143 +371,18 @@ export {
 // ============================================
 // Policy Probe Processing
 // ============================================
-
-export function sortPolicyRegistryProbes(probes: PolicyRegistryProbeUpdate[]): PolicyRegistryProbeUpdate[] {
-  return [...probes].sort((left, right) => {
-    const pathCompare = left.registry_path.localeCompare(right.registry_path);
-    if (pathCompare !== 0) return pathCompare;
-    return left.value_name.localeCompare(right.value_name);
-  });
-}
-
-export function sortPolicyConfigProbes(probes: PolicyConfigProbeUpdate[]): PolicyConfigProbeUpdate[] {
-  return [...probes].sort((left, right) => {
-    const pathCompare = left.file_path.localeCompare(right.file_path);
-    if (pathCompare !== 0) return pathCompare;
-    return left.config_key.localeCompare(right.config_key);
-  });
-}
-
-export function derivePolicyStateProbesFromRules(rules: unknown): {
-  registry: PolicyRegistryProbeUpdate[];
-  config: PolicyConfigProbeUpdate[];
-} {
-  if (!Array.isArray(rules)) {
-    return { registry: [], config: [] };
-  }
-
-  const registryProbes = new Map<string, PolicyRegistryProbeUpdate>();
-  const configProbes = new Map<string, PolicyConfigProbeUpdate>();
-
-  for (const rawRule of rules) {
-    if (!isObject(rawRule)) {
-      continue;
-    }
-
-    const type = readTrimmedString(rawRule.type ?? rawRule.name)?.toLowerCase();
-    if (type === 'registry_check') {
-      const registryPath = readTrimmedString(rawRule.registryPath ?? rawRule.registry_path);
-      const valueName = readTrimmedString(rawRule.registryValueName ?? rawRule.registry_value_name);
-      if (!registryPath || !valueName) {
-        continue;
-      }
-
-      const dedupeKey = `${registryPath.toLowerCase()}::${valueName.toLowerCase()}`;
-      if (!registryProbes.has(dedupeKey)) {
-        registryProbes.set(dedupeKey, {
-          registry_path: registryPath,
-          value_name: valueName
-        });
-      }
-      continue;
-    }
-
-    if (type === 'config_check') {
-      const filePath = readTrimmedString(rawRule.configFilePath ?? rawRule.config_file_path);
-      const configKey = readTrimmedString(rawRule.configKey ?? rawRule.config_key);
-      if (!filePath || !configKey || !isAllowedPolicyConfigProbe(filePath, configKey)) {
-        continue;
-      }
-
-      const dedupeKey = `${filePath.toLowerCase()}::${configKey.toLowerCase()}`;
-      if (!configProbes.has(dedupeKey)) {
-        configProbes.set(dedupeKey, {
-          file_path: filePath,
-          config_key: configKey
-        });
-      }
-    }
-  }
-
-  return {
-    registry: sortPolicyRegistryProbes(Array.from(registryProbes.values())),
-    config: sortPolicyConfigProbes(Array.from(configProbes.values()))
-  };
-}
-
-export async function buildPolicyProbeConfigUpdate(
-  orgId: string | null | undefined,
-  // #8053 W1a-1: the heartbeat passes the org's partner from the hierarchy it
-  // loaded. `undefined` = read it here, as before; `null` = no partner.
-  opts?: { partnerId?: string | null },
-): Promise<PolicyProbeConfigUpdate | null> {
-  if (!orgId) {
-    return null;
-  }
-
-  // Dual-ownership (#2129): the device's probe list must also cover
-  // partner-wide compliance policies (org_id NULL) owned by this org's
-  // partner — the evaluation worker fans those out to this device, so the
-  // agent has to collect their registry/config state too.
-  const partnerId = opts?.partnerId !== undefined
-    ? opts.partnerId
-    : (await db
-      .select({ partnerId: organizations.partnerId })
-      .from(organizations)
-      .where(eq(organizations.id, orgId))
-      .limit(1))[0]?.partnerId ?? null;
-
-  const ownershipCondition = partnerId
-    ? or(
-        eq(automationPolicies.orgId, orgId),
-        and(isNull(automationPolicies.orgId), eq(automationPolicies.partnerId, partnerId))
-      )
-    : eq(automationPolicies.orgId, orgId);
-
-  const policyRows = await db
-    .select({ rules: automationPolicies.rules })
-    .from(automationPolicies)
-    .where(
-      and(
-        ownershipCondition,
-        eq(automationPolicies.enabled, true)
-      )
-    );
-
-  const registryByKey = new Map<string, PolicyRegistryProbeUpdate>();
-  const configByKey = new Map<string, PolicyConfigProbeUpdate>();
-
-  for (const row of policyRows) {
-    const probes = derivePolicyStateProbesFromRules(row.rules);
-    for (const probe of probes.registry) {
-      const key = `${probe.registry_path.toLowerCase()}::${probe.value_name.toLowerCase()}`;
-      if (!registryByKey.has(key)) {
-        registryByKey.set(key, probe);
-      }
-    }
-    for (const probe of probes.config) {
-      const key = `${probe.file_path.toLowerCase()}::${probe.config_key.toLowerCase()}`;
-      if (!configByKey.has(key)) {
-        configByKey.set(key, probe);
-      }
-    }
-  }
-
-  return {
-    policy_registry_state_probes: sortPolicyRegistryProbes(Array.from(registryByKey.values())),
-    policy_config_state_probes: sortPolicyConfigProbes(Array.from(configByKey.values()))
-  };
-}
+//
+// Moved to services/policyStateProbes.ts (#12130) so compliance evaluation can
+// ask whether a rule's value is collected without importing this module.
+// Re-exported here: every existing import site (and the suites that mock
+// `./helpers`) keeps working.
+export {
+  sortPolicyRegistryProbes,
+  sortPolicyConfigProbes,
+  derivePolicyStateProbesFromRules,
+  buildPolicyProbeConfigUpdate,
+  MAX_POLICY_STATE_PROBES_PER_ORG,
+} from '../../services/policyStateProbes';
 
 // ============================================
 // Security Operations
@@ -633,12 +508,18 @@ async function updateThreatStatusForAction(command: typeof deviceCommands.$infer
 
   if (!targetId) return;
 
+  // A result changes a threat only on the device the command ran on: the id in
+  // the stored payload never reaches a threat of another device.
+  const onReportingDevice = and(
+    eq(securityThreats.id, targetId),
+    eq(securityThreats.deviceId, command.deviceId),
+  );
   const now = new Date();
   if (command.type === securityCommandTypes.quarantine) {
     await db
       .update(securityThreats)
       .set({ status: 'quarantined', resolvedAt: null, resolvedBy: null })
-      .where(eq(securityThreats.id, targetId));
+      .where(onReportingDevice);
     return;
   }
 
@@ -646,7 +527,7 @@ async function updateThreatStatusForAction(command: typeof deviceCommands.$infer
     await db
       .update(securityThreats)
       .set({ status: 'removed', resolvedAt: now, resolvedBy: 'agent' })
-      .where(eq(securityThreats.id, targetId));
+      .where(onReportingDevice);
     return;
   }
 
@@ -654,7 +535,7 @@ async function updateThreatStatusForAction(command: typeof deviceCommands.$infer
     await db
       .update(securityThreats)
       .set({ status: 'allowed', resolvedAt: now, resolvedBy: 'agent' })
-      .where(eq(securityThreats.id, targetId));
+      .where(onReportingDevice);
   }
 }
 
@@ -1769,8 +1650,9 @@ const FILESYSTEM_POLICY_SKIP_LOG_INTERVAL_MS = 60 * 60 * 1000;
 const filesystemPolicySkipLoggedAt = new Map<string, number>();
 // A refused threshold scan writes no snapshot/command row, so the DB cooldown
 // never engages for that device. Remember the refusal briefly so a locked-down
-// device at >= threshold does not repeat the cooldown selects and policy lookup
-// on every heartbeat.
+// device, or one whose organization or partner is not active, at >= threshold
+// does not repeat the cooldown selects, policy lookup and status read on every
+// heartbeat.
 const FILESYSTEM_POLICY_DENY_TTL_MS = 5 * 60 * 1000;
 const filesystemThresholdDeniedUntil = new Map<string, number>();
 
@@ -1812,7 +1694,6 @@ export async function maybeQueueThresholdFilesystemAnalysis(
   if (await isParkedDevice(db, device.id)) {
     return { queued: false };
   }
-
   const cooldownStart = new Date(Date.now() - filesystemThresholdCooldownMinutes * 60 * 1000);
   const [recentSnapshot] = await db
     .select({ id: deviceFilesystemSnapshots.id })
@@ -1854,6 +1735,15 @@ export async function maybeQueueThresholdFilesystemAnalysis(
     return { queued: false };
   }
   filesystemThresholdDeniedUntil.delete(device.id);
+
+  // Nor does a device of a tenant that is not active get a new scan. Read
+  // last, just before the insert, so a device inside its cooldown (almost
+  // every heartbeat) pays no status read. A refusal is remembered like a
+  // policy refusal, so the heartbeats that follow skip every read above.
+  if (!(await deviceTenantAcceptsCommand({ deviceId: device.id, commandType: 'filesystem_analysis' }))) {
+    filesystemThresholdDeniedUntil.set(device.id, Date.now() + FILESYSTEM_POLICY_DENY_TTL_MS);
+    return { queued: false };
+  }
 
   const path = getFilesystemThresholdScanPath(device.osType);
   const [thresholdCommand] = await db.insert(deviceCommands).values({
@@ -2134,6 +2024,15 @@ export async function handleFilesystemAnalysisCommandResult(
   if (await isParkedDevice(db, command.deviceId)) {
     return;
   }
+  // Nor for a device of a tenant that is not active.
+  if (!(await deviceTenantAcceptsCommand({ deviceId: command.deviceId, commandType: 'filesystem_analysis' }))) {
+    return;
+  }
+  // #12321: the payload is copied from the earlier command, which a caller
+  // supplied. Never hand-write a row the queue's own fence would refuse.
+  if (payloadCarriesRestartSuspendKey(nextPayload)) {
+    return;
+  }
 
   const [fallbackCommand] = await db.insert(deviceCommands).values({
     deviceId: command.deviceId,
@@ -2175,6 +2074,22 @@ export interface EventLogSettings {
   collectionIntervalMinutes: number;
   rateLimitPerHour: number;
   applicationProviders: string[];
+}
+
+/** A cached event-log entry (services/devicePolicyCache) is served only in the resolved shape. */
+const cachedEventLogSettingsSchema = z.object({
+  retentionDays: z.number(),
+  maxEventsPerCycle: z.number(),
+  collectCategories: z.array(z.enum(['security', 'hardware', 'application', 'system'])),
+  minimumLevel: z.enum(['info', 'warning', 'error', 'critical']),
+  collectionIntervalMinutes: z.number(),
+  rateLimitPerHour: z.number(),
+  // Absent from entries cached by the previous release; the config update
+  // sends an empty list for them (buildEventLogConfigUpdate).
+  applicationProviders: z.array(z.string()).optional(),
+});
+function parseCachedEventLogSettings(settings: unknown): EventLogSettings {
+  return cachedEventLogSettingsSchema.parse(settings) as EventLogSettings;
 }
 
 export const EVENT_LOG_DEFAULTS: EventLogSettings = {
@@ -2334,7 +2249,7 @@ export async function getDeviceEventLogSettings(deviceId: string, opts?: DeviceP
   // Validate before the cache short-circuit: a foreign hierarchy is a bug even on a hit.
   const cacheOrgId = devicePolicyCacheOrg(deviceId, opts);
 
-  const cached = await readDevicePolicyCache<EventLogSettings>('eventlog', deviceId, cacheOrgId);
+  const cached = await readDevicePolicyCache('eventlog', deviceId, cacheOrgId, parseCachedEventLogSettings);
   if (cached) return cached;
 
   // Resolve via full hierarchy: device → device_group → site → org → partner
@@ -2672,6 +2587,26 @@ export interface MonitoringWatchConfig {
 export interface MonitoringConfigUpdate {
   check_interval_seconds: number;
   watches: MonitoringWatchConfig[];
+}
+
+/** A cached monitoring entry (services/devicePolicyCache) is served only in the resolved shape. */
+const cachedMonitoringConfigSchema = z.object({
+  check_interval_seconds: z.number(),
+  watches: z.array(z.object({
+    watch_type: z.enum(['service', 'process']),
+    name: z.string(),
+    alert_on_stop: z.boolean(),
+    alert_after_consecutive_failures: z.number(),
+    auto_restart: z.boolean(),
+    max_restart_attempts: z.number(),
+    restart_cooldown_seconds: z.number(),
+    cpu_threshold_percent: z.number().optional(),
+    memory_threshold_mb: z.number().optional(),
+    threshold_duration_seconds: z.number().optional(),
+  })),
+});
+function parseCachedMonitoringConfig(settings: unknown): MonitoringConfigUpdate {
+  return cachedMonitoringConfigSchema.parse(settings);
 }
 
 /**
@@ -3142,7 +3077,7 @@ const MONITORING_CACHE_TTL_SECONDS = 120; // 2 minutes
  *    hide live alerts. Failing open shows possibly-stale rows instead.
  */
 export async function resolveMonitoringConfigForDisplay(deviceId: string, orgId: string): Promise<MonitoringConfigUpdate | null> {
-  const cached = await readDevicePolicyCache<MonitoringConfigUpdate>('monitoring', deviceId, orgId);
+  const cached = await readDevicePolicyCache('monitoring', deviceId, orgId, parseCachedMonitoringConfig);
   if (cached) return cached;
   const ctx = getCurrentDbAccessContext();
   if (!ctx || (ctx.scope !== 'system' && !ctx.currentPartnerId)) return null;
@@ -3156,7 +3091,7 @@ export async function buildMonitoringConfigUpdate(deviceId: string, opts?: Devic
   const cacheOrgId = devicePolicyCacheOrg(deviceId, opts);
 
   // Try cache first (bound to the device's org, #8257)
-  const cached = await readDevicePolicyCache<MonitoringConfigUpdate>('monitoring', deviceId, cacheOrgId);
+  const cached = await readDevicePolicyCache('monitoring', deviceId, cacheOrgId, parseCachedMonitoringConfig);
   if (cached) return cached;
 
   const resolution = await resolveDeviceMonitoringSettings(deviceId, opts);
@@ -3361,8 +3296,15 @@ export async function resolvePinnedUpgradeTarget(args: {
   architecture: string;
   pin: string | null;
   agentId?: string;
+  /**
+   * #12169: the device's OS, judged against the target row's
+   * min_os_version. Required so every offer path is gated (tsc finds them).
+   */
+  deviceOs: DeviceOsFacts;
+  /** Called when the minimum-OS gate holds the target (the resolver returns null). */
+  onOsHold?: (hold: UpgradeOsHold) => void;
 }): Promise<string | null> {
-  const { component, platform, architecture, pin, agentId } = args;
+  const { component, platform, architecture, pin, agentId, deviceOs, onOsHold } = args;
 
   if (pin === null) {
     // LOCKSTEP (#3499): this promoted-row query is duplicated by
@@ -3373,7 +3315,7 @@ export async function resolvePinnedUpgradeTarget(args: {
     // whose bytes get served, agents are told to upgrade to something that
     // fails checksum verification on arrival.
     const [latest] = await db
-      .select({ version: agentVersions.version })
+      .select({ version: agentVersions.version, minOsVersion: agentVersions.minOsVersion })
       .from(agentVersions)
       .where(
         and(
@@ -3390,11 +3332,13 @@ export async function resolvePinnedUpgradeTarget(args: {
       )
       .orderBy(desc(agentVersions.createdAt)) // newest first if multiple isLatest rows exist
       .limit(1);
-    return servableTargetOrNull(component, platform, architecture, latest?.version ?? null);
+    return gatedTargetOrNull(
+      component, platform, architecture, latest?.version ?? null, latest?.minOsVersion ?? null, deviceOs, onOsHold,
+    );
   }
 
   const [pinned] = await db
-    .select({ version: agentVersions.version })
+    .select({ version: agentVersions.version, minOsVersion: agentVersions.minOsVersion })
     .from(agentVersions)
     .where(
       and(
@@ -3418,7 +3362,48 @@ export async function resolvePinnedUpgradeTarget(args: {
     warnMissingPinnedBuild(component, platform, architecture, pin, agentId);
     return null;
   }
-  return servableTargetOrNull(component, platform, architecture, pinned.version);
+  return gatedTargetOrNull(component, platform, architecture, pinned.version, pinned.minOsVersion, deviceOs, onOsHold);
+}
+
+/**
+ * A target the minimum-OS gate held (#12169): the device's OS is below the
+ * release's floor (`os_below_minimum`), or cannot be read while the release
+ * has one (`os_version_unknown`). The device stays on its installed version.
+ */
+export interface UpgradeOsHold {
+  component: string;
+  blockedVersion: string;
+  reason: OsFloorHoldReason;
+  requiredOs: string;
+  reportedOs: string | null;
+}
+
+/**
+ * The servability check (#7516), then the minimum-OS gate (#12169). Pins get
+ * no exception: a pinned version above the device's OS floor is held too.
+ */
+async function gatedTargetOrNull(
+  component: string,
+  platform: string,
+  architecture: string,
+  version: string | null,
+  minOs: string | null,
+  deviceOs: DeviceOsFacts,
+  onOsHold: ((hold: UpgradeOsHold) => void) | undefined,
+): Promise<string | null> {
+  const servable = await servableTargetOrNull(component, platform, architecture, version);
+  if (servable === null) return null;
+  const decision = evaluateOsFloor(deviceOs, minOs);
+  if (decision.kind === 'allow') return servable;
+  noteOsFloorHold(deviceOs, decision);
+  onOsHold?.({
+    component,
+    blockedVersion: servable,
+    reason: decision.reason,
+    requiredOs: decision.requiredOs,
+    reportedOs: decision.reportedOs,
+  });
+  return null;
 }
 
 /**
@@ -3461,15 +3446,23 @@ export async function resolvePinnedUpgradeTargets(args: {
   architecture: string;
   requests: readonly PinnedUpgradeRequest[];
   agentId?: string;
+  /** #12169 — see resolvePinnedUpgradeTarget. */
+  deviceOs: DeviceOsFacts;
+  onOsHold?: (hold: UpgradeOsHold) => void;
 }): Promise<Map<string, string | null>> {
-  const { platform, architecture, requests, agentId } = args;
+  const { platform, architecture, requests, agentId, deviceOs, onOsHold } = args;
   const result = new Map<string, string | null>();
   if (requests.length === 0) return result;
 
   const components = [...new Set(requests.map((r) => r.component))];
   const pinned = requests.filter((r): r is PinnedUpgradeRequest & { pin: string } => r.pin !== null);
   const rows = await db
-    .select({ component: agentVersions.component, version: agentVersions.version, isLatest: agentVersions.isLatest })
+    .select({
+      component: agentVersions.component,
+      version: agentVersions.version,
+      isLatest: agentVersions.isLatest,
+      minOsVersion: agentVersions.minOsVersion,
+    })
     .from(agentVersions)
     .where(
       and(
@@ -3487,13 +3480,21 @@ export async function resolvePinnedUpgradeTargets(args: {
 
   for (const request of requests) {
     if (request.pin === null) {
-      const latest = rows.find((r) => r.component === request.component && r.isLatest)?.version ?? null;
-      result.set(request.component, await servableTargetOrNull(request.component, platform, architecture, latest));
+      const latest = rows.find((r) => r.component === request.component && r.isLatest) ?? null;
+      result.set(
+        request.component,
+        await gatedTargetOrNull(
+          request.component, platform, architecture, latest?.version ?? null, latest?.minOsVersion ?? null, deviceOs, onOsHold,
+        ),
+      );
       continue;
     }
     const hit = rows.find((r) => r.component === request.component && r.version === request.pin);
     if (hit) {
-      result.set(request.component, await servableTargetOrNull(request.component, platform, architecture, hit.version));
+      result.set(
+        request.component,
+        await gatedTargetOrNull(request.component, platform, architecture, hit.version, hit.minOsVersion, deviceOs, onOsHold),
+      );
       continue;
     }
     warnMissingPinnedBuild(request.component, platform, architecture, request.pin, agentId);
@@ -3527,7 +3528,18 @@ export async function getOrgMtlsSettings(orgId: string): Promise<{ certLifetimeD
  * Runs in the CALLER's DB context: enrollment's open system transaction, or
  * the admin's request context for provisioning and approve.
  */
-export async function issueMtlsCertForDevice(deviceId: string, orgId: string): Promise<{
+export async function issueMtlsCertForDevice(
+  deviceId: string,
+  orgId: string,
+  options: {
+    /**
+     * Bounds the org policy's lifetime (days in, days out). A pool enrollment
+     * passes `parkedCertificateLifetimeDays` (#8318 spec §10.4); every other
+     * caller issues the policy lifetime unchanged.
+     */
+    lifetimeDays?: (policyDays: number) => number;
+  } = {},
+): Promise<{
   certificate: string;
   privateKey: string;
   expiresAt: string;
@@ -3539,7 +3551,10 @@ export async function issueMtlsCertForDevice(deviceId: string, orgId: string): P
   let cert;
   try {
     const mtlsSettings = await getOrgMtlsSettings(orgId);
-    cert = await cfService.issueCertificate(mtlsSettings.certLifetimeDays);
+    const validityDays = options.lifetimeDays
+      ? options.lifetimeDays(mtlsSettings.certLifetimeDays)
+      : mtlsSettings.certLifetimeDays;
+    cert = await cfService.issueCertificate(validityDays);
   } catch (err) {
     // I9: issueCertificate throws a typed, body-free CloudflareMtlsError now;
     // log the bounded name rather than the whole error object.
@@ -3719,6 +3734,12 @@ async function resolveDevicePamSettings(deviceId: string, opts?: PamConfigUpdate
 
 const PAM_CACHE_TTL_SECONDS = 120;
 
+/** A cached PAM entry (services/devicePolicyCache) is served only in the resolved shape. */
+const cachedPamSettingsSchema = z.object({ uacInterceptionEnabled: z.boolean() });
+function parseCachedPamSettings(settings: unknown): PamSettings {
+  return cachedPamSettingsSchema.parse(settings);
+}
+
 /**
  * Build PAM config update payload for heartbeat response.
  * Resolves pam policy settings via the config policy hierarchy, then the
@@ -3729,7 +3750,7 @@ const PAM_CACHE_TTL_SECONDS = 120;
 export async function buildPamConfigUpdate(deviceId: string, opts?: PamConfigUpdateOptions): Promise<PamSettings> {
   const cacheOrgId = devicePolicyCacheOrg(deviceId, opts);
 
-  const cached = await readDevicePolicyCache<PamSettings>('pam', deviceId, cacheOrgId);
+  const cached = await readDevicePolicyCache('pam', deviceId, cacheOrgId, parseCachedPamSettings);
   if (cached) return cached;
 
   const settings = await resolveDevicePamSettings(deviceId, opts);
@@ -3780,21 +3801,23 @@ export async function buildPatchSourceConfigUpdate(deviceId: string, opts?: Devi
 
 export interface WarrantySettings {
   /**
-   * When true the (Windows-only) agent may collect HP warranty data on the
-   * device via HP's CMSL. False explicitly tells the agent to stop — so
-   * unassigning the policy, or a nearer policy replacing the link without an
-   * hpCmsl block, cleanly revokes collection.
+   * The device's per-device HP CMSL opt-in: the nearest warranty link has
+   * hpCmsl enabled with consent to the current EULA. It is an input to the
+   * mode, not the mode: the heartbeat combines it with the vendor canary stage
+   * for the agent's partner (services/hpWarrantyGate.ts), and without it the
+   * device is `off`. False — unassigning the policy, or a nearer policy
+   * replacing the link without an hpCmsl block — cleanly revokes.
    */
-  hpCmslEnabled: boolean;
+  hpCmslOptedIn: boolean;
 }
 
 /**
  * Resolves the warranty feature link for the device and surfaces the HP CMSL
- * collection flag for the heartbeat config push. A device with no warranty
- * policy assigned resolves to `false`, which the agent treats as "stop
- * collecting". The caller (heartbeat) omits the block entirely on a resolver
- * error so a transient failure never revokes collection fleet-wide — which is
- * why this function deliberately does NOT catch.
+ * opt-in for the heartbeat config push. A device with no warranty policy
+ * assigned resolves to `false`, which the heartbeat sends as mode `off`. The
+ * caller (heartbeat) omits the block entirely on a resolver error so a
+ * transient failure never revokes fleet-wide — which is why this function
+ * deliberately does NOT catch.
  *
  * `warrantyHpCmslCollectionEffective` additionally requires an acceptance
  * recorded against the CURRENT HP_CMSL_EULA_ID: an enabled block with no
@@ -3803,7 +3826,58 @@ export interface WarrantySettings {
  */
 export async function buildWarrantyConfigUpdate(deviceId: string, opts?: DevicePolicySetOpts): Promise<WarrantySettings> {
   const inlineSettings = await resolveEffectiveWarrantyInlineSettings(deviceId, opts);
-  return { hpCmslEnabled: warrantyHpCmslCollectionEffective(inlineSettings) };
+  return { hpCmslOptedIn: warrantyHpCmslCollectionEffective(inlineSettings) };
+}
+
+// ============================================
+// Wake-on-LAN readiness collection config (#10838 W02)
+// ============================================
+
+export interface WakeOnLanConfigUpdate {
+  enabled: boolean;
+  configureSettings: false;
+  firmwareWrites: string[];
+  /** Vendors the agent may READ (observe-first amendment §1); never a write grant. */
+  observeVendors: string[];
+}
+
+/**
+ * The wake_on_lan vendors whose canary stage is `observe` or `act` for this
+ * partner, sorted. An env and code-table lookup only (services/vendorCanary.ts),
+ * so the heartbeat's query budget does not change. Empty for every partner
+ * while BREEZE_VENDOR_CANARY_PARTNER_IDS is unset, and for a pair named in
+ * BREEZE_VENDOR_CANARY_DISABLED. Dell is not in the table: it follows the
+ * plan's own write path (W04, W06).
+ */
+export function wakeObserveVendors(partnerId: string | null | undefined): string[] {
+  return Object.keys(VENDOR_STAGES.wake_on_lan)
+    .filter((vendor) => vendorStage('wake_on_lan', vendor, partnerId) !== 'off')
+    .sort();
+}
+
+/**
+ * `enabled` = a wake_on_lan link resolves for the device, which tells the
+ * agent to collect and upload its read-only readiness snapshot. Writes are off
+ * until W06, so configureSettings is always false and firmwareWrites is empty.
+ * `observeVendors` is always sent (`[]` when off) so a revoked vendor reaches
+ * the agent on the next heartbeat; it is empty without a link, because observe
+ * runs only on a device a wake_on_lan policy opted in.
+ * Deliberately does NOT catch: the heartbeat omits the block on a resolver
+ * error so a transient failure never stops collection.
+ */
+export async function buildWakeOnLanConfigUpdate(
+  deviceId: string,
+  opts?: DevicePolicySetOpts,
+  partnerId?: string | null,
+): Promise<WakeOnLanConfigUpdate> {
+  const settings = await resolveWakeOnLanSettingsForDevice(deviceId, opts);
+  const enabled = settings !== null;
+  return {
+    enabled,
+    configureSettings: false,
+    firmwareWrites: [],
+    observeVendors: enabled ? wakeObserveVendors(partnerId) : [],
+  };
 }
 
 // ============================================
@@ -4131,33 +4205,5 @@ export async function buildOnedriveHelperConfigUpdate(deviceId: string, opts?: D
   return plan ? finishOnedriveHelperConfig(plan) : null;
 }
 
-// Roles that dynamic-group filters and attribute-targeted automations most
-// often use to select higher-trust deployment targets (server/DC-style
-// groups, secret-bearing scripts). `deviceRole` is agent-reported and, when
-// `deviceRoleSource` is still 'auto', accepted from the heartbeat with no
-// server-side verification — see shouldAutoApplyAgentReportedDeviceRole.
-export const PRIVILEGED_AGENT_ROLE_TARGETS: ReadonlySet<string> = new Set(['server']);
-
-/**
- * Whether an agent-reported `deviceRole` may be written straight to the
- * device row while `deviceRoleSource` is still 'auto' (no admin has pinned
- * the role by hand).
- *
- * Every field an agent reports over heartbeat is self-reported. Since
- * dynamic groups and automation/script targeting filter on `deviceRole`, an
- * unconditional auto-write would let a workstation's own report move it into
- * a privileged role (e.g. `server`) and pull in whatever that role's groups
- * grant — secret-bearing scripts, elevated policies. A flip INTO a
- * privileged role therefore isn't auto-applied; the caller should instead
- * leave the stored role untouched and audit-log the claim so an admin can
- * review and confirm it explicitly (e.g. by pinning the role by hand).
- * Flips between non-privileged roles, and any change while the role is
- * already privileged, remain auto-applied as before.
- */
-export function shouldAutoApplyAgentReportedDeviceRole(
-  currentRole: string | null | undefined,
-  reportedRole: string,
-): boolean {
-  if (!PRIVILEGED_AGENT_ROLE_TARGETS.has(reportedRole)) return true;
-  return currentRole === reportedRole;
-}
+// The agent-reported role rule lives with the other doors that apply it.
+export { PRIVILEGED_AGENT_ROLE_TARGETS, shouldAutoApplyAgentReportedDeviceRole } from '../../services/agentReportedDeviceRole';

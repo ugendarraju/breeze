@@ -92,10 +92,10 @@ vi.mock('../../db/schema', () => ({
 }));
 
 const buildVaultConfigurePayloadMock = vi.fn();
-const resolveLatestVaultSyncSnapshotIdMock = vi.fn();
+const resolveVaultSyncSourceMock = vi.fn();
 vi.mock('../../services/vaultDeviceCommands', () => ({
   buildVaultConfigurePayload: (...args: unknown[]) => buildVaultConfigurePayloadMock(...(args as [])),
-  resolveLatestVaultSyncSnapshotId: (...args: unknown[]) => resolveLatestVaultSyncSnapshotIdMock(...(args as [])),
+  resolveVaultSyncSource: (...args: unknown[]) => resolveVaultSyncSourceMock(...(args as [])),
 }));
 
 vi.mock('../../services/auditEvents', () => ({
@@ -124,6 +124,7 @@ vi.mock('../../middleware/auth', () => ({
 }));
 
 import { authMiddleware } from '../../middleware/auth';
+import { TENANT_INACTIVE_COMMAND_REFUSAL_MESSAGE } from '../../services/tenantWorkEligibility';
 
 function makeVault(overrides: Record<string, unknown> = {}) {
   return {
@@ -165,7 +166,9 @@ describe('vault routes', () => {
     };
     permissionsState = undefined;
     buildVaultConfigurePayloadMock.mockResolvedValue({ vaultPath: 'D:/Backups/Vault', retentionCount: 7, enabled: true });
-    resolveLatestVaultSyncSnapshotIdMock.mockResolvedValue('snap-latest');
+    resolveVaultSyncSourceMock.mockImplementation(async (_deviceId: string, _orgId: string, snapshotId?: string) => ({
+      ok: true, snapshotId: snapshotId ?? 'snap-latest', destination: null,
+    }));
     queueCommandForExecutionMock.mockResolvedValue({ command: { id: 'command-default' } });
     vi.mocked(authMiddleware).mockImplementation((c: any, next: any) => {
       c.set('auth', authState);
@@ -500,6 +503,80 @@ describe('vault routes', () => {
     expect(writeRouteAuditMock).not.toHaveBeenCalled();
   });
 
+  it("keeps the failed sync status and answers 409 TENANT_INACTIVE when the device's organization or partner is not active", async () => {
+    selectMock
+      .mockReturnValueOnce(chainMock([makeVault()]))
+      .mockReturnValueOnce(chainMock([{ siteId: SITE_A }]));
+    const pendingWrite = chainMock([]);
+    const failedWrite = chainMock([]);
+    updateMock.mockReturnValueOnce(pendingWrite).mockReturnValueOnce(failedWrite);
+    queueCommandForExecutionMock.mockResolvedValueOnce({
+      error: TENANT_INACTIVE_COMMAND_REFUSAL_MESSAGE,
+      refusal: 'tenant_inactive',
+    });
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const res = await app.request(`/backup/vault/${VAULT_ID}/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token' },
+      body: JSON.stringify({ snapshotId: 'snap-ext-002' }),
+    });
+
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ code: 'TENANT_INACTIVE' });
+    expect(failedWrite.set).toHaveBeenCalledWith(expect.objectContaining({
+      lastSyncStatus: 'failed',
+      lastSyncError: 'Failed to dispatch sync command to agent',
+    }));
+    expect(writeRouteAuditMock).not.toHaveBeenCalled();
+    errSpy.mockRestore();
+  });
+
+  it("still answers not-found, not 409, for a sync of a vault outside the caller's organization", async () => {
+    queueCommandForExecutionMock.mockResolvedValue({
+      error: TENANT_INACTIVE_COMMAND_REFUSAL_MESSAGE,
+      refusal: 'tenant_inactive',
+    });
+    selectMock.mockReturnValueOnce(chainMock([]));
+
+    const res = await app.request(`/backup/vault/${VAULT_ID}/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token' },
+      body: JSON.stringify({ snapshotId: 'snap-ext-002' }),
+    });
+
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: 'Vault not found' });
+    expect(queueCommandForExecutionMock).not.toHaveBeenCalled();
+    expect(updateMock).not.toHaveBeenCalled();
+    expect(writeRouteAuditMock).not.toHaveBeenCalled();
+  });
+
+  it('still answers 403, not 409, for a sync of a vault whose device is on a site the caller cannot reach', async () => {
+    queueCommandForExecutionMock.mockResolvedValue({
+      error: TENANT_INACTIVE_COMMAND_REFUSAL_MESSAGE,
+      refusal: 'tenant_inactive',
+    });
+    permissionsState = { allowedSiteIds: [SITE_A] };
+    selectMock
+      .mockReturnValueOnce(chainMock([makeVault()]))
+      .mockReturnValueOnce(chainMock([{ siteId: SITE_B }]));
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const res = await app.request(`/backup/vault/${VAULT_ID}/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token' },
+      body: JSON.stringify({ snapshotId: 'snap-ext-002' }),
+    });
+
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: 'Access to this site denied' });
+    expect(queueCommandForExecutionMock).not.toHaveBeenCalled();
+    expect(updateMock).not.toHaveBeenCalled();
+    expect(writeRouteAuditMock).not.toHaveBeenCalled();
+    errSpy.mockRestore();
+  });
+
   it('denies vault status for a site-restricted caller when the vault device is out-of-site', async () => {
     permissionsState = { allowedSiteIds: [SITE_A] };
     selectMock
@@ -598,6 +675,50 @@ describe('vault routes', () => {
       const body = await res.json();
       expect(body.id).toBe(VAULT_ID);
       expect(body.deviceConfig).toEqual({ status: 'failed', error: 'Device not found' });
+    });
+
+    it("marks the configuration push TENANT_INACTIVE when the device's organization or partner is not active, while keeping the saved vault", async () => {
+      selectMock.mockReturnValueOnce(chainMock([{ siteId: SITE_A }]));
+      insertMock.mockReturnValueOnce(chainMock([makeVault()]));
+      queueCommandForExecutionMock.mockResolvedValueOnce({
+        error: TENANT_INACTIVE_COMMAND_REFUSAL_MESSAGE,
+        refusal: 'tenant_inactive',
+      });
+
+      const res = await app.request('/backup/vault', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token' },
+        body: JSON.stringify({ deviceId: DEVICE_ID, vaultPath: 'D:/Backups/Vault', retentionCount: 7 }),
+      });
+
+      expect(res.status).toBe(201);
+      const body = await res.json();
+      expect(body.id).toBe(VAULT_ID);
+      expect(body.deviceConfig).toEqual({
+        status: 'failed',
+        error: TENANT_INACTIVE_COMMAND_REFUSAL_MESSAGE,
+        code: 'TENANT_INACTIVE',
+      });
+    });
+
+    it.each([
+      ['PATCH', { method: 'PATCH', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token' }, body: JSON.stringify({ retentionCount: 4 }) }],
+      ['DELETE', { method: 'DELETE', headers: { Authorization: 'Bearer token' } }],
+    ])("%s marks the configuration push TENANT_INACTIVE when the device's organization or partner is not active", async (_m, init) => {
+      updateMock.mockReturnValueOnce(chainMock([makeVault()]));
+      queueCommandForExecutionMock.mockResolvedValueOnce({
+        error: TENANT_INACTIVE_COMMAND_REFUSAL_MESSAGE,
+        refusal: 'tenant_inactive',
+      });
+
+      const res = await app.request(`/backup/vault/${VAULT_ID}`, init as RequestInit);
+
+      expect(res.status).toBe(200);
+      expect((await res.json()).deviceConfig).toEqual({
+        status: 'failed',
+        error: TENANT_INACTIVE_COMMAND_REFUSAL_MESSAGE,
+        code: 'TENANT_INACTIVE',
+      });
     });
 
     it('queues vault_configure after updating a vault', async () => {
@@ -702,7 +823,7 @@ describe('vault routes', () => {
 
       expect(res.status).toBe(200);
       expect((await res.json()).snapshotId).toBe('snap-latest');
-      expect(resolveLatestVaultSyncSnapshotIdMock).toHaveBeenCalledWith(DEVICE_ID, ORG_ID);
+      expect(resolveVaultSyncSourceMock).toHaveBeenCalledWith(DEVICE_ID, ORG_ID, undefined);
       expect(pendingChain.set).toHaveBeenCalledWith(expect.objectContaining({
         lastSyncStatus: 'pending',
         lastSyncSnapshotId: 'snap-latest',
@@ -713,7 +834,9 @@ describe('vault routes', () => {
       selectMock
         .mockReturnValueOnce(chainMock([makeVault()]))
         .mockReturnValueOnce(chainMock([{ siteId: SITE_A }]));
-      resolveLatestVaultSyncSnapshotIdMock.mockResolvedValueOnce(null);
+      resolveVaultSyncSourceMock.mockResolvedValueOnce({
+        ok: false, status: 400, error: 'No backup snapshot to sync yet: run a file backup on this device first',
+      });
 
       const res = await app.request(`/backup/vault/${VAULT_ID}/sync`, {
         method: 'POST',
@@ -726,7 +849,7 @@ describe('vault routes', () => {
       expect(queueCommandForExecutionMock).not.toHaveBeenCalled();
     });
 
-    it('does not look up a default when the caller names a snapshot', async () => {
+    it('resolves the named snapshot on this device in this org', async () => {
       selectMock
         .mockReturnValueOnce(chainMock([makeVault()]))
         .mockReturnValueOnce(chainMock([{ siteId: SITE_A }]));
@@ -738,12 +861,112 @@ describe('vault routes', () => {
       });
 
       expect(res.status).toBe(200);
-      expect(resolveLatestVaultSyncSnapshotIdMock).not.toHaveBeenCalled();
+      expect(resolveVaultSyncSourceMock).toHaveBeenCalledWith(DEVICE_ID, ORG_ID, 'snap-chosen');
+    });
+
+    // #11858: Sync now read the helper's default store, not the device's
+    // policy-linked local destination.
+    it('names the destination the snapshot was written to in the command', async () => {
+      selectMock
+        .mockReturnValueOnce(chainMock([makeVault()]))
+        .mockReturnValueOnce(chainMock([{ siteId: SITE_A }]));
+      updateMock.mockReturnValueOnce(chainMock([]));
+      const ref = { configId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', orgId: ORG_ID };
+      resolveVaultSyncSourceMock.mockResolvedValueOnce({
+        ok: true, snapshotId: 'snap-dest', destination: { provider: 'local', providerConfigRef: ref },
+      });
+
+      const res = await app.request(`/backup/vault/${VAULT_ID}/sync`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token' },
+      });
+
+      expect(res.status).toBe(200);
+      expect(queueCommandForExecutionMock).toHaveBeenCalledWith(
+        DEVICE_ID,
+        'VAULT_SYNC',
+        { vaultId: VAULT_ID, vaultPath: 'D:/Backups/Vault', snapshotId: 'snap-dest', provider: 'local', providerConfigRef: ref },
+        expect.objectContaining({ expectedOrgId: ORG_ID }),
+      );
+    });
+
+    it('refuses a sync whose snapshot destination no longer resolves, without marking the vault pending', async () => {
+      selectMock
+        .mockReturnValueOnce(chainMock([makeVault()]))
+        .mockReturnValueOnce(chainMock([{ siteId: SITE_A }]));
+      resolveVaultSyncSourceMock.mockResolvedValueOnce({
+        ok: false, status: 422, error: 'Backup destination configuration not found for this snapshot',
+      });
+
+      const res = await app.request(`/backup/vault/${VAULT_ID}/sync`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token' },
+      });
+
+      expect(res.status).toBe(422);
+      expect((await res.json()).error).toBe('Backup destination configuration not found for this snapshot');
+      expect(updateMock).not.toHaveBeenCalled();
+      expect(queueCommandForExecutionMock).not.toHaveBeenCalled();
     });
   });
 
   // #8385 UI bug 3: the Device column showed a UUID prefix because the list
   // never carried a device name.
+  describe('network share vaults are not supported', () => {
+    it.each([
+      ['an SMB share type', { vaultType: 'smb', vaultPath: 'D:/Backups/Vault' }],
+      ['a UNC path', { vaultType: 'local', vaultPath: '\\\\nas\\vault' }],
+      ['an extended UNC path', { vaultType: 'usb', vaultPath: '\\\\?\\UNC\\nas\\vault' }],
+      ['a forward-slash UNC path', { vaultPath: '//nas/vault' }],
+      ['a GLOBALROOT device path', { vaultType: 'local', vaultPath: '\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\Vault' }],
+      ['a relative path', { vaultType: 'usb', vaultPath: 'Vault' }],
+    ])('refuses to create a vault with %s', async (_label, target) => {
+      selectMock.mockReturnValue(chainMock([{ siteId: SITE_A }]));
+      insertMock.mockReturnValue(chainMock([makeVault(target)]));
+
+      const res = await app.request('/backup/vault', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token' },
+        body: JSON.stringify({ deviceId: DEVICE_ID, retentionCount: 7, ...target }),
+      });
+
+      expect(res.status).toBe(400);
+      expect(JSON.stringify(await res.json())).toMatch(/not supported/);
+      expect(insertMock).not.toHaveBeenCalled();
+      expect(queueCommandForExecutionMock).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['an SMB share type', { vaultType: 'smb' }],
+      ['a UNC path', { vaultPath: '\\\\nas\\vault' }],
+    ])('refuses to update a vault to %s', async (_label, target) => {
+      updateMock.mockReturnValue(chainMock([makeVault(target)]));
+
+      const res = await app.request(`/backup/vault/${VAULT_ID}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token' },
+        body: JSON.stringify(target),
+      });
+
+      expect(res.status).toBe(400);
+      expect(JSON.stringify(await res.json())).toMatch(/not supported/);
+      expect(updateMock).not.toHaveBeenCalled();
+      expect(queueCommandForExecutionMock).not.toHaveBeenCalled();
+    });
+
+    it('still deactivates a saved SMB share vault', async () => {
+      updateMock.mockReturnValueOnce(chainMock([makeVault({ vaultType: 'smb', vaultPath: '\\\\nas\\vault', isActive: false })]));
+
+      const res = await app.request(`/backup/vault/${VAULT_ID}`, {
+        method: 'DELETE',
+        headers: { Authorization: 'Bearer token' },
+      });
+
+      expect(res.status).toBe(200);
+      expect(updateMock).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it('returns each vault device name (display name, else hostname)', async () => {
     selectMock.mockReturnValueOnce(chainMock([
       { ...makeVault(), deviceDisplayName: 'File Server', deviceHostname: 'fs01' },

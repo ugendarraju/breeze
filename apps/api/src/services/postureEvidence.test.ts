@@ -1,4 +1,24 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+
+// #12726: every integration behind these fixtures' agent rows is connected.
+// The disconnected case runs on real Postgres in
+// edrCoverageDisconnectedIntegration.integration.test.ts.
+vi.mock('./securityIntegrationDisconnect', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./securityIntegrationDisconnect')>()),
+  activeIntegrationIds: vi.fn(async (_vendor: string, ids: readonly string[]) => new Set(ids)),
+  activeIntegrationIdsByVendor: vi.fn(async (ids: { sentinelone?: readonly string[]; huntress?: readonly string[] }) => ({
+    sentinelone: new Set(ids.sentinelone ?? []),
+    huntress: new Set(ids.huntress ?? []),
+  })),
+  activeIntegrationIdsOfReadableAgents: vi.fn(async () => ({
+    sentinelone: ['connected-integration'],
+    huntress: ['connected-integration'],
+  })),
+  activeAgentIntegrationIdsForOrg: vi.fn(async () => ({
+    sentinelone: ['connected-integration'],
+    huntress: ['connected-integration'],
+  })),
+}));
 
 vi.mock('../db', () => ({ db: { select: vi.fn() } }));
 vi.mock('./backupConnectionFreshness', () => ({ loadBackupConnectionFreshness: vi.fn() }));
@@ -7,6 +27,7 @@ vi.mock('./securityComplianceReportBackupProviders', () => ({ loadBackupProvider
 vi.mock('./authenticatorPolicy', async (orig) => ({ ...(await orig<typeof import('./authenticatorPolicy')>()), loadPartnerPolicy: vi.fn(async () => null) }));
 
 import { db } from '../db';
+import { c2cConnections, organizations } from '../db/schema';
 import { loadBackupConnectionFreshness } from './backupConnectionFreshness';
 import { loadPostureEvidence, postureEvidencePolicyFromReportConfig, TRUST_PAGE_EVIDENCE_POLICY } from './postureEvidence';
 import { securityCompliancePostureConfigSchema } from './reportConfigSchemas';
@@ -50,13 +71,34 @@ function mockQueries(over: Partial<Record<number, unknown[]>> = {}, opts: { edrS
   m.mockReturnValue(selectChain([]));
 }
 
+/** Position-independent db.select mock: rows are chosen by the table handed to from(), and every table read is recorded. */
+function mockQueriesByTable(rowsFor: (table: unknown) => unknown[]): unknown[] {
+  const tables: unknown[] = [];
+  const m = vi.mocked(db.select); m.mockReset();
+  m.mockImplementation((() => {
+    let rows: unknown[] = [];
+    const p: any = { then: (ok: any, fail: any) => Promise.resolve(rows).then(ok, fail) };
+    for (const k of ['where', 'innerJoin', 'leftJoin', 'orderBy', 'groupBy', 'limit']) p[k] = () => p;
+    p.from = (table: unknown) => { tables.push(table); rows = rowsFor(table); return p; };
+    return p;
+  }) as never);
+  return tables;
+}
+
 describe('loadPostureEvidence', () => {
   beforeEach(() => {
+    // Cloud Backup (c2c_backup) is hidden by default in the feature maturity registry, and the
+    // c2c read (slot 9) runs only while it is previewed. The positional sequence above includes
+    // slot 9, so these cases run with it previewed; the not-previewed cases stub the env back.
+    vi.stubEnv('BREEZE_PREVIEW_FEATURES', 'c2c_backup');
     mockQueries();
     vi.mocked(loadBackupConnectionFreshness).mockResolvedValue(new Map([
       ['connection-1', { isActive: true, lastSyncAt: AS_OF, syncIntervalMinutes: 30 }],
       ['connection-2', { isActive: true, lastSyncAt: AS_OF, syncIntervalMinutes: 30 }],
     ]));
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   it('counts eligible/assessed/passing per control from the same facts the report uses', async () => {
@@ -67,7 +109,8 @@ describe('loadPostureEvidence', () => {
     expect(ev.controls.endpoint_protection).toMatchObject({ eligible: 3, assessed: 2, passing: 1 });
     expect(ev.report.edrUnknown).toBe(1);
     expect(ev.report.anyAvUnknown).toBe(1);
-    expect(ev.report.unprotected).toBe(2);
+    // d3 has no protection evidence → not assessed, not unprotected (#12044).
+    expect(ev.report.unprotected).toBe(1);
     expect(ev.report.reporting).toBe(2);
     expect(ev.controls.disk_encryption).toMatchObject({ eligible: 3, assessed: 2, passing: 1 });
     expect(ev.controls.host_firewall).toMatchObject({ eligible: 3, assessed: 2, passing: 1 });
@@ -166,6 +209,32 @@ describe('loadPostureEvidence', () => {
     expect(ev.report.orgWide?.providerSaasBackups).toEqual([]);
   });
 
+  describe('Cloud Backup in the feature maturity registry', () => {
+    const rowsFor = (table: unknown) =>
+      table === organizations ? [{ id: ORG, name: 'Acme', partnerId: 'p1' }]
+        : table === c2cConnections ? [{ status: 'active', provider: 'm365' }]
+          : [];
+    const saasBackup = { product: 'SaaS backup (m365)', category: 'backup', active: true, lastSyncStatus: null };
+
+    it('hidden by default (not previewed): no c2c_connections read and no SaaS backup entry', async () => {
+      vi.stubEnv('BREEZE_PREVIEW_FEATURES', '');
+      const tables = mockQueriesByTable(rowsFor);
+      const ev = await loadPostureEvidence({ version: 1, kind: 'unrestricted', orgId: ORG }, TRUST_PAGE_EVIDENCE_POLICY, AS_OF);
+      expect(tables).toContain(organizations); // the mock saw the reads
+      expect(tables).not.toContain(c2cConnections);
+      expect(ev.report.productEvidence.filter((p) => p.product.startsWith('SaaS backup ('))).toEqual([]);
+      expect(ev.report.orgWide?.c2c).toBeUndefined();
+    });
+
+    it('previewed: reads c2c_connections and lists the SaaS backup entry', async () => {
+      vi.stubEnv('BREEZE_PREVIEW_FEATURES', 'c2c_backup');
+      const tables = mockQueriesByTable(rowsFor);
+      const ev = await loadPostureEvidence({ version: 1, kind: 'unrestricted', orgId: ORG }, TRUST_PAGE_EVIDENCE_POLICY, AS_OF);
+      expect(tables.filter((t) => t === c2cConnections)).toHaveLength(1);
+      expect(ev.report.productEvidence).toContainEqual(saasBackup);
+    });
+  });
+
   it('the trust-page policy IS the report default configuration', () => {
     expect(TRUST_PAGE_EVIDENCE_POLICY).toEqual(postureEvidencePolicyFromReportConfig(securityCompliancePostureConfigSchema.parse({})));
   });
@@ -189,10 +258,59 @@ describe('loadPostureEvidence', () => {
     expect(ev.controls.edr_coverage).toMatchObject({ eligible: 3, assessed: 2, passing: 0 });
     expect(ev.controls.endpoint_protection).toMatchObject({ eligible: 3, assessed: 2, passing: 1 });
     expect(ev.report.edrUnknown).toBe(1);
-    expect(ev.report.anyAvUnknown).toBe(1);
-    expect(ev.report.unprotected).toBe(2);
+    // The report needs protection evidence, not a check-in alone (#12044):
+    // 'in' and 'out' are both not assessed there, and neither is unprotected.
+    expect(ev.report.anyAvUnknown).toBe(2);
+    expect(ev.report.unprotected).toBe(0);
     // Neither is inside the 24h monitoring window.
     expect(ev.controls.continuous_monitoring).toMatchObject({ eligible: 3, assessed: 3, passing: 1 });
+  });
+
+  describe('report protection figures (#12044)', () => {
+    it('a checked-in device with no protection evidence is not assessed in the report, never unprotected', async () => {
+      // d3 checked in recently but has no status row and no agent: its protection is unknown.
+      mockQueries({ 2: [
+        { id: 'd1', hostname: 'pc-1', osType: 'windows', siteName: 'HQ', lastSeenAt: recent },
+        { id: 'd2', hostname: 'pc-2', osType: 'macos', siteName: 'HQ', lastSeenAt: recent },
+        { id: 'd3', hostname: 'pc-3', osType: 'windows', siteName: 'Remote', lastSeenAt: recent },
+      ] });
+      const ev = await loadPostureEvidence({ version: 1, kind: 'unrestricted', orgId: ORG }, TRUST_PAGE_EVIDENCE_POLICY, AS_OF);
+      expect(ev.devices.find((d) => d.id === 'd3')?.protection).toBe('unknown');
+      expect(ev.report.unprotected).toBe(1); // d2 only (provider "other", RTP off)
+      expect(ev.report.anyAvUnknown).toBe(1);
+      expect(ev.report.avAssessed).toBe(2);
+      expect(ev.report.avProtected).toBe(1);
+      // The shared control the trust page reads is unchanged: d3 stays assessed and failing there.
+      expect(ev.controls.endpoint_protection).toMatchObject({ eligible: 3, assessed: 3, passing: 1 });
+    });
+
+    it('an EDR product the device itself reports counts toward the report EDR figure', async () => {
+      // d1's security status names SentinelOne, but no SentinelOne integration row links it.
+      mockQueries({
+        3: [{ deviceId: 'd1', provider: 'sentinelone', realTimeProtection: true, definitionsDate: recent, encryptionStatus: 'encrypted', firewallEnabled: true, passwordPolicySummary: null, localAdminSummary: null, updatedAt: recent }],
+        5: [],
+      });
+      const ev = await loadPostureEvidence({ version: 1, kind: 'unrestricted', orgId: ORG }, TRUST_PAGE_EVIDENCE_POLICY, AS_OF);
+      expect(ev.report.edrProtected).toBe(1);
+      // The inventory lists the same product, so the two figures now reconcile.
+      expect(ev.report.productEvidence).toEqual(expect.arrayContaining([
+        expect.objectContaining({ product: 'SentinelOne', category: 'edr' }),
+      ]));
+      expect(ev.controls.edr_coverage.passing).toBe(0); // trust-page control unchanged
+    });
+
+    it.each([
+      ['an EDR with real-time protection off', 'sentinelone', false],
+      ['an EDR with an unknown real-time-protection reading', 'crowdstrike', null],
+      ['a non-EDR antivirus', 'windows_defender', true],
+    ] as const)('%s does not count toward the report EDR figure', async (_label, provider, realTimeProtection) => {
+      mockQueries({
+        3: [{ deviceId: 'd1', provider, realTimeProtection, definitionsDate: recent, encryptionStatus: 'encrypted', firewallEnabled: true, passwordPolicySummary: null, localAdminSummary: null, updatedAt: recent }],
+        5: [],
+      });
+      const ev = await loadPostureEvidence({ version: 1, kind: 'unrestricted', orgId: ORG }, TRUST_PAGE_EVIDENCE_POLICY, AS_OF);
+      expect(ev.report.edrProtected).toBe(0);
+    });
   });
 
   it('a stale security_status row is not assessed for encryption/firewall; EDR/AV assessment then rests on the agent row or check-in', async () => {

@@ -2,7 +2,9 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { PERMISSION_GRANTS } from '@breeze/shared';
-import { requiredPermissionsForTool } from './aiGuardrails';
+import { checkGuardrails, requiredPermissionsForTool } from './aiGuardrails';
+import { isMfaGatedToolAction } from './aiToolMfaGate';
+import './aiTools'; // populates the registry checkGuardrails reads tiers from
 import { SERVICES_DIR, blankComments, matchClose } from './__testutils__/aiToolScopeScan';
 
 /**
@@ -81,7 +83,17 @@ export function permissionFromRequireArgs(args: string): string {
   throw new Error(`unrecognised requirePermission(...) form: ${args.trim().slice(0, 120)}`);
 }
 
-/** Every `requirePermission(...)` inside `slice`, in source order. */
+/**
+ * The own-organization read gate (#13578, middleware/orgReadOrOwnOrgRead.ts) is
+ * `organizations:read` for every caller except an organization-scope user
+ * reading its own organization. Read as `organizations:read`: a tool bound to
+ * such a route keeps that grant, so it is never weaker than the route (only
+ * stricter for that one organization-user case).
+ */
+const OWN_ORG_READ_GATE = /\brequireOrgReadOrOwnOrgRead\s*\(/g;
+const OWN_ORG_READ_GATE_SPEC = 'organizations:read';
+
+/** Every `requirePermission(...)` inside `slice`, in source order, then any own-org read gate. */
 function requirePermissionsIn(slice: string): string[] {
   const out: string[] = [];
   const re = /\brequirePermission\s*\(/g;
@@ -91,6 +103,7 @@ function requirePermissionsIn(slice: string): string[] {
     const close = matchClose(slice, open, '(', ')');
     out.push(permissionFromRequireArgs(slice.slice(open + 1, close)));
   }
+  for (const _ of slice.matchAll(OWN_ORG_READ_GATE)) out.push(OWN_ORG_READ_GATE_SPEC);
   return out;
 }
 
@@ -109,6 +122,8 @@ export function permissionAliases(src: string): Map<string, string> {
     const close = matchClose(src, open, '(', ')');
     aliases.set(m[1]!, permissionFromRequireArgs(src.slice(open + 1, close)));
   }
+  const ownOrg = /\b(?:const|let)\s+(\w+)\s*=\s*requireOrgReadOrOwnOrgRead\s*\(/g;
+  while ((m = ownOrg.exec(src)) !== null) aliases.set(m[1]!, OWN_ORG_READ_GATE_SPEC);
   return aliases;
 }
 
@@ -460,10 +475,10 @@ const BINDINGS: readonly Binding[] = [
   },
   { tool: 'manage_software_catalog', action: 'update', routeFile: 'software.ts', method: 'patch', path: '/catalog/:id', toolOnly: { extra: [], reason: 'Refused to site- and device-restricted sessions, and never modifies an existing partner-wide item (W12-D10/D11).' } },
   { tool: 'manage_software_catalog', action: 'archive', routeFile: 'software.ts', method: 'delete', path: '/catalog/:id', toolOnly: { extra: [], reason: 'Refused to site- and device-restricted sessions, and never modifies an existing partner-wide item (W12-D10/D11).' } },
-  { tool: 'manage_software_catalog', action: 'add_version', routeFile: 'software.ts', method: 'post', path: '/catalog/:id/versions', toolOnly: { extra: [], reason: 'No pre/post-install scripts; built-in and integration items refused; Refused to site- and device-restricted sessions, and never modifies an existing partner-wide item (W12-D10/D11).' } },
+  { tool: 'manage_software_catalog', action: 'add_version', routeFile: 'software.ts', method: 'post', path: '/catalog/:id/versions', toolOnly: { extra: ['devices:execute'], reason: 'The route asks devices:execute in its handler (every new version becomes latest, which changes what armed auto-install runs), which the static route reader cannot see; No pre/post-install scripts; built-in and integration items refused; Refused to site- and device-restricted sessions, and never modifies an existing partner-wide item (W12-D10/D11).' } },
   { tool: 'manage_software_catalog', action: 'update_version', routeFile: 'software.ts', method: 'patch', path: '/catalog/:id/versions/:versionId', toolOnly: { extra: [], reason: 'A version carrying a pre/post-install script is refused (REST requires devices:execute there); Refused to site- and device-restricted sessions, and never modifies an existing partner-wide item (W12-D10/D11).' } },
-  { tool: 'manage_software_catalog', action: 'promote_version', routeFile: 'software.ts', method: 'post', path: '/catalog/:id/versions/:versionId/promote', toolOnly: { extra: [], reason: 'Refused to site- and device-restricted sessions, and never modifies an existing partner-wide item (W12-D10/D11).' } },
-  { tool: 'manage_software_catalog', action: 'add_install_method', routeFile: 'softwareInstallMethods.ts', method: 'post', path: '/catalog/:id/install-methods', toolOnly: { extra: [], reason: 'Partner-wide parents need canManagePartnerWidePolicies and are refused anyway (W12-D10); REST does not gate them (quorum QW2).' } },
+  { tool: 'manage_software_catalog', action: 'promote_version', routeFile: 'software.ts', method: 'post', path: '/catalog/:id/versions/:versionId/promote', toolOnly: { extra: ['devices:execute'], reason: 'The route asks devices:execute in its handler (a promote changes what armed auto-install runs), which the static route reader cannot see; Refused to site- and device-restricted sessions, and never modifies an existing partner-wide item (W12-D10/D11).' } },
+  { tool: 'manage_software_catalog', action: 'add_install_method', routeFile: 'softwareInstallMethods.ts', method: 'post', path: '/catalog/:id/install-methods', toolOnly: { extra: [], reason: 'Refused to site- and device-restricted sessions, and never modifies an existing partner-wide item (W12-D10/D11); the route applies the package routes\' ownership check (authorizeCatalogItemWrite, canManagePartnerWidePolicies for partner-wide parents).' } },
   { tool: 'manage_software_catalog', action: 'update_install_method', routeFile: 'softwareInstallMethods.ts', method: 'patch', path: '/catalog/:id/install-methods/:methodId', toolOnly: { extra: [], reason: 'Built-in and integration items refused (REST checks only on POST); Refused to site- and device-restricted sessions, and never modifies an existing partner-wide item (W12-D10/D11).' } },
   { tool: 'manage_software_catalog', action: 'delete_install_method', routeFile: 'softwareInstallMethods.ts', method: 'delete', path: '/catalog/:id/install-methods/:methodId', toolOnly: { extra: [], reason: 'Refused to site- and device-restricted sessions, and never modifies an existing partner-wide item (W12-D10/D11).' } },
   { tool: 'manage_software_catalog', action: 'import_package', routeFile: 'softwareInstallMethods.ts', method: 'post', path: '/catalog/import-package', toolOnly: { extra: [], reason: 'Refused to site- and device-restricted sessions.' } },
@@ -560,7 +575,7 @@ const BINDINGS: readonly Binding[] = [
   { tool: 'manage_billing_settings', action: 'get_org', routeFile: 'orgs.ts', method: 'get', path: '/organizations/:id', toolOnly: { extra: [], reason: 'An explicit billing-settings projection of the same org row; refused to device-bound sessions.' } },
   { tool: 'manage_billing_settings', action: 'currency_impact', routeFile: 'invoices/settings.ts', method: 'get', path: '/orgs/:orgId/billing-settings/currency-impact' },
   { tool: 'manage_billing_settings', action: 'update_partner', routeFile: 'invoices/settings.ts', method: 'patch', path: '/partner/billing-settings', toolOnly: { extra: [], reason: 'Never carries the agreement-reminder keys (W14-D4), so the conditional agreements:send gate never applies.' } },
-  { tool: 'manage_billing_settings', action: 'update_org', routeFile: 'invoices/settings.ts', method: 'patch', path: '/orgs/:orgId/billing-settings', toolOnly: { extra: [], reason: 'Never carries billingProfileId or a currency change (W14-D4); refused to device-bound sessions.' } },
+  { tool: 'manage_billing_settings', action: 'update_org', routeFile: 'invoices/settings.ts', method: 'patch', path: '/orgs/:orgId/billing-settings', toolOnly: { extra: [], reason: 'Never carries billingProfileId or a currency change (W14-D4); refused to device-bound sessions. The route\'s conditional billing:manage gate on a contact field is mirrored by inputConditionalExtraPermissions and pinned in aiGuardrails.test.ts.' } },
   { tool: 'manage_contract_templates', action: 'list', routeFile: 'contracts/templates.ts', method: 'get', path: '/', parents: ['contracts/index.ts'], toolOnly: { extra: [], reason: 'No version body; refused to device-bound sessions (W14-D6/D8).' } },
   { tool: 'manage_contract_templates', action: 'get', routeFile: 'contracts/templates.ts', method: 'get', path: '/:id', parents: ['contracts/index.ts'], toolOnly: { extra: [], reason: 'Versions without body or bytes (W14-D6).' } },
   { tool: 'manage_contract_templates', action: 'get_version', routeFile: 'contracts/templates.ts', method: 'get', path: '/:id/versions/:versionId', parents: ['contracts/index.ts'], toolOnly: { extra: [], reason: 'Body clipped; never the uploaded bytes (W14-D6).' } },
@@ -632,7 +647,7 @@ const BINDINGS: readonly Binding[] = [
   // §2.5 — the vault cluster: reads are organizations:read, configure WRITES.
   { tool: 'query_vaults', routeFile: 'backup/vault.ts', method: 'get', path: '/' },
   { tool: 'get_vault_status', routeFile: 'backup/vault.ts', method: 'get', path: '/:id/status' },
-  { tool: 'configure_vault', routeFile: 'backup/vault.ts', method: 'post', path: '/' },
+  { tool: 'configure_vault', action: 'create', routeFile: 'backup/vault.ts', method: 'post', path: '/' },
 
   // Restore tools and DR plan management/execution.
   { tool: 'restore_snapshot', routeFile: 'backup/restore.ts', method: 'post', path: '/restore' },
@@ -758,6 +773,13 @@ const BINDINGS: readonly Binding[] = [
 
   { tool: 'manage_automations', action: 'run', routeFile: 'automations.ts', method: 'post', path: '/:id/run' },
 
+  // Flows completion W01b (#12435, Decisions P8 and P20): the flow authoring
+  // tools bind to their REST twins. flows.ts gates the whole router on
+  // automations:read, so POST / and PUT /:id require read AND write.
+  { tool: 'draft_flow', routeFile: 'flows.ts', method: 'post', path: '/' },
+  { tool: 'draft_flow', routeFile: 'flows.ts', method: 'put', path: '/:id' },
+  { tool: 'validate_flow', routeFile: 'flows.ts', method: 'post', path: '/validate' },
+
   { tool: 'manage_configuration_policy', action: 'create', routeFile: 'configurationPolicies/crud.ts', method: 'post', path: '/' },
 
   { tool: 'manage_update_rings', action: 'list', routeFile: 'updateRings.ts', method: 'get', path: '/' },
@@ -866,8 +888,6 @@ const BINDINGS: readonly Binding[] = [
   { tool: 'manage_billing_catalog', action: 'set_org_price', routeFile: 'catalog/pricing.ts', method: 'put', path: '/:id/pricing/:orgId' },
   { tool: 'manage_billing_catalog', action: 'remove_org_price', routeFile: 'catalog/pricing.ts', method: 'delete', path: '/:id/pricing/:orgId' },
   { tool: 'manage_billing_catalog', action: 'set_bundle_components', routeFile: 'catalog/bundles.ts', method: 'put', path: '/:id/components' },
-  { tool: 'manage_saved_filters', action: 'create', routeFile: 'filters.ts', method: 'post', path: '/' },
-  { tool: 'manage_saved_filters', action: 'delete', routeFile: 'filters.ts', method: 'delete', path: '/:id' },
   { tool: 'manage_tags', action: 'add', routeFile: 'devices/core.ts', method: 'patch', path: '/:id' },
   { tool: 'manage_tags', action: 'remove', routeFile: 'devices/core.ts', method: 'patch', path: '/:id' },
   { tool: 'manage_notification_channels', action: 'create', routeFile: 'alerts/channels.ts', method: 'post', path: '/channels' },
@@ -899,7 +919,10 @@ const BINDINGS: readonly Binding[] = [
   { tool: 'get_user_risk_detail', routeFile: 'userRisk.ts', method: 'get', path: '/users/:userId' },
   { tool: 'get_incident_timeline', routeFile: 'incidents.ts', method: 'get', path: '/:id' },
   { tool: 'generate_incident_report', routeFile: 'incidents.ts', method: 'get', path: '/:id/report' },
-  { tool: 'query_analytics', action: 'capacity_predictions', routeFile: 'analytics.ts', method: 'get', path: '/capacity' },
+  // cpu and memory keep the fleet fit behind /capacity; the disk answer (and an absent metricType)
+  // reads the stored forecasts behind /storage-runway (#13096).
+  { tool: 'query_analytics', action: 'capacity_predictions', input: { metricType: 'cpu' }, routeFile: 'analytics.ts', method: 'get', path: '/capacity' },
+  { tool: 'query_analytics', action: 'capacity_predictions', input: { metricType: 'disk' }, routeFile: 'analyticsStorageRunway.ts', method: 'get', path: '/storage-runway' },
   { tool: 'get_executive_summary', routeFile: 'analytics.ts', method: 'get', path: '/executive-summary' },
   { tool: 'list_monitors', routeFile: 'monitorDefinitions.ts', method: 'get', path: '/' },
   { tool: 'get_monitor', routeFile: 'monitorDefinitions.ts', method: 'get', path: '/:id' },
@@ -1165,6 +1188,175 @@ describe('contract: every remapped AI tool requires what its HTTP route requires
   });
 });
 
+// ------------------------------------------------- MFA parity (derived guard)
+//
+// The same BINDINGS, read a second way. An AI tool action that auto-executes
+// (effective Tier 1 or 2, so no approval step anywhere) and whose bound route
+// carries `requireMfa()` lets an API key or OAuth client do through MCP what
+// the route refuses without MFA. The only gate for such an action is the
+// handler-side `mfaGatedToolError`, enabled by enrolling it in
+// `MFA_GATED_TOOL_ACTIONS` (aiToolMfaGate.ts).
+//
+// This guard derives that set from the table above instead of from a
+// hand-written list: every binding whose route (own chain, a same-file
+// `requireMfa()` alias, or a router-level `.use('*', …)` in the file or a
+// declared parent) requires MFA and whose `checkGuardrails` tier is 1 or 2
+// must be enrolled, or be listed in MFA_GATE_REVIEWED_EXCEPTIONS with a reason.
+//
+// What it catches: a new or re-tiered binding, or a route that gains
+// `requireMfa()`. What it does NOT catch: a tool action with no BINDINGS row
+// (the table covers the remapped tools, not every tool), and route MFA applied
+// in any other shape (a path-scoped `.use('/x/*', requireMfa())`, a gate
+// called inside the handler). aiToolMfaGate.routeParity.contract.test.ts pins
+// hand-written rows outside this table.
+//
+// Tier 3 actions are out of scope on purpose: they rely on the approval gate
+// (in web chat both the chat route and the approve route require MFA).
+
+/** True when a middleware slice applies `requireMfa()` directly or by a same-file alias. */
+function sliceRequiresMfa(slice: string, mfaAliases: readonly string[]): boolean {
+  if (/\brequireMfa\s*\(\s*\)/.test(slice)) return true;
+  return mfaAliases.some((name) => new RegExp(`\\b${name}\\b`).test(slice));
+}
+
+/**
+ * Same-file aliases that carry `requireMfa()`: `const requireXMfa = requireMfa();`
+ * and array aliases spread into a chain, `const requireWrite = [requirePermission(…), requireMfa()] as const;`
+ * (routes/flows.ts). One statement, at any depth in the file.
+ */
+export function mfaAliases(src: string): string[] {
+  return [...src.matchAll(/\b(?:const|let)\s+(\w+)\s*=\s*[^;]*?\brequireMfa\s*\(\s*\)[^;]*;/g)].map((m) => m[1]!);
+}
+
+/** Whether a `<router>.use('*', …)` in the file applies `requireMfa()`. */
+export function routerLevelRequiresMfa(rawSrc: string): boolean {
+  const src = blankComments(rawSrc);
+  const aliases = mfaAliases(src);
+  const re = /\.use\s*\(/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(src)) !== null) {
+    const open = src.indexOf('(', m.index);
+    const close = matchClose(src, open, '(', ')');
+    const inner = src.slice(open + 1, close);
+    if (leadingStringLiteral(inner, 0) !== '*') continue;
+    if (sliceRequiresMfa(inner, aliases)) return true;
+  }
+  return false;
+}
+
+/** Whether ONE route registration's own middleware chain applies `requireMfa()`. Null when not found. */
+export function routeRegistrationRequiresMfa(rawSrc: string, method: Method, path: string): boolean | null {
+  const src = blankComments(rawSrc);
+  const aliases = mfaAliases(src);
+  const found: boolean[] = [];
+  const re = new RegExp(`\\.${method}\\s*\\(`, 'g');
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(src)) !== null) {
+    const open = src.indexOf('(', m.index);
+    const close = matchClose(src, open, '(', ')');
+    const inner = src.slice(open + 1, close);
+    if (leadingStringLiteral(inner, 0) !== path) continue;
+    found.push(sliceRequiresMfa(middlewareSlice(inner), aliases));
+  }
+  if (found.length === 0) return null;
+  if (found.length > 1) {
+    throw new Error(`${method.toUpperCase()} ${path} is registered ${found.length} times — ambiguous`);
+  }
+  return found[0]!;
+}
+
+function routeRequiresMfaFor(binding: Binding): boolean {
+  const read = (rel: string) => readFileSync(join(ROUTES_DIR, rel), 'utf8');
+  const own = routeRegistrationRequiresMfa(read(binding.routeFile), binding.method, binding.path);
+  if (own === null) {
+    throw new Error(`${binding.method.toUpperCase()} ${binding.path} not found in routes/${binding.routeFile}`);
+  }
+  return own
+    || routerLevelRequiresMfa(read(binding.routeFile))
+    || (binding.parents ?? []).some((p) => routerLevelRequiresMfa(read(p)));
+}
+
+function effectiveTierFor(binding: Binding): number {
+  return checkGuardrails(
+    binding.tool,
+    { ...(binding.input ?? {}), ...(binding.action ? { action: binding.action } : {}) },
+  ).tier;
+}
+
+/**
+ * Reviewed exceptions: auto-executing tool actions whose bound route requires
+ * MFA but which are deliberately NOT enrolled. Every entry needs a reason a
+ * reviewer can check, and an entry that no longer matches (enrolled since,
+ * re-tiered, or the route lost its gate) fails the suite so the list cannot
+ * rot. Keyed `tool` or `tool.action`, with ` {input}` when the binding has one.
+ */
+const HANDLER_LOCAL_MFA = 'Gated in the handler by mfaDenied() (aiToolsNetworkMonitoringShared.ts), a stricter twin of the shared gate that refuses agent principals too; not in MFA_GATED_TOOL_ACTIONS.';
+const LIVE_READ_OWNER_DECISION = 'OWNER DECISION, reported not fixed: live device read whose route requires MFA on GET; reachable over MCP for an API key without MFA. Gating it would remove a read MCP users rely on.';
+const ROUTER_MFA_READ_OWNER_DECISION = 'OWNER DECISION, reported not fixed: read of support-session records behind routes/remote, whose router requires MFA on every method; reachable over MCP for an API key without MFA.';
+const MFA_GATE_REVIEWED_EXCEPTIONS: ReadonlyArray<{ key: string; reason: string }> = [
+  // Already MFA-gated, by a handler-local check rather than the shared table.
+  { key: 'manage_snmp_templates.create', reason: HANDLER_LOCAL_MFA },
+  { key: 'manage_snmp_templates.update', reason: HANDLER_LOCAL_MFA },
+  { key: 'manage_snmp_templates.delete', reason: HANDLER_LOCAL_MFA },
+  { key: 'probe_network_asset', reason: HANDLER_LOCAL_MFA },
+  { key: 'manage_known_guests.add', reason: HANDLER_LOCAL_MFA },
+  { key: 'manage_known_guests.delete', reason: HANDLER_LOCAL_MFA },
+  { key: 'trigger_unifi_sync', reason: HANDLER_LOCAL_MFA },
+  // Live device reads and remote/support-session reads behind routers that require MFA on every
+  // method (routes/systemTools, routes/remote). Not gated; left to the owner.
+  { key: 'registry_operations.read_key', reason: LIVE_READ_OWNER_DECISION },
+  { key: 'registry_operations.get_value', reason: LIVE_READ_OWNER_DECISION },
+  { key: 'manage_processes.list', reason: LIVE_READ_OWNER_DECISION },
+  { key: 'manage_scheduled_tasks.list', reason: LIVE_READ_OWNER_DECISION },
+  { key: 'manage_services.list', reason: LIVE_READ_OWNER_DECISION },
+  { key: 'file_operations.list', reason: LIVE_READ_OWNER_DECISION },
+  { key: 'system_cleanup.list', reason: LIVE_READ_OWNER_DECISION },
+  { key: 'analyze_disk_usage {"refresh":true}', reason: LIVE_READ_OWNER_DECISION },
+  { key: 'analyze_boot_performance {"triggerCollection":true}', reason: LIVE_READ_OWNER_DECISION },
+  { key: 'manage_support_sessions.list', reason: ROUTER_MFA_READ_OWNER_DECISION },
+  { key: 'manage_support_sessions.get', reason: ROUTER_MFA_READ_OWNER_DECISION },
+  { key: 'list_remote_sessions', reason: LIVE_READ_OWNER_DECISION },
+  // Writes left to the owner.
+  {
+    key: 'create_incident',
+    reason: 'OWNER DECISION: step 1 of the documented breeze-incident-kickoff MCP prompt (mcpGuidance.ts), which has no MFA-capable alternative over MCP; enrolling it would also drop the tool from tools/list.',
+  },
+  {
+    key: 'manage_notification_channels.test',
+    reason: 'OWNER DECISION: Tier 2 write (sends a test notification) whose route requires MFA; surfaced when this guard landed and not reviewed for enrolment yet.',
+  },
+];
+
+describe('contract: an auto-executing tool action whose bound route requires MFA is MFA-gated', () => {
+  const mfaBindings = BINDINGS.filter(routeRequiresMfaFor);
+
+  it('the MFA reader finds requireMfa() on the bound routes (not vacuously empty)', () => {
+    expect(mfaBindings.length).toBeGreaterThan(20);
+  });
+
+  const unenrolledAutoExecuting = () => mfaBindings
+    .filter((b) => effectiveTierFor(b) <= 2)
+    .filter((b) => !isMfaGatedToolAction(b.tool, b.action))
+    .map(label);
+
+  it('every Tier 1/2 action bound to a requireMfa() route is enrolled or a reviewed exception', () => {
+    const excepted = new Set(MFA_GATE_REVIEWED_EXCEPTIONS.map((e) => e.key));
+    // A failure names a tool action that runs over MCP for an API key with no
+    // approval and no MFA while its HTTP twin demands MFA. Enrol it in
+    // MFA_GATED_TOOL_ACTIONS (and call mfaGatedToolError from its handler), or
+    // add a reviewed exception with the reason it must stay reachable.
+    expect(unenrolledAutoExecuting().filter((key) => !excepted.has(key))).toEqual([]);
+  });
+
+  it('every reviewed exception still matches a live unenrolled binding and carries a real reason', () => {
+    const live = new Set(unenrolledAutoExecuting());
+    for (const entry of MFA_GATE_REVIEWED_EXCEPTIONS) {
+      expect(entry.reason.length, `${entry.key} needs a real reason`).toBeGreaterThan(40);
+      expect(live.has(entry.key), `${entry.key} no longer needs an exception — delete it`).toBe(true);
+    }
+  });
+});
+
 // --------------------------------------------------------- extractor fixtures
 //
 // String fixtures, not live routes: the extractor is the only thing standing
@@ -1278,5 +1470,63 @@ describe('extractor: route-registration permission parsing', () => {
       ['requireFixtureRead', 'devices:read'],
       ['requireFixtureWrite', 'devices:write'],
     ]);
+  });
+
+  // #13578 — the own-organization read gate is organizations:read for every
+  // caller except an organization user reading its own org. A tool bound to
+  // such a route keeps organizations:read (never weaker than the route).
+  it('reads the own-organization read gate as organizations:read, inline or aliased', () => {
+    const src = `
+      const requireOwnRead = requireOrgReadOrOwnOrgRead({ orgIdFrom: { param: 'id' } });
+      r.get('/inline', requireOrgReadOrOwnOrgRead(BACKUP_OWN_ORG_READ), async (c) => c.json({}));
+      r.get('/aliased', requireScope('organization'), requireOwnRead, async (c) => c.json({}));
+      r.get('/both', requireOrgReadOrOwnOrgRead(), requirePermission('devices', 'read'), async (c) => c.json({}));
+    `;
+    expect(routeRegistrationPermissions(src, 'get', '/inline')).toEqual(['organizations:read']);
+    expect(routeRegistrationPermissions(src, 'get', '/aliased')).toEqual(['organizations:read']);
+    expect(routeRegistrationPermissions(src, 'get', '/both')).toEqual(['devices:read', 'organizations:read']);
+  });
+});
+
+describe('extractor: route-registration MFA parsing', () => {
+  const MFA_FIXTURE = `
+export const mfaRoutes = new Hono();
+const requireWriteMfa = requireMfa();
+mfaRoutes.post('/inline', requireScope('organization'), requireMfa(), async (c) => c.json({}));
+mfaRoutes.post('/alias', requireWriteMfa, async (c) => c.json({}));
+mfaRoutes.post('/none', requireScope('organization'), async (c) => {
+  // requireMfa() named only in a comment
+  return c.json({ note: 'requireMfa()' });
+});
+`;
+
+  it('reads an inline requireMfa() and a same-file alias', () => {
+    expect(routeRegistrationRequiresMfa(MFA_FIXTURE, 'post', '/inline')).toBe(true);
+    expect(routeRegistrationRequiresMfa(MFA_FIXTURE, 'post', '/alias')).toBe(true);
+  });
+
+  it('reads an array alias spread into the chain (routes/flows.ts shape)', () => {
+    const src = `
+const requireWrite = [requirePermission('automations', 'write'), requireMfa()] as const;
+const requireRead = [requirePermission('automations', 'read')] as const;
+r.post('/w', ...requireWrite, async (c) => c.json({}));
+r.get('/r', ...requireRead, async (c) => c.json({}));
+`;
+    expect(routeRegistrationRequiresMfa(src, 'post', '/w')).toBe(true);
+    expect(routeRegistrationRequiresMfa(src, 'get', '/r')).toBe(false);
+  });
+
+  it('ignores requireMfa() named in the handler body or a comment', () => {
+    expect(routeRegistrationRequiresMfa(MFA_FIXTURE, 'post', '/none')).toBe(false);
+  });
+
+  it('returns null for an unregistered path', () => {
+    expect(routeRegistrationRequiresMfa(MFA_FIXTURE, 'post', '/missing')).toBeNull();
+  });
+
+  it("picks up a router-level use('*') requireMfa() and nothing narrower", () => {
+    expect(routerLevelRequiresMfa(`r.use('*', authMiddleware, requireMfa());`)).toBe(true);
+    expect(routerLevelRequiresMfa(`r.use('/x/*', requireMfa());`)).toBe(false);
+    expect(routerLevelRequiresMfa(`r.use('*', authMiddleware);`)).toBe(false);
   });
 });

@@ -1,5 +1,6 @@
-import type { PermissionGrant } from '@breeze/shared';
+import type { FeatureKey, PermissionGrant } from '@breeze/shared';
 import { hasPermission } from './permissions';
+import { isFeatureHiddenForViewer } from './featureMaturity';
 import type { Permission } from '../stores/auth';
 
 /**
@@ -46,6 +47,11 @@ export interface NavGate {
    * `loadedExtensions` unset, so these entries stay hidden there.
    */
   requiresExtension?: string;
+  /**
+   * Feature maturity registry key. A hidden key hides the entry unless the
+   * server previews it; a beta key never hides, it only adds the Beta tag.
+   */
+  feature?: FeatureKey;
 }
 
 export interface NavGateContext {
@@ -67,9 +73,25 @@ export interface NavGateContext {
   canManagePartnerWide?: boolean;
   /** Extension names with loaded navigation; only consulted for `requiresExtension` entries; unknown ⇒ hidden. */
   loadedExtensions?: readonly string[];
+  /** `previewFeatures` from /config (featuresStore). Absent counts as [], so every hidden feature stays hidden. */
+  previewFeatures?: readonly string[];
+}
+
+/**
+ * Where a nav entry links. An entry with `hrefWhenFlows` (the one Automations
+ * entry, #12437) points there only while the server's Flows flag is known to be
+ * on; unknown or off falls back to `href`, so nothing links a page that would
+ * answer 404.
+ */
+export function navItemHref(
+  item: { href: string; hrefWhenFlows?: string },
+  flowsEnabled: boolean | undefined,
+): string {
+  return item.hrefWhenFlows && flowsEnabled === true ? item.hrefWhenFlows : item.href;
 }
 
 export function isNavGateVisible(gate: NavGate, ctx: NavGateContext): boolean {
+  if (gate.feature && isFeatureHiddenForViewer(gate.feature, ctx.previewFeatures)) return false;
   if (gate.requiresAutopay && ctx.autopayEnabled !== true) return false;
   if (gate.requiresModule === 'service_management' && ctx.serviceManagementMode !== 'native') return false;
   if (gate.requiresAiForOffice && !ctx.aiForOfficeEnabled) return false;

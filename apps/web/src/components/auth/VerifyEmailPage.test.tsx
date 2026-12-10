@@ -52,6 +52,31 @@ describe('VerifyEmailPage (#6539 — confirm-step gate)', () => {
     });
   });
 
+  // The same answer covers a wrong password and an account that is locked out
+  // after failed sign-ins (the API does not tell them apart, like sign-in).
+  it('says the password was not accepted and to wait after repeated failures', async () => {
+    authMocks.apiVerifyEmail
+      .mockResolvedValueOnce({ success: false, status: 'password_required' })
+      .mockResolvedValueOnce({ success: false, status: 'password_required' });
+    render(<VerifyEmailPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm my email' }));
+    expect(screen.queryByRole('alert')).toBeNull();
+    fireEvent.change(await screen.findByLabelText(/Signup password/), { target: { value: 'not-it' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm my email' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'That password was not accepted. Check it and try again. After several failed attempts, wait a few minutes before trying again.',
+    );
+  });
+
+  it('asks for the signup password before completing a pending account', async () => {
+    authMocks.apiVerifyEmail.mockResolvedValueOnce({ success: false, status: 'password_required' });
+    render(<VerifyEmailPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm my email' }));
+    fireEvent.change(await screen.findByLabelText(/Signup password/), { target: { value: 'signup-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm my email' }));
+    await waitFor(() => expect(authMocks.apiVerifyEmail).toHaveBeenLastCalledWith('verify-token', 'signup-password'));
+  });
+
   it('does not double-consume the token on a double click', async () => {
     render(<VerifyEmailPage />);
     const button = await screen.findByRole('button', { name: 'Confirm my email' });
@@ -87,6 +112,26 @@ describe('VerifyEmailPage (#6539 — confirm-step gate)', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Confirm my email' }));
     await waitFor(() => expect(authMocks.login).toHaveBeenCalledWith({ id: 'new-user' }, { accessToken: 'new-token' }));
     expect(navigateTo).toHaveBeenCalledWith('/billing/plans');
+  });
+
+  it('a refused link says it has expired and offers signing up again as well as signing in', async () => {
+    authMocks.apiVerifyEmail.mockResolvedValueOnce({ success: false, status: 'invalid' });
+    render(<VerifyEmailPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm my email' }));
+
+    expect(await screen.findByRole('heading', { name: 'This link has expired' })).toBeTruthy();
+    expect(screen.getByText(/start your sign-up again/i)).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Start sign-up again' }).getAttribute('href')).toBe('/register-partner');
+    expect(screen.getByRole('link', { name: 'Sign in to request a new link' }).getAttribute('href')).toBe('/login');
+  });
+
+  it('a network failure offers no sign-up link', async () => {
+    authMocks.apiVerifyEmail.mockResolvedValueOnce({ success: false, error: 'Network error' });
+    render(<VerifyEmailPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm my email' }));
+
+    expect(await screen.findByText('We couldn’t reach Breeze')).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'Start sign-up again' })).toBeNull();
   });
 
   it('shows the no-token state and never calls the API when the URL has no token', async () => {

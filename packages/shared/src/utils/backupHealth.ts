@@ -106,18 +106,23 @@ export function mapBackupJobStatus(
  * exactly how two surfaces come to disagree about how many of a customer's
  * devices are failing.
  *
- * Order is render order. `other` is the sixth bucket and exists to make the
+ * `overdue` (#12025) holds `completed` rows whose newest success is past the
+ * 48-hour "recent" line. It is the one bucket chosen by row, not by status;
+ * see `bucketForBackupRow`. Like `other`, UIs render it only when non-zero.
+ *
+ * Order is render order. `other` is the last bucket and exists to make the
  * mapping TOTAL over `EXTERNAL_BACKUP_STATUSES` — a status belonging to no
  * bucket would silently vanish from a chart whose percentages still summed to
  * 100%. It collects `not_started` (the vendor knows the device but no run has
  * been scheduled), `unknown` (a vendor code we do not map) and `paused` (an
  * operator parked the device on purpose), and UIs render
- * it only when its count is non-zero, which keeps the familiar five-bar layout
- * in the normal case.
+ * it only when its count is non-zero. With `overdue` following the same rule,
+ * a fleet with neither shows the familiar five-bar layout.
  */
 export const BACKUP_STATUS_BUCKET_IDS = [
   'no_backups',
   'completed',
+  'overdue',
   'completed_with_errors',
   'in_progress',
   'unsuccessful',
@@ -126,10 +131,15 @@ export const BACKUP_STATUS_BUCKET_IDS = [
 
 export type BackupStatusBucketId = (typeof BACKUP_STATUS_BUCKET_IDS)[number];
 
-/** Every `ExternalBackupStatus` lands in exactly one bucket; asserted in `backupHealth.test.ts`. */
+/**
+ * Every `ExternalBackupStatus` lands in exactly one bucket; asserted in
+ * `backupHealth.test.ts`. `overdue` has no static members: no status means
+ * overdue on its own. A row lands there through {@link bucketForBackupRow}.
+ */
 export const BACKUP_STATUS_BUCKET_MEMBERS: Record<BackupStatusBucketId, readonly ExternalBackupStatus[]> = {
   no_backups: ['no_backups'],
   completed: ['completed'],
+  overdue: [],
   completed_with_errors: ['completed_with_errors'],
   in_progress: ['in_progress'],
   unsuccessful: ['failed', 'over_quota', 'no_selection', 'interrupted'],
@@ -153,6 +163,34 @@ const BUCKET_BY_STATUS: ReadonlyMap<ExternalBackupStatus, BackupStatusBucketId> 
  */
 export function bucketForBackupStatus(status: ExternalBackupStatus): BackupStatusBucketId {
   return BUCKET_BY_STATUS.get(status) ?? 'other';
+}
+
+/**
+ * "The last session completed, but that was too long ago" (#12025).
+ *
+ * `completed` is the status of the device's LAST session, whenever it ran. A
+ * device whose last session completed eight months ago is still `completed`,
+ * so on its own the status reads as fine. Its newest success is past the
+ * critical threshold (`over_48h`, the same 48 hours the overview calls
+ * "recent"), or there is none, so it is overdue.
+ *
+ * Only `completed` can be overdue. Every other status already sits in a bucket
+ * that says it needs a look. `completed_with_errors` is left out on purpose:
+ * vendors disagree on whether such a session advances `lastSuccessAt`, so its
+ * recency is not a safe signal that no backup ran.
+ */
+export function isOverdueBackup(row: { status: ExternalBackupStatus; recency: BackupRecency }): boolean {
+  return row.status === 'completed' && (row.recency === 'over_48h' || row.recency === 'never');
+}
+
+/**
+ * The Status bucket one ROW renders in. This is {@link bucketForBackupStatus},
+ * plus the one bucket that needs recency: an overdue `completed` row goes to
+ * `overdue`, so the Status card stops counting a months-stale device as
+ * "Completed".
+ */
+export function bucketForBackupRow(row: { status: ExternalBackupStatus; recency: BackupRecency }): BackupStatusBucketId {
+  return isOverdueBackup(row) ? 'overdue' : bucketForBackupStatus(row.status);
 }
 
 /** Statuses whose verdict is fixed by the status alone. */
@@ -212,6 +250,24 @@ function recencyOf(lastSuccessAt: Date | string | null, now: Date): BackupRecenc
  * however fresh its last restore point. `recency` is still computed so the
  * surfaces can show how old that point is.
  *
+ * A FIRST backup that is still running (#13546) is `warning`, not `critical`,
+ * when the caller sets `runIsSupervised`: the row is `in_progress`, reports no
+ * faults, and the device has never had a success. A first backup of a large
+ * selection can run for days, and nothing has failed. It stays NOT `covered`:
+ * there is no restore point yet, so coverage, SLA and RPO read it exactly as
+ * before. `isFirstBackupInProgress` lets a surface say why it is a warning.
+ *
+ * `runIsSupervised` is the caller's evidence that "nothing has failed" is
+ * true. It means the run has actually started and Breeze itself will fail it
+ * if it stops making progress, which holds for a first-party `running` job (the
+ * stale-backup reaper fails one whose agent goes quiet or stops transferring).
+ * It does NOT hold for a queued first-party job: a `pending` catch-up waits for
+ * an offline device until the next scheduled run (at most 20 hours), and the
+ * next run queues another, so an offline device's newest job can stay pending
+ * indefinitely. Nor does it hold for a vendor-reported `in_progress`, which
+ * nothing in Breeze bounds. Without the flag such a row
+ * keeps the recency verdict, so a never-succeeded one stays `critical`.
+ *
  * The 24h/48h thresholds are constants in phase 1; per-connection overrides are
  * an explicit phase-2 item.
  */
@@ -219,6 +275,8 @@ export function deriveBackupHealth(input: {
   status: ExternalBackupStatus;
   lastSuccessAt: Date | string | null;
   errorsCount: number;
+  /** The `in_progress` run has started and Breeze fails it if it stalls. See above. */
+  runIsSupervised?: boolean;
   now?: Date;
 }): { health: BackupHealth; recency: BackupRecency; covered: boolean } {
   const now = input.now ?? new Date();
@@ -236,6 +294,9 @@ export function deriveBackupHealth(input: {
     health = 'unknown';
   } else if (input.status === 'in_progress' && input.errorsCount > 0) {
     health = 'warning';
+  } else if (input.status === 'in_progress' && recency === 'never' && input.runIsSupervised === true) {
+    // #13546: a supervised first backup still running. Not covered (see above).
+    health = 'warning';
   } else if (RECENCY_DRIVEN_STATUSES.has(input.status)) {
     health =
       recency === 'under_24h' ? 'healthy'
@@ -249,6 +310,26 @@ export function deriveBackupHealth(input: {
   }
 
   return { health, recency, covered };
+}
+
+/**
+ * True for exactly the row the first-backup rule in `deriveBackupHealth`
+ * graded `warning` (#13546), so a surface can say "First backup in progress"
+ * instead of a bare warning. Derived from the served row fields rather than a
+ * new API field: an unsupervised row with the same status is `critical` and
+ * fails the `health` check, and a faulted run fails `errorsCount`, whose
+ * warning is about the faults.
+ */
+export function isFirstBackupInProgress(row: {
+  status: ExternalBackupStatus;
+  recency: BackupRecency;
+  health: BackupHealth;
+  errorsCount: number;
+}): boolean {
+  return row.status === 'in_progress'
+    && row.recency === 'never'
+    && row.errorsCount === 0
+    && row.health === 'warning';
 }
 
 /** Re-exported so consumers can iterate the enum without a second import. */

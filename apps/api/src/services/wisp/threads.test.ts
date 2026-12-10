@@ -141,6 +141,7 @@ const THREAD = '00000000-0000-4000-8000-000000000f01';
 const ARTIFACT = '00000000-0000-4000-8000-000000000a77';
 
 const ceiling: GrantCeiling = {
+  assessmentAutonomy: { pinned: null, live: 'ask' },
   grantId: GRANT,
   revisionId: REVISION,
   partnerId: PARTNER,
@@ -452,6 +453,33 @@ describe('seedContextForSession', () => {
     expect(WISP_BEHAVIOUR_BLOCK).toMatch(/does not grant|never grants/i);
   });
 
+  it('says a chat reply cannot lift a kept standing instruction, and where the user can (#11678 §2)', () => {
+    const line = WISP_BEHAVIOUR_BLOCK.split('\n').find((l) => /standing instruction/i.test(l));
+    expect(line).toBeDefined();
+    expect(line).toMatch(/never offer[^\n]*exception/i);
+    expect(line).toContain('/settings/wisp-memory');
+    // The memory page offers Confirm and Retract only; name the button it has.
+    expect(line).toMatch(/Retract/);
+    expect(line).not.toMatch(/forget|edit/i);
+    expect(line).toMatch(/device page/i);
+    expect(WISP_BEHAVIOUR_BLOCK.split('\n').length).toBeLessThanOrEqual(40);
+  });
+
+  it('tells Wisp the standing-state snapshot is Breeze\'s, never to be mentioned or credited to the user (#11678 §5)', () => {
+    const line = WISP_BEHAVIOUR_BLOCK.split('\n').find((l) => l.includes('wisp_standing_state'));
+    expect(line).toBeDefined();
+    expect(line).toMatch(/Breeze adds it, not the user/);
+    expect(line).toMatch(/never mention the snapshot/i);
+  });
+
+  it('tells the model which follow-up fits: one event → check-in, a condition → watch (#11685)', () => {
+    const line = WISP_BEHAVIOUR_BLOCK.split('\n').find((l) => /one event/i.test(l));
+    expect(line).toBeDefined();
+    expect(line).toMatch(/one event[^\n]*device coming online[^\n]*`schedule_check_in`[^\n]*trigger/i);
+    expect(line).toMatch(/condition to keep checking[^\n]*`create_watch`/i);
+    expect(WISP_BEHAVIOUR_BLOCK.split('\n').length).toBeLessThanOrEqual(40);
+  });
+
   it('tells the model to say when a step waited on an approval (#10416)', () => {
     expect(WISP_BEHAVIOUR_BLOCK.split('\n')).toContain(
       '- If a tool result carries approvalWaitSeconds, say that the step waited that long for approval.',
@@ -470,7 +498,7 @@ describe('seedContextForSession', () => {
 
   it('answers status questions from the picture and the standing state first (#10429)', () => {
     const lines = WISP_BEHAVIOUR_BLOCK.split('\n');
-    expect(lines).toContain('- For "what needs my attention" or a status overview, answer from the Partner picture and the standing state first. Use tools only to drill into the item the user picks; "keep it short" means at most 3 tool calls before you answer.');
+    expect(lines).toContain('- For "what needs my attention" or a status overview, answer from the Partner picture and the standing state first. Rank its urgent and high tickets, offline devices and approvals waiting with the concerns by urgency, never after them. Use tools only to drill into the item the user picks; "keep it short" means at most 3 tool calls before you answer.');
     expect(lines.length).toBeLessThanOrEqual(40);
   });
 

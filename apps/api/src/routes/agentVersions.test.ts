@@ -153,6 +153,7 @@ function makeSignedReleaseArtifactManifest(args: {
   checksum: string;
   size: number;
   release?: string;
+  minOs?: string;
 }) {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const publicDer = publicKey.export({ format: "der", type: "spki" }) as Buffer;
@@ -169,6 +170,7 @@ function makeSignedReleaseArtifactManifest(args: {
         platformTrust:
           requiredPlatformTrustFor(args.assetName) ??
           "release-workflow-produced",
+        ...(args.minOs !== undefined ? { minOs: args.minOs } : {}),
       },
     ],
   });
@@ -1833,6 +1835,76 @@ describe("agentVersions routes", () => {
       }
     });
 
+    // #13329: between a deploy and the promote, local mode stages 1.1.0 while
+    // agents are sent to 1.0.0. An unpinned URL served 1.1.0's bytes against
+    // 1.0.0's checksum; pinned, the route serves 1.0.0's kept copy (#12843).
+    it.each([
+      ["pins a release other than the staged build when object storage holds kept copies", "1.1.0", true, "?version=1.0.0"],
+      ["leaves the staged build's own URL unpinned", "1.0.0", true, ""],
+      ["leaves the staged build's own URL unpinned when the env spells it with a v", "v1.0.0", true, ""],
+      ["stays unpinned without object storage, where no kept copy can exist", "1.1.0", false, ""],
+    ])("local mode %s (#13329)", async (_label, stagedVersion, s3, expectedQuery) => {
+      const signed = makeSignedReleaseManifest();
+      vi.mocked(db.select).mockReturnValue({
+        from: vi.fn().mockReturnValue({
+          where: vi.fn().mockReturnValue({
+            limit: vi.fn().mockResolvedValue([
+              {
+                version: "1.0.0",
+                platform: "linux",
+                architecture: "amd64",
+                component: "agent",
+                downloadUrl: "https://s3.example.com/agent-1.0.0",
+                checksum: "b".repeat(64),
+                fileSize: BigInt(45000000),
+                releaseManifest: signed.manifest,
+                manifestSignature: signed.signature,
+                signingKeyId: "test-key",
+                isLatest: true,
+              },
+            ]),
+          }),
+        }),
+      } as any);
+
+      const env = {
+        BINARY_SOURCE: "local",
+        PUBLIC_API_URL: "https://us.example.com",
+        BINARY_VERSION: stagedVersion,
+        ...(s3 ? { S3_BUCKET: "b", S3_ACCESS_KEY: "k", S3_SECRET_KEY: "s" } : {}),
+      };
+      Object.assign(process.env, env);
+      try {
+        const res = await app.request(
+          "/agent-versions/1.0.0/download?platform=linux&arch=amd64",
+        );
+        expect(res.status).toBe(200);
+        expect((await res.json()).url).toBe(
+          `https://us.example.com/api/v1/agents/download/linux/amd64${expectedQuery}`,
+        );
+      } finally {
+        for (const key of Object.keys(env)) delete process.env[key];
+      }
+    });
+
+    // Public, unauthenticated route: a NUL byte in :version reached the
+    // agent_versions query, which Postgres rejects, so a malformed request
+    // became a database fault (500) instead of a refusal.
+    it.each([
+      ["a NUL byte", "1.0.0%00"],
+      ["a control character", "1.0.0%01"],
+      ["DEL", "1.0.0%7F"],
+    ])("400s a version with %s without querying agent_versions", async (_label, version) => {
+      vi.mocked(db.select).mockClear();
+
+      const res = await app.request(
+        `/agent-versions/${version}/download?platform=linux&arch=amd64`,
+      );
+
+      expect(res.status).toBe(400);
+      expect(db.select).not.toHaveBeenCalled();
+    });
+
     it("rejects an unrecognized component value with 400 (componentEnum boundary)", async () => {
       const res = await app.request(
         "/agent-versions/1.0.0/download?platform=linux&arch=amd64&component=not-a-real-component",
@@ -2123,6 +2195,186 @@ describe("agentVersions routes", () => {
       expect(res.status).toBe(200);
       const body = await res.json();
       expect(body.signingKeyId ?? null).toBeNull();
+    });
+  });
+
+  describe("minimum OS (#12169)", () => {
+    function makeTx() {
+      const updateSet = vi.fn().mockReturnValue({ where: vi.fn().mockResolvedValue(undefined) });
+      const txSelect = vi.fn().mockReturnValue({
+        from: vi.fn().mockReturnValue({
+          where: vi.fn().mockReturnValue({ limit: vi.fn().mockResolvedValue([]) }),
+        }),
+      });
+      return { update: vi.fn().mockReturnValue({ set: updateSet }), select: txSelect };
+    }
+
+    function promote(version: string) {
+      return app.request("/agent-versions/promote", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ version }),
+      });
+    }
+
+    it("promote refuses a post-threshold darwin row with NULL min_os_version (nothing demoted)", async () => {
+      vi.mocked(db.select).mockReturnValue(
+        selectResolving([
+          { ...makeValidatedTargetRow({ component: "agent", platform: "macos", architecture: "arm64", version: "0.131.0" }), minOsVersion: null },
+          { ...makeValidatedTargetRow({ component: "agent", platform: "linux", architecture: "amd64", version: "0.131.0" }), minOsVersion: null },
+        ]) as any,
+      );
+
+      const res = await promote("0.131.0");
+
+      expect(res.status).toBe(409);
+      const body = await res.json();
+      expect(body.reason).toBe("min_os_missing");
+      expect(body.invalidTargets).toEqual([
+        expect.objectContaining({ component: "agent", platform: "macos", architecture: "arm64", reason: "min_os_missing" }),
+      ]);
+      expect(db.transaction).not.toHaveBeenCalled();
+    });
+
+    it("promote allows a post-threshold darwin row that records its floor", async () => {
+      vi.mocked(db.select).mockReturnValue(
+        selectResolving([
+          { ...makeValidatedTargetRow({ component: "agent", platform: "macos", architecture: "arm64", version: "0.131.0" }), minOsVersion: "12.0" },
+        ]) as any,
+      );
+      const tx = makeTx();
+      vi.mocked(db.transaction).mockImplementation(async (fn: any) => fn(tx) as any);
+
+      expect((await promote("0.131.0")).status).toBe(200);
+    });
+
+    it("promote allows a pre-threshold darwin row without a floor (rollback to an older release)", async () => {
+      vi.mocked(db.select).mockReturnValue(
+        selectResolving([
+          { ...makeValidatedTargetRow({ component: "agent", platform: "macos", architecture: "arm64", version: "0.129.0" }), minOsVersion: null },
+        ]) as any,
+      );
+      const tx = makeTx();
+      vi.mocked(db.transaction).mockImplementation(async (fn: any) => fn(tx) as any);
+
+      expect((await promote("0.129.0")).status).toBe(200);
+    });
+
+    it("GET / lists minOsVersion", async () => {
+      vi.mocked(db.select).mockReturnValue(selectResolving([]) as any);
+
+      const res = await app.request("/agent-versions");
+
+      expect(res.status).toBe(200);
+      expect(vi.mocked(db.select).mock.calls[0]![0]).toHaveProperty("minOsVersion");
+    });
+
+    it("POST / records min_os_version from a schema-v1 manifest", async () => {
+      const checksum = "e".repeat(64);
+      const signed = makeSignedReleaseArtifactManifest({
+        assetName: "breeze-agent-darwin-arm64",
+        checksum,
+        size: 1234,
+        release: "v0.131.0",
+        minOs: "12.0",
+      });
+      process.env.RELEASE_ARTIFACT_MANIFEST_PUBLIC_KEYS = signed.publicKey;
+      const insertValues = vi.fn().mockReturnValue({
+        returning: vi.fn().mockResolvedValue([{ id: "ver-1", version: "0.131.0", platform: "macos" }]),
+      });
+      vi.mocked(db.insert).mockReturnValue({ values: insertValues } as any);
+
+      const res = await app.request("/agent-versions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          version: "0.131.0",
+          platform: "macos",
+          architecture: "arm64",
+          downloadUrl: "https://github.com/LanternOps/breeze/releases/download/v0.131.0/breeze-agent-darwin-arm64",
+          checksum,
+          fileSize: 1234,
+          releaseManifest: signed.manifest,
+          manifestSignature: signed.signature,
+          signingKeyId: "release-artifact-manifest-ed25519",
+        }),
+      });
+
+      expect(res.status).toBe(201);
+      expect(insertValues).toHaveBeenCalledWith(expect.objectContaining({ minOsVersion: "12.0" }));
+    });
+
+    it("POST / refuses a post-threshold darwin row whose manifest records no floor (nothing written)", async () => {
+      const insertValues = vi.fn();
+      vi.mocked(db.insert).mockReturnValue({ values: insertValues } as any);
+
+      const res = await app.request("/agent-versions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          withValidManifest({
+            version: "0.131.0",
+            platform: "macos",
+            architecture: "arm64",
+            downloadUrl: "https://s3.example.com/breeze-agent-darwin-arm64",
+            checksum: "c".repeat(64),
+            isLatest: true,
+          }),
+        ),
+      });
+
+      expect(res.status).toBe(422);
+      expect((await res.json()).reason).toBe("min_os_missing");
+      expect(insertValues).not.toHaveBeenCalled();
+      expect(db.update).not.toHaveBeenCalled();
+    });
+
+    it("POST / still accepts a pre-threshold darwin row without a floor", async () => {
+      const insertValues = vi.fn().mockReturnValue({
+        returning: vi.fn().mockResolvedValue([{ id: "ver-1", version: "0.129.0", platform: "macos" }]),
+      });
+      vi.mocked(db.insert).mockReturnValue({ values: insertValues } as any);
+
+      const res = await app.request("/agent-versions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          withValidManifest({
+            version: "0.129.0",
+            platform: "macos",
+            architecture: "arm64",
+            downloadUrl: "https://s3.example.com/breeze-agent-darwin-arm64",
+            checksum: "c".repeat(64),
+          }),
+        ),
+      });
+
+      expect(res.status).toBe(201);
+      expect(insertValues).toHaveBeenCalledWith(expect.objectContaining({ minOsVersion: null }));
+    });
+
+    it("POST / records a null floor for a per-deployment manifest", async () => {
+      const insertValues = vi.fn().mockReturnValue({
+        returning: vi.fn().mockResolvedValue([{ id: "ver-1", version: "1.0.0", platform: "linux" }]),
+      });
+      vi.mocked(db.insert).mockReturnValue({ values: insertValues } as any);
+
+      const res = await app.request("/agent-versions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          withValidManifest({
+            version: "1.0.0",
+            platform: "linux",
+            architecture: "amd64",
+            downloadUrl: "https://s3.example.com/agent-1.0.0",
+            checksum: "c".repeat(64),
+          }),
+        ),
+      });
+
+      expect(res.status).toBe(201);
+      expect(insertValues).toHaveBeenCalledWith(expect.objectContaining({ minOsVersion: null }));
     });
   });
 

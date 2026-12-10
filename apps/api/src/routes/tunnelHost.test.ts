@@ -47,12 +47,15 @@ const { rateMock, slotMock, releaseMock } = vi.hoisted(() => {
   return {
     releaseMock,
     rateMock: vi.fn(async (): Promise<unknown> => ({ ok: true })),
-    slotMock: vi.fn((): unknown => ({ ok: true, release: releaseMock })),
+    slotMock: vi.fn(async (..._args: unknown[]): Promise<unknown> => ({ ok: true, release: releaseMock })),
   };
 });
 vi.mock('../services/tunnelHttpBudget', () => ({ checkTunnelHttpRate: rateMock, acquireTunnelHttpSlot: slotMock }));
-const { metricMock } = vi.hoisted(() => ({ metricMock: vi.fn() }));
-vi.mock('../services/tunnelHttpMetrics', () => ({ recordTunnelHttpOutcome: metricMock }));
+const { metricMock, oversizeMetricMock } = vi.hoisted(() => ({ metricMock: vi.fn(), oversizeMetricMock: vi.fn() }));
+vi.mock('../services/tunnelHttpMetrics', () => ({
+  recordTunnelHttpOutcome: metricMock,
+  recordTunnelRewriteOversize: oversizeMetricMock,
+}));
 
 import { TUNNEL_COOKIE_BLOCKED_MESSAGE_TYPE, tunnelHostRoutes } from './tunnelHost';
 import { __resetTunnelOriginConfigForTests } from '../config/tunnelOrigin';
@@ -108,9 +111,10 @@ beforeEach(() => {
   sendCommandMock.mockResolvedValue(agentOk());
   optInMock.mockResolvedValue(true);
   rateMock.mockResolvedValue({ ok: true });
-  slotMock.mockReturnValue({ ok: true, release: releaseMock });
+  slotMock.mockResolvedValue({ ok: true, release: releaseMock });
 });
 afterEach(() => {
+  vi.unstubAllEnvs();
   delete process.env.TUNNEL_ORIGIN_TEMPLATE;
   delete process.env.TUNNEL_FRAME_ANCESTOR;
   __resetTunnelOriginConfigForTests();
@@ -463,6 +467,50 @@ describe('proxied requests', () => {
     expect(html).not.toContain('<base');
   });
 
+  it('passes an oversized HTML body through unrewritten with a status header', async () => {
+    vi.stubEnv('TUNNEL_REWRITE_MAX_BYTES', String(64 * 1024));
+    const cookie = await enter();
+    const page = '<html><head></head><body><a href="http://192.168.1.50/a">x</a></body></html>' + ' '.repeat(70 * 1024);
+    sendCommandMock.mockResolvedValueOnce(agentOk({
+      headers: { 'content-type': ['text/html'], 'x-breeze-tunnel-rewrite': ['device'] }, body: page,
+    }));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const res = await req('/', sameOrigin(cookie));
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe(page);
+    expect(res.headers.get('x-breeze-tunnel-rewrite')).toBe('skipped; reason=size');
+    expect(oversizeMetricMock).toHaveBeenCalledWith('host', 'passthrough');
+    expect(metricMock).toHaveBeenCalledWith('host', 'proxied');
+    expectBaseHeaders(res);
+    warn.mockRestore();
+  });
+
+  it('refuses an oversized HTML body with 502 when configured to', async () => {
+    vi.stubEnv('TUNNEL_REWRITE_MAX_BYTES', String(64 * 1024));
+    vi.stubEnv('TUNNEL_REWRITE_OVERSIZE', 'refuse');
+    const cookie = await enter();
+    sendCommandMock.mockResolvedValueOnce(agentOk({
+      headers: { 'content-type': ['text/html'] }, body: '<html></html>' + ' '.repeat(70 * 1024),
+    }));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const res = await req('/', sameOrigin(cookie));
+    expect(res.status).toBe(502);
+    expect(await res.text()).toMatch(/too large for the network proxy to rewrite/);
+    expect(res.headers.get('x-breeze-tunnel-rewrite')).toBe('refused; reason=size');
+    expect(oversizeMetricMock).toHaveBeenCalledWith('host', 'refuse');
+    expect(metricMock).toHaveBeenCalledWith('host', 'dispatch_failed');
+    warn.mockRestore();
+  });
+
+  it('drops a device-sent rewrite status header when the body is rewritten', async () => {
+    const cookie = await enter();
+    sendCommandMock.mockResolvedValueOnce(agentOk({
+      headers: { 'content-type': ['text/html'], 'x-breeze-tunnel-rewrite': ['device'] }, body: '<html></html>',
+    }));
+    const res = await req('/', sameOrigin(cookie));
+    expect(res.headers.get('x-breeze-tunnel-rewrite')).toBeNull();
+  });
+
   it('passes a bodiless device status (204/304) through without a body', async () => {
     const cookie = await enter();
     sendCommandMock.mockResolvedValueOnce(agentOk({ status: 204, body: '' }));
@@ -538,13 +586,65 @@ describe('budgets and metrics', () => {
 
   it('429s when the concurrency budget is full and releases the slot after dispatch', async () => {
     const cookie = await enter();
-    slotMock.mockReturnValueOnce({ ok: false, scope: 'agent' });
+    slotMock.mockResolvedValueOnce({ ok: false, scope: 'agent', reason: 'busy' });
     const full = await req('/', sameOrigin(cookie));
     expect(full.status).toBe(429);
     expect(full.headers.get('retry-after')).toBe('1');
     expect(sendCommandMock).not.toHaveBeenCalled();
     await req('/', sameOrigin(cookie));
     expect(releaseMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for a tunnel slot on the request signal, so a client that leaves gives up its place', async () => {
+    const cookie = await enter();
+    await req('/', sameOrigin(cookie));
+    expect(slotMock).toHaveBeenCalledWith(
+      { userId: USER_ID, tunnelId: TUNNEL_ID, agentId: AGENT_ID },
+      { signal: expect.any(AbortSignal) },
+    );
+  });
+
+  it.each([
+    ['timeout', 'queue_timeout'],
+    ['queue_full', 'queue_full'],
+  ] as const)('429s with Retry-After when the tunnel queue gives up (%s), counted apart from rate limiting', async (reason, outcome) => {
+    const cookie = await enter();
+    metricMock.mockClear();
+    slotMock.mockResolvedValueOnce({ ok: false, scope: 'tunnel', reason });
+    const res = await req('/', sameOrigin(cookie));
+    expect(res.status).toBe(429);
+    expect(await res.text()).toBe('Too many concurrent requests');
+    expect(res.headers.get('retry-after')).toBe('1');
+    expect(sendCommandMock).not.toHaveBeenCalled();
+    expect(metricMock).toHaveBeenCalledWith('host', outcome);
+    expect(metricMock).not.toHaveBeenCalledWith('host', 'rate_limited');
+  });
+
+  it('a request whose client left while queued is not dispatched and not counted as rate limited', async () => {
+    const cookie = await enter();
+    metricMock.mockClear();
+    slotMock.mockResolvedValueOnce({ ok: false, scope: 'tunnel', reason: 'aborted' });
+    const res = await req('/', sameOrigin(cookie));
+    expect(res.status).toBe(499);
+    expect(sendCommandMock).not.toHaveBeenCalled();
+    expect(releaseMock).not.toHaveBeenCalled();
+    expect(metricMock).toHaveBeenCalledWith('host', 'client_aborted');
+    expect(metricMock).not.toHaveBeenCalledWith('host', 'rate_limited');
+  });
+
+  it('a slot granted just as the client left is released at once and nothing is dispatched', async () => {
+    const cookie = await enter();
+    metricMock.mockClear();
+    const controller = new AbortController();
+    slotMock.mockImplementationOnce(async () => {
+      controller.abort(); // the client goes away while the request waited
+      return { ok: true, release: releaseMock };
+    });
+    const res = await req('/', { ...sameOrigin(cookie), signal: controller.signal });
+    expect(res.status).toBe(499);
+    expect(releaseMock).toHaveBeenCalledTimes(1);
+    expect(sendCommandMock).not.toHaveBeenCalled();
+    expect(metricMock).toHaveBeenCalledWith('host', 'client_aborted');
   });
 
   it('releases the slot when dispatch fails', async () => {

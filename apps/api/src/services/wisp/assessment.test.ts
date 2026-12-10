@@ -97,7 +97,11 @@ vi.mock('../aiAgents/runService', () => ({
   createAndEnqueueAgentRun: h.createAndEnqueueAgentRun,
   transitionRunStatus: h.transitionRunStatus,
 }));
-vi.mock('../aiAgents/assessmentProfile', () => ({ ASSESSMENT_BUDGET_CENTS_PER_RUN: 25 }));
+vi.mock('../aiAgents/assessmentProfile', async (importOriginal) => ({
+  ASSESSMENT_BUDGET_CENTS_PER_RUN: 25,
+  // #11978: the real trigger-subject parser (parseReason uses it).
+  parseCheckInSubject: (await importOriginal<typeof import('../aiAgents/assessmentProfile')>()).parseCheckInSubject,
+}));
 vi.mock('./budget', async () => ({
   chargeableUnderGrant: h.chargeableUnderGrant,
   notifyBudgetExhaustedOnce: h.notifyBudgetExhaustedOnce,
@@ -493,6 +497,9 @@ describe('no-changes gate (#11423)', () => {
     expect(text).toMatch(/"grant_id" = \$\d+/);
     expect(text).toMatch(/"org_id" = \$\d+/);
     expect(params).toEqual(expect.arrayContaining([GRANT, ORG, 'assessment', 'completed', 'awaiting_approval', 'assessment_partially_applied']));
+    // #11513: a run that could not read the metric anomalies is not an anchor either.
+    expect(text).toMatch(/"error_code" is null or "ai_agent_runs"\."error_code" not in \(\$\d+, \$\d+\)/);
+    expect(params).toContain('assessment_anomalies_unread');
     const fields = (h.db.select.mock.calls[2] as unknown[])[0] as { at: SQL };
     expect(compile(fields.at).sql).toMatch(/max\("ai_agent_runs"\."finished_at"\)/);
   });
@@ -860,6 +867,10 @@ describe('lastAssessmentWatermark', () => {
     const { sql: text, params } = compile(h.queries[0]!.where[0]);
     expect(text).toMatch(/"error_code" is null or "ai_agent_runs"\."error_code" <> \$\d+/);
     expect(params).toContain('assessment_partially_applied');
+    // #11513: a failed anomaly read still advances the watermark. The
+    // anomalies are current state, not a since-window, so the next run reads
+    // them whatever the watermark; only the no-changes anchor holds back.
+    expect(params).not.toContain('assessment_anomalies_unread');
   });
 
   it('is null when there is no completed assessment', async () => {
@@ -1000,7 +1011,7 @@ describe('loadAssessmentContext', () => {
   });
   const queueDigest = () => {
     h.results.push([{ id: 'a1', title: 'CPU\nhigh', severity: 'high', status: 'active', at: new Date('2026-10-24T07:00:00Z') }]);
-    h.results.push([{ id: 't1', number: 'T-1', title: 'Printer', status: 'open', updatedAt: new Date('2026-10-24T07:30:00Z') }]);
+    h.results.push([{ id: 't1', internalNumber: 'T-1', publicNumber: 'PUB1', title: 'Printer', status: 'open', updatedAt: new Date('2026-10-24T07:30:00Z') }]);
     h.results.push([{ viewPermission: 'organizations:read' }]); // incidents: distinct view permissions present
     h.results.push([{ id: 'i1', sourceKind: 'psa', condition: 'auth_failed', openedAt: new Date('2026-10-24T08:00:00Z') }]);
     h.results.push([{ id: 'r1', profile: 'full', status: 'completed', summary: 'did a thing' }]);
@@ -1203,7 +1214,7 @@ describe('loadAssessmentContext', () => {
         h.queries.length = 0;
         h.results.length = 0;
         h.resolveGrantCeiling.mockResolvedValue(c);
-        h.results.push([{ id: 't1', number: 'T-1', title: 'Printer', status: 'open', updatedAt: new Date('2026-10-24T07:30:00Z') }]);
+        h.results.push([{ id: 't1', internalNumber: 'T-1', publicNumber: 'PUB1', title: 'Printer', status: 'open', updatedAt: new Date('2026-10-24T07:30:00Z') }]);
         h.results.push([], [], []);
         const ctx = await loadAssessmentContext(firstLookRun());
         expect(ctx!.firstLook).toBe(true);
@@ -1302,7 +1313,7 @@ describe('loadAssessmentContext', () => {
 
     it('with only tickets:read, the tickets query runs and nothing else is read', async () => {
       h.resolveGrantCeiling.mockResolvedValue(ceiling({ permissionKeys: new Set(['tickets:read']) }));
-      h.results.push([{ id: 't1', number: null, title: 'Printer', status: 'open', updatedAt: new Date('2026-10-24T07:30:00Z') }]);
+      h.results.push([{ id: 't1', internalNumber: null, publicNumber: null, title: 'Printer', status: 'open', updatedAt: new Date('2026-10-24T07:30:00Z') }]);
       const ctx = await loadAssessmentContext(run());
       const digestTables = [alerts, tickets, connectionHealthIncidents, aiAgentRuns, actionIntents];
       expect(digestTables.filter((t) => tablesQueried().has(t))).toEqual([tickets]);
@@ -1312,12 +1323,29 @@ describe('loadAssessmentContext', () => {
       });
     });
 
+    // #11678 §3: chat and the ticket thread say T-2026-0001 (internal_number);
+    // the digest said the portal's ticket_number, so assessments cited the
+    // same ticket by a different number. The public number is only a fallback.
+    it('cites a ticket by its internal number, falling back to the public number, then nothing', async () => {
+      h.resolveGrantCeiling.mockResolvedValue(ceiling({ permissionKeys: new Set(['tickets:read']) }));
+      const at = new Date('2026-10-24T07:30:00Z');
+      h.results.push([
+        { id: 't1', internalNumber: 'T-2026-0001', publicNumber: 'N3LLYNLZEI', title: 'Printer', status: 'open', updatedAt: at },
+        { id: 't2', internalNumber: null, publicNumber: 'Q8ZK2M4WPA', title: 'Scanner', status: 'open', updatedAt: at },
+        { id: 't3', internalNumber: null, publicNumber: null, title: 'Fax', status: 'open', updatedAt: at },
+      ]);
+      const ctx = await loadAssessmentContext(run());
+      expect(ctx!.digest.tickets.map((r) => [r.id, r.number])).toEqual([
+        ['t1', 'T-2026-0001'], ['t2', 'Q8ZK2M4WPA'], ['t3', null],
+      ]);
+    });
+
     it("the org's own membership term narrows it too: no alerts:read in the org term → no alerts query", async () => {
       h.resolveGrantCeiling.mockResolvedValue(ceiling({
         permissionKeys: new Set(['*:*']),
         orgTerms: new Map([[ORG, { permissionKeys: keys(['alerts:read']), siteIds: null }]]),
       }));
-      h.results.push([{ id: 't1', number: 'T-1', title: 'Printer', status: 'open', updatedAt: new Date('2026-10-24T07:30:00Z') }]);
+      h.results.push([{ id: 't1', internalNumber: 'T-1', publicNumber: 'PUB1', title: 'Printer', status: 'open', updatedAt: new Date('2026-10-24T07:30:00Z') }]);
       h.results.push([]); // no incidents present
       h.results.push([]);
       h.results.push([]);
@@ -1447,6 +1475,7 @@ describe('loadAssessmentContext', () => {
       expect(text).not.toMatch(/"metric_anomaly_incidents"\."id" = /);
       expect(text).toMatch(/"metric_anomaly_episodes"\."status" = \$\d+/);
       expect(ctx!.digest.anomalies).toEqual([]);
+      expect(ctx!.anomaliesReadFailed).toBe(false);
     });
 
     it('is gated on devices:read (the anomalies route): without it no anomaly query runs and the section is null (not read)', async () => {
@@ -1455,6 +1484,9 @@ describe('loadAssessmentContext', () => {
       const ctx = await loadAssessmentContext(anomalyRun());
       expect(tablesQueried().has(metricAnomalyIncidents)).toBe(false);
       expect(ctx!.digest.anomalies).toBeNull();
+      // Not read by design, not a failure (#11513): the gate does not probe
+      // anomalies for this grant either, so the run is still an anchor.
+      expect(ctx!.anomaliesReadFailed).toBe(false);
     });
 
     it("the org's own membership term narrows the gate too: no devices:read in the org term → no anomaly query", async () => {
@@ -1491,6 +1523,7 @@ describe('loadAssessmentContext', () => {
       const ctx = await loadAssessmentContext(anomalyRun());
       expect(ctx).not.toBeNull();
       expect(ctx!.digest.anomalies).toBeNull();
+      expect(ctx!.anomaliesReadFailed).toBe(true);
       expect(ctx!.digest.alerts.map((r) => r.id)).toEqual(['a1']);
       expect(ctx!.digest.intents.map((r) => r.id)).toEqual(['x1']);
       expect(h.captureException).toHaveBeenCalledWith(
@@ -1605,6 +1638,16 @@ describe('check_in reason (W07)', () => {
     }
     expect(parseWispTriggerRef({ wisp: { ...base, reason: { ...reason, checkInId: 'not-a-uuid' } } })).toBeNull();
     expect(parseWispTriggerRef({ wisp: { ...base, reason: { ...reason, instruction: '' } } })).toBeNull();
+  });
+
+  // #11978: the trigger subject round-trips; a malformed one is dropped, never the reason.
+  it('round-trips the trigger subject; a malformed subject is dropped, not the reason', () => {
+    const base = { grantId: GRANT, grantRevisionId: REV, watermark: null };
+    const subject = { kind: 'run_settled' as const, id: 'abababab-abab-4bab-8bab-abababababab' };
+    expect(parseWispTriggerRef({ wisp: { ...base, reason: { ...reason, subject } } })).toEqual({ ...base, reason: { ...reason, subject } });
+    for (const bad of [{ kind: 'run_settled' }, { kind: 'run_settled', id: 'not-a-uuid' }, { kind: 'time', id: subject.id }, { kind: 'bogus', id: subject.id }, 'text', null]) {
+      expect(parseWispTriggerRef({ wisp: { ...base, reason: { ...reason, subject: bad } } })).toEqual({ ...base, reason });
+    }
   });
 
   it('a check_in run is never a first look, even with no earlier assessment', async () => {

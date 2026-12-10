@@ -1,5 +1,6 @@
 import type { Context, MiddlewareHandler, Next } from 'hono';
-import { getTrustedClientIp, rateLimitIpKey } from '../services/clientIp';
+import { rateLimitIpKey } from '../services/clientIp';
+import { getRateLimitClientIp } from '../services/requestTransport';
 import { verifyToken } from '../services/jwt';
 import {
   markUserRateBudgetOwed,
@@ -97,6 +98,10 @@ export const TUNNEL_HOST_BUCKET: IsolatedBucket = { prefix: '', name: 'tunnelhos
  * IP; it just can no longer touch the dashboard or auth budget.
  */
 export const ISOLATED_BUCKETS: readonly IsolatedBucket[] = [
+  // Huntress webhook deliveries arrive from the vendor's shared senders; their
+  // own bucket keeps them off the dashboard/auth budget. The route also meters
+  // each source address (600/min) before reading the body.
+  { prefix: '/api/v1/huntress/webhook', name: 'huntresswebhook', limit: 1200 },
   { prefix: '/api/v1/desktop-ws/', name: 'desktopws', limit: 600 },
   // Public invoice view-and-pay links (2026-08-21 spec §6): unauthenticated,
   // bearer-URL surface. Isolated so a scanner hammering a leaked/expired link
@@ -130,10 +135,17 @@ export const ISOLATED_BUCKETS: readonly IsolatedBucket[] = [
   // EDR vendor push hints (W03 PR-B). One vendor egress IP delivers every
   // partner's console events, so the shared per-IP budget would couple partners
   // to each other and to anything else on it. The route carries its own
-  // per-connection 60/min limiter (checked before any DB read) and rejects
-  // anything without the connection's secret.
+  // per-(connection, source) 60/min limiter for calls not yet verified (checked
+  // before any DB read), a per-connection 60/min limiter spent only by verified
+  // pushes, and rejects anything without the connection's secret.
   { prefix: '/api/v1/webhooks/edr/', name: 'edrwebhook', limit: 1200 },
   { prefix: '/api/v1/webhooks/flows/', name: 'flowwebhook', limit: 1200 },
+  // Portal SCIM provisioning (W9 #11386, plan D9). Microsoft's provisioning
+  // service calls from shared egress addresses on behalf of every customer
+  // tenant, so on the shared 600/min budget one busy tenant would throttle
+  // another and anything else on that address. The router carries its own
+  // per-IP failure budget (checked before any lookup) and a per-org limiter.
+  { prefix: '/api/v1/scim/', name: 'scim', limit: 6000 },
   // Public trust pages (spec trust-center §8, §10): unauthenticated by design. Isolated so a scanner
   // enumerating slugs cannot burn the shared budget; 120/min is generous for one human reading a page
   // (payload + badge + a few documents). The SSR card path lives under /trust/card/ and is skip-listed
@@ -224,7 +236,9 @@ export function globalRateLimit(options?: GlobalRateLimitOptions): MiddlewareHan
     // Bucket identity, not the client's address: rateLimitIpKey folds IPv6 to
     // its /64 so a subscriber holding 2^64 addresses gets one bucket rather
     // than an unlimited supply. IPv4 and the 'unknown' sentinel pass through.
-    const clientIp = rateLimitIpKey(getTrustedClientIp(c, 'unknown'));
+    // getRateLimitClientIp also charges the portal's server-side calls to the
+    // end client they render for, instead of one shared 'unknown' bucket.
+    const clientIp = rateLimitIpKey(await getRateLimitClientIp(c, 'unknown'));
 
     // Route into a dedicated bucket when the path has one, so high-volume
     // endpoints can't drain the budget shared by the dashboard and auth.

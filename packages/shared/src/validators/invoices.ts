@@ -153,7 +153,9 @@ export const partnerBillingSettingsSchema = z.object({
   // to quote PDFs/HTML. Partner-owned — see documentTheme/documentPageSize on
   // the `partners` schema for the full justification.
   documentTheme: z.enum(['classic', 'condensed']).optional(),
-  documentPageSize: z.enum(['letter', 'a4']).optional(),
+  // #12097: null = no choice; documents print on the partner's region default
+  // (Letter for the US and Canada, A4 elsewhere — documents/pageSize.ts).
+  documentPageSize: z.enum(['letter', 'a4']).nullable().optional(),
   // Seller "From" contact profile (snapshotted onto each document at issue).
   billingCompanyName: z.string().max(255).nullable().optional(),
   billingPhone: z.string().max(40).nullable().optional(),
@@ -221,6 +223,19 @@ export const orgBillingSettingsSchema = z.object({
     ctx.addIssue({ code: 'custom', path: ['expectedCurrentCurrencyCode'], message: 'expectedCurrentCurrencyCode is required when currencyCode is supplied' });
   }
 });
+
+/**
+ * The org billing-settings fields that change the org's billing contact, the default recipient of its invoices,
+ * quotes and autopay notices. A patch that carries any of them (an explicit null included) needs billing:manage on top
+ * of invoices:write, on PATCH /orgs/:orgId/billing-settings and on the AI tool that writes the same settings.
+ */
+export const ORG_BILLING_CONTACT_SETTINGS_KEYS = ['billingContactEmail', 'billingContactName'] as const satisfies
+  ReadonlyArray<keyof z.infer<typeof orgBillingSettingsSchema>>;
+
+/** True when an org billing-settings patch changes the billing contact (see ORG_BILLING_CONTACT_SETTINGS_KEYS). */
+export function changesOrgBillingContact(patch: Readonly<Record<string, unknown>>): boolean {
+  return ORG_BILLING_CONTACT_SETTINGS_KEYS.some((key) => patch[key] !== undefined);
+}
 
 export const orgCurrencyImpactQuerySchema = z.object({ currencyCode: currencyCodeSchema }).strict();
 

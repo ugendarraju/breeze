@@ -14,6 +14,7 @@ const {
   summaryLookupMock,
   showToastMock,
   mockStoreRef,
+  jwtClaimsRef,
 } = vi.hoisted(() => ({
   navigateToMock: vi.fn().mockResolvedValue('soft'),
   recordRecentOrgMock: vi.fn(),
@@ -24,6 +25,7 @@ const {
   fetchOrganizationsMock: vi.fn(),
   waitForPendingRefreshMock: vi.fn().mockResolvedValue(undefined),
   mockStoreRef: { current: null as any },
+  jwtClaimsRef: { current: null as any },
 }));
 
 // The context-switch handler awaits waitForPendingRefresh() before navigating
@@ -32,6 +34,8 @@ const {
 vi.mock('@/stores/auth', () => ({
   waitForPendingRefresh: waitForPendingRefreshMock
 }));
+
+vi.mock('@/lib/authScope', () => ({ useJwtClaims: () => jwtClaimsRef.current }));
 
 // The switch is a soft (view-transition) navigation now, never a reload.
 vi.mock('@/lib/navigation', () => ({ navigateTo: navigateToMock }));
@@ -76,6 +80,10 @@ function makeOrgs(count: number) {
     status: 'active',
     createdAt: '2024-01-01',
   }));
+}
+
+function jwtClaims(scope: 'partner' | 'organization') {
+  return { status: 'resolved', claims: { scope, orgId: null, partnerId: scope === 'partner' ? 'p1' : null } };
 }
 
 const originalMatchMedia = window.matchMedia;
@@ -129,6 +137,7 @@ describe('OrgSwitcher (unified control)', () => {
       recentOrgIds: [],
       serviceManagementMode: 'native'
     };
+    jwtClaimsRef.current = jwtClaims('organization');
     recordRecentOrgMock.mockReset();
     summaryLookupMock.mockReset().mockReturnValue({ summary: undefined, status: 'idle' });
     showToastMock.mockReset();
@@ -270,9 +279,33 @@ describe('OrgSwitcher (unified control)', () => {
     expect(allRow.textContent).toContain('All organizations');
   });
 
-  it('hides the fleet row with a single org (fleet view would be a no-op)', () => {
+  it('hides the fleet row for an org-scope user with a single org (their token cannot broaden)', () => {
     stubLocation('/devices');
     mockStoreState.organizations = makeOrgs(1);
+    mockStoreRef.current = mockStoreState;
+
+    render(<OrgSwitcher />);
+    openDropdown();
+
+    expect(screen.queryByTestId('org-option-all')).toBeNull();
+  });
+
+  it('offers the fleet row to a partner-scope user with a single org (#13077: partner-level audit rows)', () => {
+    stubLocation('/devices');
+    jwtClaimsRef.current = jwtClaims('partner');
+    mockStoreState.organizations = makeOrgs(1);
+    mockStoreRef.current = mockStoreState;
+
+    render(<OrgSwitcher />);
+    openDropdown();
+
+    expect(screen.getByTestId('org-option-all')).toBeInTheDocument();
+  });
+
+  it('hides the fleet row for a partner-scope user with no orgs', () => {
+    stubLocation('/devices');
+    jwtClaimsRef.current = jwtClaims('partner');
+    mockStoreState.organizations = [];
     mockStoreRef.current = mockStoreState;
 
     render(<OrgSwitcher />);
@@ -345,6 +378,18 @@ describe('OrgSwitcher (unified control)', () => {
     const label = screen.getByTestId('org-switcher-label');
     expect(label.className).not.toMatch(/(^|\s)hidden(\s|$)/);
     expect(label.className).toContain('truncate');
+  });
+
+  it('trigger shrinks with its wrapper and the name collapses to icon-only on a phone (#11598)', () => {
+    stubLocation('/devices');
+    render(<OrgSwitcher />);
+    // A <button> sizes to its content, not its container: without w-full/max-w-full
+    // it stays at full text width and paints under the AI/docs icons.
+    const trigger = screen.getByTestId('org-switcher-trigger');
+    expect(trigger.className).toContain('w-full');
+    expect(trigger.className).toContain('max-w-full');
+    // Below sm the name stays in the accessible name (sr-only), not removed.
+    expect(screen.getByTestId('org-switcher-label').className).toContain('max-sm:sr-only');
   });
 
   it('label shows the selection placeholder on a transient null (not fleet view)', () => {

@@ -1,10 +1,14 @@
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import '@/lib/i18n';
 import { BadgeCheck } from 'lucide-react';
-import { ENTITLEMENT_KEYS, type EntitlementKey } from '@breeze/shared';
+import { ENTITLEMENT_KEYS, HIDDEN_FEATURE_LABELS, type EntitlementKey } from '@breeze/shared';
 import { useEntitlements } from '../../hooks/useEntitlement';
 import type { ClientEntitlement } from '../../lib/entitlementsCache';
 import { formatDate } from '@/lib/dateTimeFormat';
+import { formatNumber } from '@/lib/i18n/format';
+import { fetchWithAuth } from '../../stores/auth';
+import { useFeaturesStore } from '../../stores/featuresStore';
 import { PageHeader } from '../shared/PageHeader';
 
 /**
@@ -13,8 +17,59 @@ import { PageHeader } from '../shared/PageHeader';
  * answer comes from (plan default / billing / licence / manual), its expiry and
  * grace window, and its limits. Locked features stay listed so the partner can
  * see what an upgrade adds. No mutations live here — grants are platform-admin
- * only (`/admin/partners/:id/entitlements`).
+ * only (`/admin/partners/:id/entitlements`). Plan changes happen in the billing
+ * app (`/billing/plans`), which this page only links to — and only when the
+ * billing app is present (`features.billing`; self-hosted has none). When the
+ * partner is at its device admission limit it also says why new enrollment is
+ * paused (`GET /partner/device-capacity`, read-only). It also lists the preview
+ * features a platform administrator switched on for this partner, by name and
+ * date only (never the reason), from the features store (#13604).
  */
+
+/**
+ * The capacity read. Full-partner-access users get the counts; everyone else
+ * gets only `{ paused, reason }` from the API, so `counts` is then null and
+ * the message is shown without numbers.
+ */
+type DeviceCapacity = {
+  pausedForDeviceLimit: boolean;
+  counts: { limit: number; activeCount: number } | null;
+};
+
+const CHANGE_PLAN_HREF = '/billing/plans';
+
+function parseDeviceCapacity(value: unknown): DeviceCapacity | null {
+  if (!value || typeof value !== 'object') return null;
+  const v = value as Record<string, unknown>;
+  if (typeof v.paused !== 'boolean') return null;
+  return {
+    pausedForDeviceLimit: v.paused && v.reason === 'device_limit',
+    counts: typeof v.limit === 'number' && typeof v.activeCount === 'number'
+      ? { limit: v.limit, activeCount: v.activeCount }
+      : null,
+  };
+}
+
+// Supplemental: on any failure the page simply shows no pause message.
+function useDeviceCapacity(): DeviceCapacity | null {
+  const [capacity, setCapacity] = useState<DeviceCapacity | null>(null);
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const res = await fetchWithAuth('/partner/device-capacity', { skipOrgIdInjection: true });
+        if (!res.ok) return;
+        const parsed = parseDeviceCapacity(await res.json());
+        if (active && parsed) setCapacity(parsed);
+      } catch (err) {
+        // No pause reason when the capacity read is unavailable.
+        console.warn('[PlanAndFeaturesPage] device capacity read failed:', err instanceof Error ? err.message : err);
+      }
+    })();
+    return () => { active = false; };
+  }, []);
+  return capacity;
+}
 
 function isExpiredWithinGrace(e: ClientEntitlement, now: number): boolean {
   if (!e.expiresAt || !e.graceUntil) return false;
@@ -39,6 +94,13 @@ function limitPairs(limits: unknown, none: string): string[] {
 export default function PlanAndFeaturesPage() {
   const { t } = useTranslation('settings');
   const { snapshot, loading, failed, reload } = useEntitlements();
+  const capacity = useDeviceCapacity();
+  const billing = useFeaturesStore((s) => s.features.billing);
+  const loadFeatures = useFeaturesStore((s) => s.load);
+  useEffect(() => { void loadFeatures(); }, [loadFeatures]);
+  const partnerPreviews = useFeaturesStore((s) => s.partnerPreviews);
+  const loadPartnerPreviews = useFeaturesStore((s) => s.loadPartnerPreviews);
+  useEffect(() => { void loadPartnerPreviews(); }, [loadPartnerPreviews]);
 
   const features: Record<EntitlementKey, { label: string; why: string }> = {
     onboarding_supervisor: {
@@ -85,7 +147,32 @@ export default function PlanAndFeaturesPage() {
         icon={<BadgeCheck className="h-5 w-5" />}
         title={t('planAndFeatures.heading')}
         description={t('planAndFeatures.description')}
+        actions={billing ? (
+          <a
+            href={CHANGE_PLAN_HREF}
+            className="rounded-md border px-3 py-1.5 text-sm font-medium hover:bg-muted"
+            data-testid="plan-change-link"
+          >
+            {t('planAndFeatures.changePlan')}
+          </a>
+        ) : undefined}
       />
+
+      {capacity?.pausedForDeviceLimit && (
+        <div
+          className="rounded-md border border-amber-500/40 bg-amber-500/5 px-4 py-3 text-sm"
+          role="status"
+          data-testid="plan-enrollment-paused"
+        >
+          {capacity.counts
+            ? t('planAndFeatures.enrollmentPaused', {
+              active: formatNumber(capacity.counts.activeCount),
+              limit: formatNumber(capacity.counts.limit),
+            })
+            : t('planAndFeatures.enrollmentPausedNoCounts')}
+          {billing && ` ${t('planAndFeatures.enrollmentPausedChangePlan')}`}
+        </div>
+      )}
 
       {failed && !snapshot ? (
         <div
@@ -204,6 +291,36 @@ export default function PlanAndFeaturesPage() {
             </table>
           </div>
         </>
+      )}
+
+      {partnerPreviews.length > 0 && (
+        <section className="space-y-3" data-testid="plan-preview-features" aria-labelledby="plan-preview-features-heading">
+          <div>
+            <h2 id="plan-preview-features-heading" className="text-base font-semibold">
+              {t('planAndFeatures.previews.heading')}
+            </h2>
+            <p className="mt-1 max-w-prose text-sm text-muted-foreground">{t('planAndFeatures.previews.description')}</p>
+            <p className="mt-1 max-w-prose text-sm text-amber-700 dark:text-amber-400">{t('planAndFeatures.previews.unsupported')}</p>
+          </div>
+          <ul className="divide-y rounded-md border">
+            {partnerPreviews.map((preview) => (
+              <li
+                key={preview.key}
+                className="flex flex-wrap items-baseline justify-between gap-2 px-4 py-3 text-sm"
+                data-testid={`plan-preview-feature-${preview.key}`}
+              >
+                <span className="font-medium">
+                  {t(/* i18n-dynamic */ `admin:previewFeatures.features.${preview.key}.name`, {
+                    defaultValue: HIDDEN_FEATURE_LABELS[preview.key]?.name ?? preview.key,
+                  })}
+                </span>
+                <span className="text-xs text-muted-foreground">
+                  {t('planAndFeatures.previews.since', { date: formatDate(preview.enabledAt) })}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
     </div>
   );

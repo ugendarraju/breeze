@@ -17,12 +17,12 @@
     "dashboard": "Dashboard",
     "devices": "Dispositivi e asset",
     "alerts": "Avvisi",
-    "approvals": "Approvazioni",
+    "approvals": "Approvazioni di azioni",
     "pendingApprovals": "{{count}} approvazioni in attesa",
     "pendingApprovals_one": "{{count}} approvazione in attesa",
     "pendingApprovals_other": "{{count}} approvazioni in attesa",
     "tickets": "Ticket",
-    "incidents": "Incidenti di sicurezza",
+    "incidents": "Risposta di sicurezza",
     "remoteAccess": "Accesso remoto",
     "scripts": "Script",
     "patches": "Patch",
@@ -30,8 +30,12 @@
     "oneDrive": "OneDrive",
     "aiForOffice": "Breeze AI for Office",
     "networkMonitor": "Rete",
+    "printers": "Stampanti",
     "jobs": "Attività",
     "flows": "Flussi",
+    "previewTag": "Anteprima",
+    "automations": "Automazioni",
+    "automationsSections": "Sezioni delle automazioni",
     "monitoring": "Monitoraggio",
     "networkDiscovery": "Rilevamento rete",
     "edr": "EDR",
@@ -68,7 +72,6 @@
     "toolSources": "Fonti degli strumenti",
     "aiAgents": "Agenti AI",
     "customFields": "Campi personalizzati",
-    "savedFilters": "Filtri salvati",
     "moreSettings": "Altre impostazioni",
     "users": "Utenti",
     "roles": "Ruoli",
@@ -97,7 +100,7 @@
     "softwareInventory": "Inventario software",
     "softwarePolicies": "Criteri software",
     "securityOverview": "Panoramica",
-    "aiRisk": "Rischio IA",
+    "aiRisk": "Governance dell'IA",
     "deviceBackup": "Backup dispositivi",
     "sectionServiceDesk": "Service desk",
     "serviceManagement": "Gestione servizi",
@@ -106,6 +109,7 @@
     "securityScans": "Scansioni IOC",
     "system": "Sistema",
     "monitorConversion": "Conversione monitor",
+    "previewFeatures": "Funzionalità in anteprima",
     "timeSync": "Sincronizzazione dell’ora",
     "aiModels": "Modelli di IA",
     "autopay": "Autopay",
@@ -113,7 +117,7 @@
     "ticketsIncidents": "Incidenti",
     "ticketsServiceRequests": "Richieste di servizio",
     "ticketsProblems": "Problemi",
-    "ticketsChanges": "Modifiche",
+    "ticketsChanges": "Richieste di modifica",
     "endpointMessages": "Messaggi",
     "securityDetectionRules": "Regole di rilevamento",
     "planAndFeatures": "Piano e funzionalità",
@@ -238,10 +242,6 @@
     },
     "help": "Assistenza",
     "more": "Altro",
-    "alpha": {
-      "label": "Alpha",
-      "disclaimer": "Questa funzionalità è in accesso anticipato. Il comportamento potrebbe cambiare e alcune operazioni potrebbero non funzionare come previsto. Non è consigliata per l'uso in produzione senza test."
-    },
     "mcp": {
       "connecting": "Stai connettendo un agente AI?",
       "title": "Indirizza qui il tuo agente AI",
@@ -495,28 +495,6 @@
       "any": "Qualsiasi (OR)",
       "remove": "Rimuovi gruppo"
     },
-    "saved": {
-      "title": "Filtri salvati",
-      "edit": "Modifica filtro",
-      "create": "Crea filtro",
-      "new": "Nuovo filtro",
-      "nameRequired": "Il nome è obbligatorio",
-      "namePlaceholder": "ad esempio, Windows Server",
-      "description": "Descrizione (facoltativa)",
-      "descriptionPlaceholder": "Descrivi cosa deve intercettare questo filtro",
-      "conditions": "Condizioni",
-      "saveChanges": "Salva modifiche",
-      "search": "Filtri di ricerca...",
-      "noMatches": "Nessun filtro corrisponde alla tua ricerca",
-      "empty": "Nessun filtro ancora salvato. Creane uno da riutilizzare tra gruppi e distribuzioni.",
-      "createFirst": "Crea il tuo primo filtro",
-      "created": "Creato {{date}}",
-      "deleteConfirm": "Eliminare questo filtro?",
-      "duplicate": "Duplicato",
-      "saveFailed": "Impossibile salvare il filtro",
-      "deleteFailed": "Impossibile eliminare il filtro",
-      "ownerOrgHint": "I filtri salvati appartengono a un'organizzazione. Scegli a quale appartiene questo filtro."
-    },
     "targets": {
       "modes": {
         "all": "Tutti i dispositivi",
@@ -532,10 +510,11 @@
       "selectedGroups": "{{count}} gruppi selezionati",
       "noGroups": "Nessun gruppo di dispositivi disponibile",
       "deviceCount": "{{count}} dispositivi",
-      "loadSaved": "Carica filtro salvato:",
-      "select": "Seleziona",
       "dynamic": "Dinamico",
-      "refusedGroup": "Non disponibile come destinazione: le regole di questo gruppo si basano su campi che il dispositivo stesso segnala ({{fields}})."
+      "refusedGroup": "Non disponibile come destinazione: le regole di questo gruppo si basano su campi che il dispositivo stesso segnala ({{fields}}).",
+      "savedGroupNotSelected": "\"{{name}}\" è stato salvato come gruppo di dispositivi ma non selezionato: la destinazione resta questo filtro.",
+      "unavailableGroup": "Non disponibile come destinazione qui (gruppo {{id}}). Deselezionalo per rimuoverlo.",
+      "savedGroupNotPartnerWide": "Qui solo i gruppi di dispositivi a livello di partner possono essere destinazioni."
     },
     "preview": {
       "title": "Dispositivi corrispondenti",
@@ -722,7 +701,8 @@
         "switched": "Passato a {{name}}",
         "linkedOrgUnavailable": "L’organizzazione collegata non è disponibile. Viene mostrata la selezione corrente."
       },
-      "fleetView": "Visualizzazione flotta · {{count}} organizzazioni",
+      "fleetView_one": "Visualizzazione flotta \u00b7 {{count}} organizzazione",
+      "fleetView_other": "Visualizzazione flotta \u00b7 {{count}} organizzazioni",
       "noSelection": "Seleziona organizzazione",
       "searchOrganizations": "Cerca organizzazioni…",
       "noMatches": "Nessuna organizzazione corrisponde",
@@ -804,6 +784,7 @@
         "devices": "Dispositivi",
         "scripts": "Script",
         "alerts": "Avvisi",
+        "pages": "Pagine",
         "users": "Utenti",
         "settings": "Impostazioni",
         "recent-devices": "Dispositivi recenti",
@@ -823,7 +804,9 @@
         "wispHome": "Apri Wisp",
         "wispHomeDescription": "Vai alla tua home di Wisp"
       },
-      "numberHint": "{{mod}}1–9 per aprire"
+      "numberHint": "{{mod}}1–9 per aprire",
+      "thisCustomerOnly": "Solo questo cliente",
+      "partnerWide": "Intero partner"
     },
     "notifications": {
       "title": "Notifiche",
@@ -835,6 +818,8 @@
       "unread_other": "{{count}} non lette",
       "markAllRead": "Segna tutto letto",
       "markAllUnread": "Segna tutto come non letto",
+      "muteSound": "Disattiva suono approvazioni",
+      "unmuteSound": "Attiva suono approvazioni",
       "confirmClear": "Conferma cancellazione",
       "clearAll": "Cancella tutto",
       "loading": "Caricamento notifiche...",
@@ -910,12 +895,13 @@
       "queue": {
         "next": "Ticket successivo",
         "previous": "Ticket precedente",
-        "open": "Apri il ticket a pagina intera",
+        "open": "Apri il ticket (dopo una risoluzione: il successivo proposto)",
         "toggleBulk": "Aggiungi o rimuovi dalla selezione multipla",
         "assignMe": "Assegna a me",
         "reply": "Scrivi una risposta",
         "internal": "Scrivi una nota interna",
-        "resolve": "Risolvi con una nota"
+        "resolve": "Risolvi con una nota",
+        "back": "Torna alla coda"
       }
     }
   },
@@ -1251,11 +1237,7 @@
         "sections": {
           "basicInformation": "Informazioni di base",
           "connectionDetails": "Dettagli di connessione",
-          "credentials": "Credenziali",
-          "syncSettings": "Sincronizzazione dei ticket"
-        },
-        "sync": {
-          "unavailable": "La sincronizzazione dei ticket non è ancora disponibile. Le connessioni possono essere testate e usate per importare aziende come organizzazioni; nessun dato dei ticket viene scambiato tra Breeze e il tuo PSA."
+          "credentials": "Credenziali"
         },
         "testDirtyHint": "Salva prima di procedere: il test verifica le credenziali memorizzate, non le modifiche non salvate.",
         "validation": {
@@ -1343,7 +1325,7 @@
           "successTitle": "Connessione riuscita",
           "testing": "Test {{name}}",
           "title": "Risultato del test di connessione",
-          "verifyHelp": "Verifica le credenziali e le autorizzazioni API per questa connessione."
+          "verifyHelp": "Verifica l'indirizzo del server, le credenziali e le autorizzazioni API di questa connessione."
         },
         "title": "Integrazioni PSA"
       },
@@ -1461,6 +1443,10 @@
           "deviceOnline": {
             "description": "Attivato quando un dispositivo si connette.",
             "label": "Dispositivo online"
+          },
+          "deviceReinstallSuspected": {
+            "description": "Si attiva quando un dispositivo appena registrato sembra una reinstallazione di un record di dispositivo esistente e inattivo.",
+            "label": "Possibile reinstallazione del dispositivo"
           },
           "deviceReinstalled": {
             "description": "Si attiva quando una macchina reinstallata viene ricollegata al record del dispositivo esistente.",
@@ -2384,7 +2370,7 @@
         },
         "loading": "Caricamento incidenti...",
         "tryAgain": "Riprova",
-        "title": "Incidenti di sicurezza",
+        "title": "Risposta di sicurezza",
         "description": "Tieni traccia degli incidenti e dei risultati EDR nelle tue organizzazioni.",
         "filters": {
           "tracked": "Monitorati",
@@ -2408,6 +2394,8 @@
           "closed": "chiuso"
         },
         "viewInSource": "Visualizza in {{source}}",
+        "disconnectedIntegration": "Integrazione disconnessa",
+        "disconnectedIntegrationTooltip": "Sincronizzato da un'integrazione che non è più collegata",
         "promoteFromEdr": "Promuovi dalla vista EDR.",
         "pagination": "Pagina {{page}} di {{totalPages}} ({{total}} totale)",
         "previous": "Precedente",
@@ -2466,6 +2454,7 @@
           "invalidTimeRange": "L'ora di inizio deve essere precedente all'ora di fine.",
           "searchFailed": "Impossibile cercare nei log",
           "saveFailed": "Impossibile salvare la query",
+          "savedQueriesFailed": "Impossibile caricare le query salvate.",
           "noRowsExport": "Nessuna riga da esportare."
         },
         "savePrompt": "Dai un nome a questa query salvata:",
@@ -2485,10 +2474,14 @@
         },
         "searchFleetLogs": "Cerca i registri della flotta",
         "saveQuery": "Salva query",
+        "usingSavedFilters": "Questa ricerca usa i filtri salvati.",
+        "customSearch": "Ricerca personalizzata",
+        "savedQueries": "Query salvate",
         "exportCsv": "Esporta CSV",
         "resultsTitle": "Risultati della ricerca",
         "loading": "Caricamento...",
         "resultsCount": "{{shown}} visualizzati su {{total}} totali",
+        "resultsCountWithoutTotal": "{{shown}} visualizzati",
         "table": {
           "timestamp": "Timestamp",
           "level": "Livello",
@@ -2498,6 +2491,7 @@
         "unknownSite": "Sito sconosciuto",
         "empty": "Nessun log corrispondeva ai filtri correnti.",
         "pageCount": "Pagina {{page}} di {{totalPages}}",
+        "currentPage": "Pagina {{page}}",
         "previous": "Precedente"
       }
     },
@@ -2506,7 +2500,8 @@
         "errors": {
           "requestFailed": "Richiesta non riuscita ({{status}})",
           "submissionFailed": "Invio non riuscito ({{status}})",
-          "network": "Errore di rete"
+          "network": "Errore di rete",
+          "notThisBrowser": "Questa richiesta di autorizzazione non può essere completata in questo browser. È stata avviata in un altro browser, è stata sostituita da una richiesta più recente avviata in questo browser, oppure la sessione in cui è stata avviata è terminata o è cambiata. Avvia di nuovo la connessione da questo browser."
         },
         "loading": "Caricamento richiesta di autorizzazione…",
         "signInTitle": "Accedi per continuare",
@@ -2530,6 +2525,8 @@
         "approving": "Approvazione...",
         "approve": "Approva",
         "deny": "Nega",
+        "mfaNextStep": "Per approvare, accedi di nuovo con il secondo fattore oppure configurane prima uno:",
+        "mfaSetupAction": "Configura un secondo fattore",
         "revokeHint": "Puoi revocare questo accesso in qualsiasi momento da Impostazioni → App connesse.",
         "scopeIntro": "Ciò consentirà all'app di:",
         "scopes": {
@@ -2845,6 +2842,27 @@
         "admin": "Amministrazione",
         "ai": "Agenti IA"
       }
+    },
+    "mcpToolListMode": {
+      "label": "Elenco degli strumenti MCP",
+      "inherit": "Eredita (predefinito della distribuzione: {{mode}})",
+      "full": "Completo",
+      "progressive": "Progressivo",
+      "mixed": "Più valori",
+      "effective": "Mostrato ora: {{mode}} — {{source}}",
+      "effectiveUnsaved": "Verrà mostrato: {{mode}} — {{source}}",
+      "sourceKey": "impostato su questa chiave",
+      "sourceConnection": "impostato su questa connessione",
+      "sourceDeploymentDefault": "predefinito della distribuzione",
+      "hint": "L’elenco completo mostra tutti gli strumenti. Quello progressivo mostra un piccolo nucleo più la ricerca degli strumenti, per i client che non hanno una ricerca degli strumenti propria. Cambia ciò che viene mostrato, mai ciò che è consentito.",
+      "perKey": "Impostato per chiave. Le organizzazioni non possono sostituirlo.",
+      "perConnection": "Impostato per connessione. Le organizzazioni non possono sostituirlo.",
+      "allConnections": "Si applica a tutte le tue connessioni attive a questa app, in tutti i partner.",
+      "mixedHelp": "Le tue connessioni a questa app hanno valori diversi. Scegline uno da applicare a tutte.",
+      "save": "Salva elenco degli strumenti",
+      "saving": "Salvataggio in corso…",
+      "saved": "Elenco degli strumenti MCP salvato",
+      "saveFailed": "Impossibile salvare l’elenco degli strumenti MCP"
     }
   },
   "whatsNew": {

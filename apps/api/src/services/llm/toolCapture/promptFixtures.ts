@@ -7,6 +7,8 @@ export const HELPER_CAPTURE_FIXTURE: Parameters<typeof buildHelperSystemPrompt>[
   deviceId: '00000000-0000-4000-8000-000000000001',
   orgId: '00000000-0000-4000-8000-000000000002',
   permissionLevel: 'basic',
+  partnerName: 'Capture Fixture Support',
+  requestsAvailable: false,
   osType: 'linux',
   osVersion: 'capture-fixture-os',
   agentVersion: '0.0.0-capture-fixture',
@@ -38,5 +40,5 @@ export const AGENT_ANALYSIS_CAPTURE_FIXTURE: AgentRunPromptContext = {
   agent: { name: 'capture-fixture-analyst', kind: 'triage' },
   device: null,
   profile: 'analysis',
-  analysis: { goal: 'Summarise CPU utilisation across the fleet for the last 7 days.', deviceIds: [], handles: [] },
+  analysis: { goal: 'Summarise CPU utilisation across the fleet for the last 7 days.', deviceIds: [], handles: [], manifest: [], continuation: null, scope: null, exportGrants: null },
 };

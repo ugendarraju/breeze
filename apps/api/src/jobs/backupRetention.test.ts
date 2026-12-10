@@ -1,4 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
+import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,6 +8,7 @@ import { createHash } from 'node:crypto';
 import vm from 'node:vm';
 import { Readable } from 'node:stream';
 import { backupSnapshots } from '../db/schema';
+import { PgDialect } from 'drizzle-orm/pg-core';
 
 // ── Chainable Drizzle mock ────────────────────────────────────────────────
 //
@@ -51,6 +53,9 @@ const mockDb = {
   // selectDistinct call site in backupRetention.ts.
   selectDistinct: vi.fn(() => chainable(selectQueue.shift() ?? [])),
   delete: vi.fn(() => chainable([])),
+  // Raw statements: the device row's key-share lock each retirement takes
+  // first (same order as device purge). Returns no rows.
+  execute: vi.fn(async () => []),
   update: vi.fn((table: unknown) => ({
     set: (payload: Record<string, unknown>) => {
       updateCalls.push({ table, payload });
@@ -199,17 +204,28 @@ vi.mock('../services/backupErasureFence', () => ({
   recordFenceRefsUnreadable: vi.fn(async () => 1),
 }));
 
+// The legal hold in effect now for a device (backup policy or configuration
+// policy) is resolved against real Postgres in
+// backupRetentionRestorable.integration.test.ts; here no policy hold applies
+// unless a test says so.
+const findPolicyBackupLegalHoldMock = vi.fn<(orgId: string, opts?: { deviceId?: string; lockForShare?: boolean }) => Promise<string | null>>(async () => null);
+vi.mock('../services/erasureBackupLegalHold', () => ({
+  findPolicyBackupLegalHoldInContext: findPolicyBackupLegalHoldMock,
+}));
+
 // `fs.realpath` fault injection for coarseStorageSignatureFromKey (review
 // round 2 HOLD item): when `realpathFailWith` is set, the module under test's
 // realpath rejects with that errno for EVERY path; otherwise the real
 // implementation runs (the symlink-alias tests below rely on the real one).
 // Everything else on node:fs/promises passes straight through.
 let realpathFailWith: { code: string; onlyPath?: string } | null = null;
+const realpathCalls: string[] = [];
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return {
     ...actual,
     realpath: async (p: string) => {
+      realpathCalls.push(p);
       if (realpathFailWith && (!realpathFailWith.onlyPath || realpathFailWith.onlyPath === p)) {
         throw Object.assign(new Error(`${realpathFailWith.code}: injected realpath failure, realpath '${p}'`), {
           code: realpathFailWith.code,
@@ -233,9 +249,13 @@ const {
   resolveBackupManifestlessPrefixMaxAgeMs,
   normalizeStorageIdentity,
   orphanManifestSnapshotIds,
+  backupGcResumeCursorFor,
   BACKUP_GC_MAX_CANDIDATE_BUFFER_PER_GROUP,
   fingerprintLiveKeysBySnapshotId,
   listedKeysProvablyAllLive,
+  retentionKeeperId,
+  snapshotsKeptPastExpiry,
+  versionPassCandidates,
 } = await import('./backupRetention');
 const { BackupObjectTooLargeError, MANIFEST_FETCH_MAX_BYTES, MANIFEST_STREAM_MAX_BYTES } = await import('../services/backupSnapshotStorage');
 
@@ -256,6 +276,27 @@ const EVEN_FURTHER_PAST_MANIFESTLESS_THRESHOLD = () =>
 function manifestJson(files: { backupPath: string }[]): string {
   return JSON.stringify({ formatVersion: 2, files });
 }
+
+// Row-retention fixtures. Every retirement first reads the retention groups
+// (every snapshot row of the org, newest first per device and configuration)
+// and, under the candidate's lock, re-reads the group's newest restorable
+// snapshot. `groupWith` puts a newer restorable snapshot in front of the
+// given rows so the scenario under test is not the group's last restorable
+// one; `RESTORABLE_READ` is that snapshot as the lock-time read sees it.
+function groupWith(...rows: { id: string; deviceId: string; configId: string | null }[]) {
+  const keepers = new Map<string, { id: string; deviceId: string; configId: string | null; snapshotId: string; keyLayout: string }>();
+  for (const row of rows) {
+    const key = `${row.deviceId}:${row.configId}`;
+    if (!keepers.has(key)) {
+      keepers.set(key, { id: `newer-${key}`, deviceId: row.deviceId, configId: row.configId, snapshotId: `newer-${key}`, keyLayout: 'legacy_flat' });
+    }
+  }
+  return [...keepers.values(), ...rows];
+}
+const RESTORABLE_READ = [{
+  deviceId: 'device-1', jobId: 'job-newer', snapshotId: 'newer', storageIdentity: 's3::e::b',
+  keyLayout: 'legacy_flat', integrityStatus: 'unattested_legacy', attestation: null,
+}];
 describe('backup retention', () => {
   it('uses retentionDays when no GFS tiers are configured', () => {
     const expiresAt = computeExpiresAt(
@@ -320,7 +361,9 @@ describe('cleanupExpiredSnapshots -- pins + retirement (D18 W01 section 3.2/3.3/
         storageIdentity: 's3::e::b', keyLayout: 'legacy_flat', backupType: 'file',
       },
     ]); // expired query (enumeration pass)
+    selectQueue.push(groupWith({ id: 'snap-expired-1', deviceId: 'device-1', configId: 'config-1' })); // retention groups
     selectQueue.push([{ id: 'snap-expired-1', legalHold: false, isImmutable: false, immutableUntil: null }]); // FOR UPDATE lock
+    selectQueue.push(RESTORABLE_READ); // the group's newest restorable snapshot, re-read under the lock
     selectQueue.push([]); // backup pin -- none
     selectQueue.push([]); // restore pin -- none
     selectQueue.push([]); // recovery pin -- none
@@ -343,7 +386,9 @@ describe('cleanupExpiredSnapshots -- pins + retirement (D18 W01 section 3.2/3.3/
     selectQueue.push([
       { id: 'snap-pinned', snapshotId: 'snap-pinned-provider', deviceId: 'device-1', configId: 'config-1', storageIdentity: 's3::e::b', keyLayout: 'legacy_flat', backupType: 'file' },
     ]); // expired query
+    selectQueue.push(groupWith({ id: 'snap-pinned', deviceId: 'device-1', configId: 'config-1' })); // retention groups
     selectQueue.push([{ id: 'snap-pinned', legalHold: false, isImmutable: false, immutableUntil: null }]); // FOR UPDATE lock
+    selectQueue.push(RESTORABLE_READ); // newest restorable snapshot
     selectQueue.push([{ id: 'job-1' }]); // backup pin -- found, short-circuits
     selectQueue.push([]); // versionBoundSnapshots query
 
@@ -362,7 +407,9 @@ describe('cleanupExpiredSnapshots -- pins + retirement (D18 W01 section 3.2/3.3/
     selectQueue.push([
       { id: 'snap-chain-base', snapshotId: 'snap-chain-base-provider', deviceId: 'device-1', configId: 'config-1', storageIdentity: 's3::e::b', keyLayout: 'legacy_flat', backupType: 'application' },
     ]); // expired query
+    selectQueue.push(groupWith({ id: 'snap-chain-base', deviceId: 'device-1', configId: 'config-1' })); // retention groups
     selectQueue.push([{ id: 'snap-chain-base', legalHold: false, isImmutable: false, immutableUntil: null }]); // FOR UPDATE lock
+    selectQueue.push(RESTORABLE_READ); // newest restorable snapshot
     selectQueue.push([]); // backup pin -- none
     selectQueue.push([]); // restore pin -- none
     selectQueue.push([]); // recovery pin -- none
@@ -382,7 +429,9 @@ describe('cleanupExpiredSnapshots -- pins + retirement (D18 W01 section 3.2/3.3/
     selectQueue.push([
       { id: 'snap-dead-chain', snapshotId: 'snap-dead-chain-provider', deviceId: 'device-1', configId: 'config-1', storageIdentity: 's3::e::b', keyLayout: 'legacy_flat', backupType: 'application' },
     ]); // expired query
+    selectQueue.push(groupWith({ id: 'snap-dead-chain', deviceId: 'device-1', configId: 'config-1' })); // retention groups
     selectQueue.push([{ id: 'snap-dead-chain', legalHold: false, isImmutable: false, immutableUntil: null }]); // FOR UPDATE lock
+    selectQueue.push(RESTORABLE_READ); // newest restorable snapshot
     selectQueue.push([]); // backup pin -- none
     selectQueue.push([]); // restore pin -- none
     selectQueue.push([]); // recovery pin -- none
@@ -402,6 +451,7 @@ describe('cleanupExpiredSnapshots -- pins + retirement (D18 W01 section 3.2/3.3/
     selectQueue.push([
       { id: 'snap-hold', snapshotId: 'snap-hold-provider', deviceId: 'device-1', configId: 'config-1', storageIdentity: 's3::e::b', keyLayout: 'legacy_flat', backupType: 'file' },
     ]); // expired query
+    selectQueue.push(groupWith({ id: 'snap-hold', deviceId: 'device-1', configId: 'config-1' })); // retention groups
     selectQueue.push([{ id: 'snap-hold', legalHold: true, isImmutable: false, immutableUntil: null }]); // FOR UPDATE lock -- held
     selectQueue.push([]); // versionBoundSnapshots query
 
@@ -416,7 +466,9 @@ describe('cleanupExpiredSnapshots -- pins + retirement (D18 W01 section 3.2/3.3/
     selectQueue.push([
       { id: 'snap-unresolved', snapshotId: 'snap-unresolved-provider', deviceId: 'device-1', configId: null, storageIdentity: null, keyLayout: 'legacy_flat', backupType: 'file' },
     ]); // expired query
+    selectQueue.push(groupWith({ id: 'snap-unresolved', deviceId: 'device-1', configId: null })); // retention groups
     selectQueue.push([{ id: 'snap-unresolved', legalHold: false, isImmutable: false, immutableUntil: null }]); // FOR UPDATE lock
+    selectQueue.push(RESTORABLE_READ); // newest restorable snapshot
     selectQueue.push([]); // versionBoundSnapshots query
 
     const result = await cleanupExpiredSnapshots('org-1');
@@ -453,6 +505,7 @@ describe('cleanupExpiredSnapshots -- pins + retirement (D18 W01 section 3.2/3.3/
     selectQueue.push([{ id: 's3', legalHold: true, isImmutable: false, immutableUntil: null }]); // s3 lock -- held
     selectQueue.push([{ id: 's4', legalHold: false, isImmutable: true, immutableUntil: future }]); // s4 lock -- immutable
     selectQueue.push([{ id: 's5', legalHold: false, isImmutable: false, immutableUntil: null }]); // s5 lock -- clean
+    selectQueue.push(RESTORABLE_READ); // s5: the group's newest restorable snapshot (s1) still restorable
     selectQueue.push([]); // s5 backup pin -- none
     selectQueue.push([]); // s5 restore pin -- none
     selectQueue.push([]); // s5 recovery pin -- none
@@ -486,6 +539,7 @@ describe('cleanupExpiredSnapshots -- pins + retirement (D18 W01 section 3.2/3.3/
       { ...base, id: 'mv2', snapshotId: 'snap-mv-2', timestamp: new Date('2026-05-04') }, // over cap, chain base
     ]); // versionBoundSnapshots query
     selectQueue.push([{ id: 'mv2', legalHold: false, isImmutable: false, immutableUntil: null }]); // mv2 lock
+    selectQueue.push(RESTORABLE_READ); // mv2: newest restorable snapshot (mv1)
     selectQueue.push([]); // mv2 backup pin -- none
     selectQueue.push([]); // mv2 restore pin -- none
     selectQueue.push([]); // mv2 recovery pin -- none
@@ -513,15 +567,22 @@ describe('cleanupExpiredSnapshots -- pins + retirement (D18 W01 section 3.2/3.3/
       { id: 'snap-fk-blocked', snapshotId: 'snap-blocked', deviceId: 'device-1', configId: 'config-1', storageIdentity: 's3::e::b', keyLayout: 'legacy_flat', backupType: 'file' },
       { id: 'snap-ok', snapshotId: 'snap-2', deviceId: 'device-1', configId: 'config-1', storageIdentity: 's3::e::b', keyLayout: 'legacy_flat', backupType: 'file' },
     ]); // expired query
-    // Row 1 (snap-fk-blocked): lock + 4 pin checks, all clear, then the
-    // delete itself throws.
+    selectQueue.push(groupWith(
+      { id: 'snap-fk-blocked', deviceId: 'device-1', configId: 'config-1' },
+      { id: 'snap-ok', deviceId: 'device-1', configId: 'config-1' },
+    )); // retention groups
+    // Row 1 (snap-fk-blocked): lock + newest restorable re-read + 4 pin
+    // checks, all clear, then the delete itself throws.
     selectQueue.push([{ id: 'snap-fk-blocked', legalHold: false, isImmutable: false, immutableUntil: null }]);
+    selectQueue.push(RESTORABLE_READ); // newest restorable snapshot
     selectQueue.push([]); // backup pin
     selectQueue.push([]); // restore pin
     selectQueue.push([]); // recovery pin
     selectQueue.push([]); // active chain base pin (#5421)
-    // Row 2 (snap-ok): lock + 4 pin checks, all clear, delete succeeds.
+    // Row 2 (snap-ok): lock + newest restorable re-read + 4 pin checks, all
+    // clear, delete succeeds.
     selectQueue.push([{ id: 'snap-ok', legalHold: false, isImmutable: false, immutableUntil: null }]);
+    selectQueue.push(RESTORABLE_READ); // newest restorable snapshot
     selectQueue.push([]); // backup pin
     selectQueue.push([]); // restore pin
     selectQueue.push([]); // recovery pin
@@ -594,7 +655,9 @@ describe('cleanupExpiredSnapshots -- pins + retirement (D18 W01 section 3.2/3.3/
         storageIdentity: 's3::e::b', keyLayout: 'prefixed_flat', keyPrefix: 'msp/acme', backupType: 'file',
       },
     ]); // expired query
+    selectQueue.push(groupWith({ id: 'snap-prefixed', deviceId: 'device-1', configId: 'config-1' })); // retention groups
     selectQueue.push([{ id: 'snap-prefixed', legalHold: false, isImmutable: false, immutableUntil: null }]); // FOR UPDATE lock
+    selectQueue.push(RESTORABLE_READ); // newest restorable snapshot
     selectQueue.push([]); // backup pin
     selectQueue.push([]); // restore pin
     selectQueue.push([]); // recovery pin
@@ -616,8 +679,10 @@ describe('cleanupExpiredSnapshots -- pins + retirement (D18 W01 section 3.2/3.3/
     selectQueue.push([
       { id: 'snap-l', snapshotId: 'snap-l-provider', deviceId: 'device-1', configId: 'config-1', storageIdentity: 's3::e::b', keyLayout: 'legacy_flat', keyPrefix: null, backupType: 'file' },
     ]);
+    selectQueue.push(groupWith({ id: 'snap-l', deviceId: 'device-1', configId: 'config-1' })); // retention groups
     selectQueue.push([{ id: 'snap-l', legalHold: false, isImmutable: false, immutableUntil: null }]);
-    selectQueue.push([], [], [], [], []); // pins, then versionBoundSnapshots
+    selectQueue.push(RESTORABLE_READ); // newest restorable snapshot
+    selectQueue.push([], [], [], [], []); // pins, then the version-pass retention groups
 
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     await cleanupExpiredSnapshots('org-1');
@@ -661,6 +726,119 @@ describe('cleanupExpiredSnapshots -- pins + retirement (D18 W01 section 3.2/3.3/
     expect(result.skippedUnsupportedLayout).toBe(1);
     expect(result.prunedByMaxVersions).toBe(0);
     expect(mockDb.delete).not.toHaveBeenCalled();
+  });
+});
+
+describe('cleanupExpiredSnapshots -- newest restorable snapshot and the hold in effect now', () => {
+  const expiredRow = (id: string, extra: Record<string, unknown> = {}) => ({
+    id, snapshotId: `${id}-provider`, deviceId: 'device-1', configId: 'config-1',
+    storageIdentity: 's3::e::b', keyLayout: 'legacy_flat', backupType: 'file' as const, ...extra,
+  });
+  const unlocked = (id: string) => [{ id, legalHold: false, isImmutable: false, immutableUntil: null }];
+  const readAs = (integrityStatus: string) => [{ ...RESTORABLE_READ[0], integrityStatus }];
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    findPolicyBackupLegalHoldMock.mockResolvedValue(null);
+    selectQueue.length = 0;
+    insertedRows.length = 0;
+  });
+
+  it('keeps an expired row whose own hold flag is clear while a policy hold is in effect for its device', async () => {
+    findPolicyBackupLegalHoldMock.mockResolvedValueOnce('configuration_policy');
+    selectQueue.push([expiredRow('old')]); // expired query
+    selectQueue.push(groupWith({ id: 'old', deviceId: 'device-1', configId: 'config-1' })); // retention groups
+    selectQueue.push(unlocked('old')); // FOR UPDATE lock -- row flag clear
+    selectQueue.push([]); // version-pass retention groups
+
+    const result = await cleanupExpiredSnapshots('org-1');
+
+    expect(result.skippedLegalHold).toBe(1);
+    expect(result.deleted).toBe(0);
+    expect(mockDb.delete).not.toHaveBeenCalled();
+    expect(insertedRows).toEqual([]);
+    // Resolved for the row's own device, with the hold-carrying rows locked.
+    expect(findPolicyBackupLegalHoldMock).toHaveBeenCalledWith('org-1', { deviceId: 'device-1', lockForShare: true });
+  });
+
+  it('never nominates the newest restorable snapshot of a group, even once it has expired', async () => {
+    selectQueue.push([expiredRow('only')]); // expired query
+    selectQueue.push([{ id: 'only', deviceId: 'device-1', configId: 'config-1', snapshotId: 'only-provider', keyLayout: 'legacy_flat' }]); // retention groups
+    selectQueue.push([]); // version-pass retention groups
+
+    const result = await cleanupExpiredSnapshots('org-1');
+
+    expect(result.skippedLastRestorable).toBe(1);
+    expect(result.deleted).toBe(0);
+    expect(mockDb.delete).not.toHaveBeenCalled();
+    expect(selectQueue).toEqual([]); // no lock was taken for it
+  });
+
+  it.each([
+    ['is gone', [] as unknown[]],
+    ['did not match its attestation', readAs('attestation_failed')],
+  ])('keeps the row when, under its lock, the group\'s newest restorable snapshot %s', async (_name, keeperRead) => {
+    selectQueue.push([expiredRow('old')]); // expired query
+    selectQueue.push(groupWith({ id: 'old', deviceId: 'device-1', configId: 'config-1' })); // retention groups
+    selectQueue.push(unlocked('old')); // FOR UPDATE lock
+    selectQueue.push(keeperRead); // newest restorable snapshot, re-read under the lock
+    selectQueue.push([]); // version-pass retention groups
+
+    const result = await cleanupExpiredSnapshots('org-1');
+
+    expect(result.skippedLastRestorable).toBe(1);
+    expect(result.deleted).toBe(0);
+    expect(mockDb.delete).not.toHaveBeenCalled();
+  });
+
+  it('with nothing restorable in the group, retires a refused row only while it is still refused under its lock', async () => {
+    const refused = { id: 'bad', deviceId: 'device-1', configId: 'config-1', snapshotId: 'bad-provider', keyLayout: 'legacy_flat', integrityStatus: 'attestation_failed' };
+    selectQueue.push([expiredRow('bad')]); // expired query
+    selectQueue.push([refused]); // retention groups -- no restorable row
+    selectQueue.push(unlocked('bad')); // FOR UPDATE lock
+    selectQueue.push(readAs('attestation_failed')); // the row itself, still refused
+    selectQueue.push([], [], [], []); // pins
+    selectQueue.push([]); // version-pass retention groups
+
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const first = await cleanupExpiredSnapshots('org-1');
+    expect(first.deleted).toBe(1);
+
+    selectQueue.length = 0;
+    selectQueue.push([expiredRow('bad')]);
+    selectQueue.push([refused]);
+    selectQueue.push(unlocked('bad'));
+    selectQueue.push(readAs('unattested_legacy')); // restorable again by the time its turn came
+    selectQueue.push([]);
+    const second = await cleanupExpiredSnapshots('org-1');
+    log.mockRestore();
+
+    expect(second.skippedLastRestorable).toBe(1);
+    expect(second.deleted).toBe(0);
+  });
+
+  it('version pass: refused rows take no slot, and rows newer than the last counted one stay', async () => {
+    selectQueue.push([]); // expired query -- nothing expired
+    const base = { deviceId: 'd1', configId: 'c1', storageIdentity: 's3::e::b', keyLayout: 'legacy_flat', backupType: 'file' as const, retention: { maxVersions: 1 } };
+    selectQueue.push([
+      { ...base, id: 'f1', snapshotId: 'snap-f1', integrityStatus: 'attestation_failed' }, // refused, newer than the window end: kept
+      { ...base, id: 'g2', snapshotId: 'snap-g2' }, // the one counted version: kept
+      { ...base, id: 'f3', snapshotId: 'snap-f3', integrityStatus: 'attestation_failed' }, // behind the window: retired
+      { ...base, id: 'g4', snapshotId: 'snap-g4' }, // behind the window: retired
+    ]); // version-pass retention groups
+    for (const id of ['f3', 'g4']) {
+      selectQueue.push(unlocked(id), RESTORABLE_READ, [], [], [], []); // lock, newest restorable (g2), 4 pins
+    }
+
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const result = await cleanupExpiredSnapshots('org-1');
+    log.mockRestore();
+
+    expect(result.prunedByMaxVersions).toBe(2);
+    expect(insertedRows).toEqual([
+      expect.objectContaining({ snapshotId: 'snap-f3', reason: 'max_versions' }),
+      expect.objectContaining({ snapshotId: 'snap-g4', reason: 'max_versions' }),
+    ]);
   });
 });
 
@@ -832,6 +1010,95 @@ describe('sweepUnreferencedBackupObjects', () => {
     selectQueue.push(opts.retirements ?? []);
     selectQueue.push(opts.capability ?? []);
   }
+
+  // #12061: a sweep over large manifests ran past the next scheduled tick.
+  // A run now stops between storage identities once its time budget is spent,
+  // and the next run resumes at the identity it stopped at instead of starting
+  // over at the first one (which would starve every identity after it).
+  describe('time budget and resume cursor (#12061)', () => {
+    const second = { id: 'cfg-2', provider: 's3', providerConfig: { bucket: 'other-backups', region: 'us-east-1' } };
+    const listedBuckets = () =>
+      iterateBackupObjectsMock.mock.calls
+        .filter(([input]) => (input as { prefix: string }).prefix === 'snapshots')
+        .map(([input]) => ((input as { providerConfig: { bucket: string } }).providerConfig).bucket);
+
+    it('sweeps every identity and reports no resume cursor when the budget is not spent', async () => {
+      pushRunLevel([destination, second]);
+      pushIdentity();
+      pushIdentity();
+
+      const result = await sweepUnreferencedBackupObjects({ deadlineMs: Date.now() + 60_000 });
+
+      expect(listedBuckets()).toEqual(['backups', 'other-backups']);
+      expect(result.resumeCursor).toBeUndefined();
+    });
+
+    it('stops after the first identity once the deadline has passed, and names the next one to resume at', async () => {
+      pushRunLevel([destination, second]);
+      pushIdentity();
+
+      const result = await sweepUnreferencedBackupObjects({ deadlineMs: Date.now() - 1 });
+
+      // At least one identity always runs, so a run makes progress however small the budget.
+      expect(listedBuckets()).toEqual(['backups']);
+      expect(result.resumeCursor).toBe(backupGcResumeCursorFor(identityKeyFor(second)));
+    });
+
+    it('resumes at the cursor identity, then wraps around to the ones before it', async () => {
+      pushRunLevel([destination, second]);
+      pushIdentity();
+      pushIdentity();
+
+      const result = await sweepUnreferencedBackupObjects({
+        resumeCursor: backupGcResumeCursorFor(identityKeyFor(second)),
+      });
+
+      expect(listedBuckets()).toEqual(['other-backups', 'backups']);
+      expect(result.resumeCursor).toBeUndefined();
+    });
+
+    it('advances across runs: each budget-stopped run picks up where the previous one stopped', async () => {
+      const third = { id: 'cfg-3', provider: 's3', providerConfig: { bucket: 'third-backups', region: 'us-east-1' } };
+
+      pushRunLevel([destination, second, third]);
+      pushIdentity();
+      const first = await sweepUnreferencedBackupObjects({ deadlineMs: Date.now() - 1 });
+      expect(listedBuckets()).toEqual(['backups']);
+      expect(first.resumeCursor).toBe(backupGcResumeCursorFor(identityKeyFor(second)));
+
+      iterateBackupObjectsMock.mockClear();
+      pushRunLevel([destination, second, third]);
+      pushIdentity();
+      const next = await sweepUnreferencedBackupObjects({ deadlineMs: Date.now() - 1, resumeCursor: first.resumeCursor });
+      expect(listedBuckets()).toEqual(['other-backups']);
+      expect(next.resumeCursor).toBe(backupGcResumeCursorFor(identityKeyFor(third)));
+
+      iterateBackupObjectsMock.mockClear();
+      pushRunLevel([destination, second, third]);
+      pushIdentity();
+      pushIdentity();
+      pushIdentity();
+      const last = await sweepUnreferencedBackupObjects({ resumeCursor: next.resumeCursor });
+      expect(listedBuckets()).toEqual(['third-backups', 'backups', 'other-backups']);
+      expect(last.resumeCursor).toBeUndefined();
+    });
+
+    it('starts from the first identity when the cursor names one that no longer exists', async () => {
+      pushRunLevel([destination, second]);
+      pushIdentity();
+      pushIdentity();
+
+      await sweepUnreferencedBackupObjects({ resumeCursor: backupGcResumeCursorFor('s3::gone::bucket') });
+
+      expect(listedBuckets()).toEqual(['backups', 'other-backups']);
+    });
+
+    it('does not put the storage identity itself in the cursor', () => {
+      const cursor = backupGcResumeCursorFor(identityKeyFor(second));
+      expect(cursor).not.toContain('other-backups');
+      expect(cursor).toMatch(/^[0-9a-f]{32}$/);
+    });
+  });
 
   describe('snapshot key layout barrier', () => {
     const second = { id: 'cfg-2', provider: 's3', providerConfig: { bucket: 'other-backups', region: 'us-east-1' } };
@@ -1849,7 +2116,9 @@ describe('sweepUnreferencedBackupObjects', () => {
     it('local: a bare FILE under snapshots/ is reclaimed like before and never stalls later groups (no ENOTDIR re-list)', async () => {
       const actualStorage = await vi.importActual<typeof import('../services/backupSnapshotStorage')>('../services/backupSnapshotStorage');
       iterateBackupObjectsMock.mockImplementation(actualStorage.iterateBackupObjectsUnderPrefix);
-      const realDir = await mkdtemp(join(tmpdir(), 'breeze-gc-bare-'));
+      const operatorRoot = await mkdtemp(join(tmpdir(), 'breeze-gc-bare-'));
+      const realDir = join(operatorRoot, 'org-local', 'cfg-bare');
+      vi.stubEnv('BACKUP_LOCAL_ROOT', operatorRoot);
       await mkdir(join(realDir, 'snapshots', 'zpart', 'files'), { recursive: true });
       const bareFile = join(realDir, 'snapshots', 'README');
       const partFile = join(realDir, 'snapshots', 'zpart', 'files', 'a.dat');
@@ -1859,7 +2128,7 @@ describe('sweepUnreferencedBackupObjects', () => {
       await utimes(bareFile, old, old);
       await utimes(partFile, old, old);
 
-      pushRunLevel([{ id: 'cfg-bare', provider: 'local', providerConfig: { path: realDir } }]);
+      pushRunLevel([{ id: 'cfg-bare', orgId: 'org-local', provider: 'local', providerConfig: { path: realDir } }]);
       pushIdentity();
       deleteBackupObjectKeysMock.mockImplementation(async ({ keys }: { keys: string[] }) => ({ deletedKeys: keys, failedKeys: [] }));
 
@@ -1869,6 +2138,7 @@ describe('sweepUnreferencedBackupObjects', () => {
         result = await sweepUnreferencedBackupObjects();
       } finally {
         error.mockRestore();
+        vi.unstubAllEnvs();
       }
 
       const deletedKeys = deleteBackupObjectKeysMock.mock.calls.flatMap((c) => (c[0] as { keys: string[] }).keys).sort();
@@ -2076,6 +2346,63 @@ describe('sweepUnreferencedBackupObjects', () => {
     expect(result.deleted).toBe(1);
     expect(result.skippedIdentities).toBe(0);
     expect(result.blockedIdentities).toBe(0);
+  });
+
+  // #13226 (W05a Task 3): a Hyper-V checkpoint backup uploads every disk of
+  // the chain, bases included, and lists each in manifest `files[]`; no
+  // attachment names a base disk. GC must mark every `files[].backupPath`
+  // live, ancestors included, or it sweeps the base of a differencing chain.
+  // The expected keys are literals, not derived from the fixture, so a
+  // manifest that drops an entry is caught rather than mirrored.
+  describe('hyperv_checkpoint manifest (#13226)', () => {
+    const CHECKPOINT_SNAPSHOT_ID = 'hyperv-app01-1764867000-a1b2c3d4';
+    const EXPECTED_CHECKPOINT_KEYS = [
+      'snapshots/hyperv-app01-1764867000-a1b2c3d4/files/Virtual Hard Disks/APP01.vhdx',
+      'snapshots/hyperv-app01-1764867000-a1b2c3d4/files/Virtual Hard Disks/APP01_6E1D2C3B-4A59-4F68-9C7B-8D0E1F2A3B4C.avhdx',
+      'snapshots/hyperv-app01-1764867000-a1b2c3d4/files/Virtual Hard Disks/data.vhdx',
+      'snapshots/hyperv-app01-1764867000-a1b2c3d4/files/Virtual Hard Disks/data~3.vhdx',
+      'snapshots/hyperv-app01-1764867000-a1b2c3d4/files/Virtual Machines/3F2504E0-4F89-41D3-9A0C-0305E82C3301.vmcx',
+      'snapshots/hyperv-app01-1764867000-a1b2c3d4/files/Virtual Machines/3F2504E0-4F89-41D3-9A0C-0305E82C3301.vmgs',
+      'snapshots/hyperv-app01-1764867000-a1b2c3d4/files/Virtual Machines/3F2504E0-4F89-41D3-9A0C-0305E82C3301.VMRS',
+    ];
+    const CHECKPOINT_MANIFEST_KEY = 'snapshots/hyperv-app01-1764867000-a1b2c3d4/manifest.json';
+    const UNLISTED_KEY = 'snapshots/hyperv-app01-1764867000-a1b2c3d4/files/Virtual Hard Disks/stale-upload.vhdx';
+    const checkpointFixtureText = readFileSync(
+      new URL('../../../../packages/shared/src/validators/__fixtures__/hyperv-checkpoint-manifest.v1.json', import.meta.url),
+      'utf8',
+    );
+
+    it('marks every disk of a hyperv_checkpoint manifest live', async () => {
+      pushRunLevel([destination]);
+      pushIdentity({ retained: [{ snapshotId: CHECKPOINT_SNAPSHOT_ID }] });
+
+      const served = checkpointFixtureText;
+      fetchBackupObjectTextMock.mockImplementation(async ({ key }) => {
+        if (key === CHECKPOINT_MANIFEST_KEY) return served;
+        throw notFoundError();
+      });
+
+      const old = new Date(Date.now() - 72 * 60 * 60 * 1000); // past the 48h grace
+      rootListingMock.mockResolvedValueOnce([
+        { key: CHECKPOINT_MANIFEST_KEY, lastModified: old },
+        ...EXPECTED_CHECKPOINT_KEYS.map((key) => ({ key, lastModified: old })),
+        { key: UNLISTED_KEY, lastModified: old },
+      ]);
+      deleteBackupObjectKeysMock.mockImplementation(async ({ keys }: { keys: string[] }) => ({
+        deletedKeys: keys,
+        failedKeys: [],
+      }));
+
+      const result = await sweepUnreferencedBackupObjects();
+
+      const deleted = deleteBackupObjectKeysMock.mock.calls.flatMap((call) => (call[0] as { keys: string[] }).keys);
+      for (const key of EXPECTED_CHECKPOINT_KEYS) expect(deleted).not.toContain(key);
+      expect(deleted).not.toContain(CHECKPOINT_MANIFEST_KEY);
+      expect(deleted).toEqual([UNLISTED_KEY]);
+      expect(result.deleted).toBe(1);
+      expect(result.skippedIdentities).toBe(0);
+      expect(result.blockedIdentities).toBe(0);
+    });
   });
 
   it('marks snapshots/<id>/layout.json live without fetching it, so the sweep never deletes a retained layout manifest', async () => {
@@ -2557,6 +2884,29 @@ describe('sweepUnreferencedBackupObjects', () => {
     expect(result.deleted).toBe(1);
   });
 
+  it('#12061: a run stopped by the deletion cap names the next identity, so the next run resumes there', async () => {
+    process.env.BACKUP_GC_MAX_DELETES_PER_RUN = '1';
+    const second = { id: 'cfg-2', provider: 's3', providerConfig: { bucket: 'other-backups', region: 'us-east-1' } };
+
+    pushRunLevel([destination, second]);
+    pushIdentity({ retained: [{ snapshotId: 'B' }] });
+
+    fetchBackupObjectTextMock.mockResolvedValueOnce(manifestJson([]));
+    const old = JUST_PAST_MANIFESTLESS_THRESHOLD();
+    rootListingMock.mockResolvedValueOnce([
+      { key: 'snapshots/B/manifest.json', lastModified: old },
+      { key: 'snapshots/A/files/orphan-1.dat', lastModified: old },
+    ]);
+    deleteBackupObjectKeysMock.mockResolvedValueOnce({ deletedKeys: ['snapshots/A/files/orphan-1.dat'], failedKeys: [] });
+
+    const result = await sweepUnreferencedBackupObjects();
+
+    expect(result.deleted).toBe(1);
+    // The second identity was not listed this run; it is where the next run starts.
+    expect(rootListingMock).toHaveBeenCalledTimes(1);
+    expect(result.resumeCursor).toBe(backupGcResumeCursorFor(identityKeyFor(second)));
+  });
+
   it('grace window matches the default 48h', () => {
     expect(resolveBackupGcGraceMs()).toBe(48 * 60 * 60 * 1000);
   });
@@ -2713,6 +3063,16 @@ describe('sweepUnreferencedBackupObjects', () => {
       expect(result.deleted).toBe(0);
       expect(result.skippedIdentities).toBe(1);
       expect(result.blockedIdentities).toBe(0);
+    });
+
+    it('#12061: a run blocked by an unattributed row keeps the caller\'s resume cursor (nothing was visited)', async () => {
+      pushRunLevel([destination], [{ id: 'orphan-snap-1' }]);
+      const kept = await sweepUnreferencedBackupObjects({ resumeCursor: 'cursor-from-last-run' });
+      expect(kept.resumeCursor).toBe('cursor-from-last-run');
+
+      pushRunLevel([destination], [{ id: 'orphan-snap-1' }]);
+      const none = await sweepUnreferencedBackupObjects();
+      expect(none.resumeCursor).toBeUndefined();
     });
 
     it('belt-and-braces: fail-closed-skips every identity that coarsely collides on bucket+host despite normalizeStorageIdentity keeping them apart', async () => {
@@ -3746,14 +4106,14 @@ describe('sweepUnreferencedBackupObjects', () => {
       }
     });
 
-    it('defers a local identity whose config path is a symlink alias of a stale/unreachable identity\'s real directory', async () => {
+    it('does not defer a local destination because a stale identity\'s stored path resolves to the same directory (local destinations are swept per configuration)', async () => {
       const realDir = await mkdtemp(join(tmpdir(), 'breeze-gc-real-'));
       const linkPath = join(tmpdir(), `breeze-gc-link-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
       await symlink(realDir, linkPath, 'dir');
 
       const destinationViaSymlink = { id: 'cfg-link', provider: 'local', providerConfig: { path: linkPath } };
-      const newKey = normalizeStorageIdentity('local', destinationViaSymlink.providerConfig); // local::<linkPath> — path.resolve is lexical, does NOT follow the symlink
-      const staleKey = `local::${realDir}`; // a stale identity recorded directly against the REAL directory
+      const newKey = normalizeStorageIdentity('local', destinationViaSymlink.providerConfig);
+      const staleKey = `local::${realDir}`;
 
       selectQueue.push([]); // unattributedRows
       selectQueue.push([destinationViaSymlink]); // destinations
@@ -3762,26 +4122,13 @@ describe('sweepUnreferencedBackupObjects', () => {
         { storageIdentity: newKey, count: 1 },
       ]); // identityUsage
       pushIdentity();
+      rootListingMock.mockResolvedValueOnce([]);
+      realpathCalls.length = 0;
 
-      fetchBackupObjectTextMock.mockResolvedValueOnce(manifestJson([]));
-      const old = new Date(Date.now() - 30 * DAY_MS);
-      rootListingMock.mockResolvedValueOnce([
-        { key: 'snapshots/OLDORPHAN/manifest.json', lastModified: old },
-      ]);
-
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-      try {
-        const result = await sweepUnreferencedBackupObjects();
-        expect(deleteBackupObjectKeysMock).not.toHaveBeenCalled();
-        expect(result.deferredIdentities).toBe(1);
-        expect(
-          warn.mock.calls.some(([msg]) =>
-            String(msg).includes(newKey) && String(msg).includes('aliases a stale/unreachable identity'),
-          ),
-        ).toBe(true);
-      } finally {
-        warn.mockRestore();
-      }
+      const result = await sweepUnreferencedBackupObjects();
+      expect(result.deferredIdentities).toBe(0);
+      expect(realpathCalls).not.toContain(linkPath);
+      expect(realpathCalls).not.toContain(realDir);
     });
 
     it('does NOT defer an identity whose coarse signature does not match any unreachable identity', async () => {
@@ -3832,22 +4179,13 @@ describe('sweepUnreferencedBackupObjects', () => {
     });
   });
 
-  // Review round 2 (HOLD): coarseStorageSignatureFromKey used to swallow EVERY
-  // fs.realpath error and silently fall back to the lexical key — which is the
-  // same non-symlink-following comparison normalizeStorageIdentity already
-  // does, i.e. the local alias guard added in round 1 silently contributed
-  // nothing in exactly the failure mode it exists for (EACCES / ELOOP / EMFILE
-  // / an NFS hiccup on that run). It now fails closed: an unresolvable local
-  // root defers the identity for the run, logs key + errno, and escalates.
-  describe('review round 2: fs.realpath failure on a local root fails closed (defers, logs, escalates)', () => {
-    // Arrange a local identity with a 30-day-old, row-less, manifest-only
-    // prefix — under the NON-deferred algorithm this is abandoned orphan
-    // garbage and gets reclaimed; under the deferred algorithm every listed
-    // manifest is a root and nothing is deleted. So "was anything deleted?"
-    // is the discriminating observable.
-    async function arrangeLocalIdentityWithReclaimableOrphan() {
-      const realDir = await mkdtemp(join(tmpdir(), 'breeze-gc-realpath-'));
-      const localDestination = { id: 'cfg-local', provider: 'local', providerConfig: { path: realDir } };
+  // A local destination's stored path is the agent's path on the device. The
+  // sweep reads a local destination only from its own operator directory and
+  // never resolves the stored path on the server, so that path can neither
+  // defer nor block the sweep.
+  describe('local destinations: the stored path is never resolved on the API server', () => {
+    async function arrangeLocalIdentityWithReclaimableOrphan(storedPath: string) {
+      const localDestination = { id: 'cfg-local', provider: 'local', providerConfig: { path: storedPath } };
       const key = normalizeStorageIdentity('local', localDestination.providerConfig);
       pushRunLevel([localDestination]);
       pushIdentity();
@@ -3855,40 +4193,28 @@ describe('sweepUnreferencedBackupObjects', () => {
       rootListingMock.mockResolvedValueOnce([
         { key: 'snapshots/OLDORPHAN/manifest.json', lastModified: new Date(Date.now() - 30 * DAY_MS) },
       ]);
-      return { key, realDir };
+      deleteBackupObjectKeysMock.mockResolvedValueOnce({ deletedKeys: ['snapshots/OLDORPHAN/manifest.json'], failedKeys: [] });
+      return key;
     }
 
-    it.each(['EACCES', 'ELOOP', 'EMFILE'])('%s from realpath on a CURRENT local root defers the identity, deletes nothing, logs key+code, and escalates', async (code) => {
-      const { key } = await arrangeLocalIdentityWithReclaimableOrphan();
-      realpathFailWith = { code };
+    it('a realpath that fails for every path neither defers nor blocks a local destination', async () => {
+      const storedPath = await mkdtemp(join(tmpdir(), 'breeze-gc-stored-'));
+      await arrangeLocalIdentityWithReclaimableOrphan(storedPath);
+      realpathFailWith = { code: 'EACCES' };
+      realpathCalls.length = 0;
 
-      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-      let result;
-      let errorMessages: string[];
-      try {
-        result = await sweepUnreferencedBackupObjects();
-        errorMessages = error.mock.calls.map(([msg]) => String(msg));
-      } finally {
-        error.mockRestore();
-        warn.mockRestore();
-      }
+      const result = await sweepUnreferencedBackupObjects();
 
-      expect(deleteBackupObjectKeysMock).not.toHaveBeenCalled();
-      expect(result.deferredIdentities).toBe(1);
-      expect(result.skippedIdentities).toBe(0);
+      expect(deleteBackupObjectKeysMock).toHaveBeenCalled();
+      expect(result.deferredIdentities).toBe(0);
       expect(result.blockedIdentities).toBe(0);
-      expect(errorMessages.some((msg) => msg.includes(key) && msg.includes(code))).toBe(true);
-      expect(captureExceptionMock).toHaveBeenCalledTimes(1);
-      const [err] = captureExceptionMock.mock.calls[0]!;
-      expect(err).toBeInstanceOf(Error);
-      expect((err as Error).message).toContain(key);
-      expect((err as Error).message).toContain(code);
+      expect(captureExceptionMock).not.toHaveBeenCalled();
+      expect(realpathCalls).not.toContain(storedPath);
     });
 
-    it('control: with realpath healthy the same arrangement reclaims the orphan (proves the deferral above is the realpath guard, not the fixture)', async () => {
-      await arrangeLocalIdentityWithReclaimableOrphan();
-      deleteBackupObjectKeysMock.mockResolvedValueOnce({ deletedKeys: ['snapshots/OLDORPHAN/manifest.json'], failedKeys: [] });
+    it('a destination whose stored path does not exist on the API server is swept normally', async () => {
+      const devicePath = join(tmpdir(), `breeze-gc-device-only-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+      await arrangeLocalIdentityWithReclaimableOrphan(devicePath);
 
       const result = await sweepUnreferencedBackupObjects();
 
@@ -3897,165 +4223,12 @@ describe('sweepUnreferencedBackupObjects', () => {
       expect(captureExceptionMock).not.toHaveBeenCalled();
     });
 
-    it('ENOENT on a CURRENT local root also defers (nothing to reclaim if fresh; exactly right if the mount is missing) but does NOT page Sentry', async () => {
-      const missingDir = join(tmpdir(), `breeze-gc-missing-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
-      const localDestination = { id: 'cfg-local', provider: 'local', providerConfig: { path: missingDir } };
-      pushRunLevel([localDestination]);
-      pushIdentity();
-      fetchBackupObjectTextMock.mockResolvedValueOnce(manifestJson([]));
-      rootListingMock.mockResolvedValueOnce([
-        { key: 'snapshots/OLDORPHAN/manifest.json', lastModified: new Date(Date.now() - 30 * DAY_MS) },
-      ]);
-
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-      let result;
-      let warnMessages: string[];
-      try {
-        result = await sweepUnreferencedBackupObjects(); // real realpath -> real ENOENT
-        warnMessages = warn.mock.calls.map(([msg]) => String(msg));
-      } finally {
-        warn.mockRestore();
-      }
-
-      expect(deleteBackupObjectKeysMock).not.toHaveBeenCalled();
-      expect(result.deferredIdentities).toBe(1);
-      expect(warnMessages.some((msg) => msg.includes(missingDir) && msg.includes('ENOENT'))).toBe(true);
-      expect(captureExceptionMock).not.toHaveBeenCalled();
-    });
-
-    it('a non-ENOENT realpath failure on a STALE local key defers every local identity this run (the alias cannot be ruled out) and escalates', async () => {
-      const { key, realDir } = await arrangeLocalIdentityWithReclaimableOrphan();
-      // Re-push the identityUsage read with an extra stale local key whose
-      // realpath will fail — pushRunLevel queued a usage row for the current
-      // config only, so replace that third queued read.
-      const staleDir = await mkdtemp(join(tmpdir(), 'breeze-gc-stale-'));
-      const staleKey = `local::${staleDir}`;
-      selectQueue[2] = [{ storageIdentity: key, count: 1 }, { storageIdentity: staleKey, count: 4 }];
-      realpathFailWith = { code: 'EACCES', onlyPath: staleDir }; // the CURRENT root resolves fine
-      void realDir;
-
-      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-      let result;
-      let errorMessages: string[];
-      try {
-        result = await sweepUnreferencedBackupObjects();
-        errorMessages = error.mock.calls.map(([msg]) => String(msg));
-      } finally {
-        error.mockRestore();
-        warn.mockRestore();
-      }
-
-      expect(deleteBackupObjectKeysMock).not.toHaveBeenCalled();
-      expect(result.deferredIdentities).toBe(1);
-      expect(result.unreachableIdentities).toBe(1);
-      expect(errorMessages.some((msg) => msg.includes(staleKey) && msg.includes('EACCES'))).toBe(true);
-      expect(captureExceptionMock).toHaveBeenCalled();
-      expect(captureExceptionMock.mock.calls.some(([err]) => String((err as Error).message).includes(staleKey) && String((err as Error).message).includes('EACCES'))).toBe(true);
-    });
-
-    // Review round 2 code-reviewer finding: two CURRENT local configs that
-    // alias via a symlink, where realpath fails on only ONE of them. The
-    // failing one falls back to its lexical path, the healthy one resolves
-    // to the real directory, the signatures no longer match, and the
-    // current-vs-current collision check sees nothing — so the healthy one
-    // would run the full non-deferred algorithm over the SAME physical
-    // directory. A non-ENOENT realpath failure on any current local root
-    // therefore defers EVERY local identity this run, not just its own.
-    it('a non-ENOENT realpath failure on ONE of two symlink-aliased CURRENT local roots defers BOTH (the healthy one must not reclaim over the shared directory)', async () => {
-      const realDir = await mkdtemp(join(tmpdir(), 'breeze-gc-real3-'));
-      const linkPath = join(tmpdir(), `breeze-gc-link3-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
-      await symlink(realDir, linkPath, 'dir');
-      const configReal = { id: 'cfg-real', provider: 'local', providerConfig: { path: realDir } };
-      const configLink = { id: 'cfg-link', provider: 'local', providerConfig: { path: linkPath } };
-      const keyLink = normalizeStorageIdentity('local', configLink.providerConfig);
-
-      pushRunLevel([configReal, configLink]);
-      pushIdentity(); // cfg-real
-      pushIdentity(); // cfg-link
-      // Both identities list the same physical contents: one reclaimable orphan.
-      const old = new Date(Date.now() - 30 * DAY_MS);
-      fetchBackupObjectTextMock.mockResolvedValue(manifestJson([]));
-      rootListingMock.mockResolvedValue([{ key: 'snapshots/OLDORPHAN/manifest.json', lastModified: old }]);
-      realpathFailWith = { code: 'EACCES', onlyPath: linkPath }; // realDir resolves fine
-
-      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-      let result;
-      let errorMessages: string[];
-      try {
-        result = await sweepUnreferencedBackupObjects();
-        errorMessages = error.mock.calls.map(([msg]) => String(msg));
-      } finally {
-        error.mockRestore();
-        warn.mockRestore();
-      }
-
-      expect(deleteBackupObjectKeysMock).not.toHaveBeenCalled();
-      expect(result.deferredIdentities).toBe(2);
-      expect(result.skippedIdentities).toBe(0);
-      expect(errorMessages.some((msg) => msg.includes(keyLink) && msg.includes('EACCES'))).toBe(true);
-      expect(captureExceptionMock).toHaveBeenCalled();
-    });
-
-    it('a stale non-ENOENT realpath failure defers local identities only — a sibling s3 identity in the same run still reclaims normally', async () => {
-      const { key } = await arrangeLocalIdentityWithReclaimableOrphan();
-      const s3Destination = { id: 'cfg-s3', provider: 's3', providerConfig: { bucket: 'backups', region: 'us-east-1' } };
-      const s3Key = normalizeStorageIdentity('s3', s3Destination.providerConfig);
-      const staleDir = await mkdtemp(join(tmpdir(), 'breeze-gc-stale2-'));
-      const staleKey = `local::${staleDir}`;
-      // Rewrite run-level reads: two destinations, usage rows for both + the stale key.
-      selectQueue[1] = [...(selectQueue[1] as unknown[]), s3Destination];
-      selectQueue[2] = [{ storageIdentity: key, count: 1 }, { storageIdentity: s3Key, count: 1 }, { storageIdentity: staleKey, count: 4 }];
-      pushIdentity(); // s3 identity's per-identity reads
-      fetchBackupObjectTextMock.mockResolvedValue(manifestJson([]));
-      rootListingMock.mockResolvedValue([
-        { key: 'snapshots/OLDORPHAN/manifest.json', lastModified: new Date(Date.now() - 30 * DAY_MS) },
-      ]);
-      deleteBackupObjectKeysMock.mockResolvedValue({ deletedKeys: ['snapshots/OLDORPHAN/manifest.json'], failedKeys: [] });
-      realpathFailWith = { code: 'EACCES', onlyPath: staleDir };
-
-      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-      let result;
-      try {
-        result = await sweepUnreferencedBackupObjects();
-      } finally {
-        error.mockRestore();
-        warn.mockRestore();
-      }
-
-      expect(result.deferredIdentities).toBe(1); // the local one only
-      expect(deleteBackupObjectKeysMock).toHaveBeenCalledTimes(1); // the s3 identity's orphan
-      expect((deleteBackupObjectKeysMock.mock.calls[0]![0] as { provider: string }).provider).toBe('s3');
-    });
-
-    it('an identity deferred for BOTH a legacy helper and an unresolvable root is counted once', async () => {
-      const { key } = await arrangeLocalIdentityWithReclaimableOrphan();
-      void key;
-      // Replace the capability read (4th per-identity read) with a legacy helper.
-      selectQueue[selectQueue.length - 1] = [{ deviceId: 'dev-legacy', backupVersion: '0.100.0' }];
-      realpathFailWith = { code: 'ELOOP' };
-
-      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-      let result;
-      try {
-        result = await sweepUnreferencedBackupObjects();
-      } finally {
-        error.mockRestore();
-        warn.mockRestore();
-      }
-
-      expect(deleteBackupObjectKeysMock).not.toHaveBeenCalled();
-      expect(result.deferredIdentities).toBe(1);
-    });
-
-    it('ENOENT on a STALE local key is the expected "old directory is gone" case: lexical fallback, no deferral', async () => {
-      const { key } = await arrangeLocalIdentityWithReclaimableOrphan();
+    it('a stale local identity string does not defer a current local destination', async () => {
+      const storedPath = await mkdtemp(join(tmpdir(), 'breeze-gc-stored-'));
+      const key = await arrangeLocalIdentityWithReclaimableOrphan(storedPath);
       const goneStaleKey = `local::${join(tmpdir(), `breeze-gc-gone-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)}`;
       selectQueue[2] = [{ storageIdentity: key, count: 1 }, { storageIdentity: goneStaleKey, count: 4 }];
-      deleteBackupObjectKeysMock.mockResolvedValueOnce({ deletedKeys: ['snapshots/OLDORPHAN/manifest.json'], failedKeys: [] });
+      realpathFailWith = { code: 'ELOOP' };
 
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
       let result;
@@ -4079,7 +4252,7 @@ describe('sweepUnreferencedBackupObjects', () => {
   // each would see only its own retained snapshots and could delete the
   // other's live objects.
   describe('review round 1: local provider is now covered by the current-vs-current coarse collision check', () => {
-    it('fail-closed-skips two CURRENT local configs whose paths are a symlink alias of the same physical directory', async () => {
+    it('sweeps two current local configurations whose stored paths alias one directory each as its own destination', async () => {
       const realDir = await mkdtemp(join(tmpdir(), 'breeze-gc-real2-'));
       const linkPath = join(tmpdir(), `breeze-gc-link2-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
       await symlink(realDir, linkPath, 'dir');
@@ -4090,14 +4263,16 @@ describe('sweepUnreferencedBackupObjects', () => {
       expect(normalizeStorageIdentity('local', configReal.providerConfig))
         .not.toBe(normalizeStorageIdentity('local', configLink.providerConfig));
 
-      pushRunLevel([configReal, configLink]); // 2 identities, symlink-aliased
+      pushRunLevel([configReal, configLink]);
+      rootListingMock.mockResolvedValue([]);
+      realpathCalls.length = 0;
 
       const result = await sweepUnreferencedBackupObjects();
 
-      expect(fetchBackupObjectTextMock).not.toHaveBeenCalled();
-      expect(rootListingMock).not.toHaveBeenCalled();
-      expect(deleteBackupObjectKeysMock).not.toHaveBeenCalled();
-      expect(result.skippedIdentities).toBe(2);
+      // Each destination lists its own directory; neither stored path is resolved.
+      expect(rootListingMock).toHaveBeenCalledTimes(2);
+      expect(result.skippedIdentities).toBe(0);
+      expect(realpathCalls).toEqual([]);
     });
   });
 });
@@ -4222,5 +4397,243 @@ describe('resolveBackupGcMaxDeletesPerRun', () => {
   it('falls back to the default for a negative/NaN override', () => {
     process.env.BACKUP_GC_MAX_DELETES_PER_RUN = 'not-a-number';
     expect(resolveBackupGcMaxDeletesPerRun()).toBe(2000);
+  });
+});
+
+describe('retention plan: the kept restore point and the version pass', () => {
+  type Row = { id: string; expired: boolean; refused: boolean; readable: boolean };
+
+  function seededRandom(seed: number): () => number {
+    let x = seed >>> 0;
+    return () => {
+      x = (Math.imul(x, 1664525) + 1013904223) >>> 0;
+      return x / 4294967296;
+    };
+  }
+
+  /** The earlier job: retire every expired row, then keep the newest maxVersions of the rest. */
+  function referenceRetired(rows: Row[], maxVersions: number): Set<string> {
+    const retired = new Set(rows.filter((r) => r.expired).map((r) => r.id));
+    const left = rows.filter((r) => !r.expired);
+    if (maxVersions >= 1 && left.length > maxVersions) for (const r of left.slice(maxVersions)) retired.add(r.id);
+    return retired;
+  }
+
+  /**
+   * Both passes as cleanupExpiredSnapshots plans them, with no hold, pin or
+   * concurrent change: the age pass retires every expired row but the keeper;
+   * the version pass runs over what is left, without a keeper the age pass
+   * kept; a nominated keeper is refused by the per-row check.
+   */
+  function plannedRetired(rows: Row[], maxVersions: number): Set<string> {
+    const keeper = retentionKeeperId(rows);
+    const retired = new Set<string>();
+    const keptAsLast = new Set<string>();
+    for (const r of rows) {
+      if (!r.expired || !r.readable) continue;
+      if (r.id === keeper) keptAsLast.add(r.id);
+      else retired.add(r.id);
+    }
+    const left = rows.filter((r) => !retired.has(r.id) && !keptAsLast.has(r.id));
+    if (maxVersions >= 1 && left.length > maxVersions) {
+      for (const r of versionPassCandidates(left, maxVersions)) {
+        if (r.id !== keeper && r.readable) retired.add(r.id);
+      }
+    }
+    return retired;
+  }
+
+  function generate(rand: () => number, opts: { refusedShare: number; unreadableShare: number }): { rows: Row[]; maxVersions: number } {
+    const count = 1 + Math.floor(rand() * 10);
+    const rows: Row[] = [];
+    for (let i = 0; i < count; i++) {
+      rows.push({
+        id: `r${i}`,
+        expired: rand() < 0.45,
+        refused: rand() < opts.refusedShare,
+        readable: rand() >= opts.unreadableShare,
+      });
+    }
+    return { rows, maxVersions: Math.floor(rand() * 6) };
+  }
+
+  it('every row restorable: retires exactly what the earlier job retired, except an all-expired group keeps its newest row', () => {
+    const rand = seededRandom(7);
+    let allExpired = 0;
+    let newestExpiredOlderLive = 0;
+    for (let n = 0; n < 20_000; n++) {
+      const { rows, maxVersions } = generate(rand, { refusedShare: 0, unreadableShare: 0 });
+      const expected = referenceRetired(rows, maxVersions);
+      if (rows.every((r) => r.expired)) {
+        expected.delete(rows[0]!.id);
+        allExpired++;
+      } else if (rows[0]!.expired) {
+        newestExpiredOlderLive++;
+      }
+      const actual = plannedRetired(rows, maxVersions);
+      expect([...actual].sort(), JSON.stringify({ rows, maxVersions })).toEqual([...expected].sort());
+    }
+    expect(allExpired).toBeGreaterThan(100);
+    expect(newestExpiredOlderLive).toBeGreaterThan(1000);
+  });
+
+  it('with failed and unreadable rows: a group that had a restorable row keeps one, and refused rows stay bounded', () => {
+    const rand = seededRandom(11);
+    for (let n = 0; n < 20_000; n++) {
+      const { rows, maxVersions } = generate(rand, { refusedShare: 0.4, unreadableShare: 0.1 });
+      const retired = plannedRetired(rows, maxVersions);
+      const left = rows.filter((r) => !retired.has(r.id));
+      const context = JSON.stringify({ rows, maxVersions });
+      if (rows.some((r) => !r.refused && r.readable)) {
+        expect(left.some((r) => !r.refused && r.readable), context).toBe(true);
+      }
+      // Readable refused rows left: at most maxVersions when a cap is set
+      // (expired ones go with the age pass, the rest by position).
+      if (maxVersions >= 1) {
+        expect(left.filter((r) => r.refused && r.readable).length, context).toBeLessThanOrEqual(maxVersions);
+      }
+      // Unreadable rows are never retired.
+      for (const r of rows) if (!r.readable) expect(retired.has(r.id), context).toBe(false);
+    }
+  });
+
+  it('retentionKeeperId prefers the newest live restorable row, then the newest expired one, never a refused or unreadable row', () => {
+    const row = (id: string, o: Partial<Row> = {}): Row => ({ id, expired: false, refused: false, readable: true, ...o });
+    expect(retentionKeeperId([row('a', { expired: true }), row('b'), row('c')])).toBe('b');
+    expect(retentionKeeperId([row('a', { expired: true }), row('b', { expired: true })])).toBe('a');
+    expect(retentionKeeperId([row('a', { refused: true }), row('b', { readable: false }), row('c', { expired: true })])).toBe('c');
+    expect(retentionKeeperId([row('a', { refused: true }), row('b', { readable: false })])).toBeNull();
+    expect(retentionKeeperId([])).toBeNull();
+  });
+
+  it('versionPassCandidates: refused rows take no slot and are kept only inside the newest maxVersions rows', () => {
+    const r = (id: string, refused = false) => ({ id, refused });
+    const ids = (rows: { id: string }[]) => rows.map((x) => x.id);
+    expect(ids(versionPassCandidates([r('a'), r('b'), r('c')], 2))).toEqual(['c']);
+    expect(ids(versionPassCandidates([r('f1', true), r('f2', true), r('g3'), r('g4'), r('g5')], 2))).toEqual(['g5']);
+    expect(ids(versionPassCandidates([r('g1'), r('f2', true), r('f3', true), r('f4', true)], 2))).toEqual(['f3', 'f4']);
+    expect(ids(versionPassCandidates([r('f1', true), r('f2', true), r('f3', true), r('g4'), r('g5')], 2))).toEqual(['f3']);
+  });
+});
+
+describe('snapshotsKeptPastExpiry for listed snapshots', () => {
+  const dialect = new PgDialect();
+  const ORG = 'org-1';
+  const DAY = 24 * 60 * 60 * 1000;
+
+  type Read = { innerJoined: boolean; where: unknown };
+  let reads: Read[];
+  let answers: unknown[][];
+
+  beforeEach(() => {
+    reads = [];
+    answers = [];
+    mockDb.select.mockImplementation(() => {
+      const read: Read = { innerJoined: false, where: undefined };
+      reads.push(read);
+      const rows = answers.shift() ?? [];
+      const obj: Record<string, unknown> = {
+        from: () => obj,
+        innerJoin: () => { read.innerJoined = true; return obj; },
+        leftJoin: () => obj,
+        where: (w: unknown) => { read.where = w; return obj; },
+        orderBy: () => obj,
+        limit: () => obj,
+        then: (resolve: (v: unknown[]) => unknown, reject?: (e: unknown) => unknown) => Promise.resolve(rows).then(resolve, reject),
+      };
+      return obj;
+    });
+  });
+
+  afterEach(() => {
+    mockDb.select.mockImplementation(() => chainable(selectQueue.shift() ?? []));
+  });
+
+  function historyRow(id: string, timestamp: Date, expiresAt: Date | null) {
+    return {
+      id, snapshotId: `${id}-provider`, timestamp, deviceId: 'd1', jobId: 'job-1', configId: 'c1',
+      storageIdentity: 's3::e::b', keyLayout: 'legacy_flat', keyPrefix: null, backupType: 'file',
+      integrityStatus: 'unattested_legacy', expiresAt, retention: null, attestation: null,
+    };
+  }
+
+  function listedRow(id: string, timestamp: Date, expiresAt: Date | null) {
+    return { id, deviceId: 'd1', configId: 'c1', timestamp, expiresAt };
+  }
+
+  it('reads no snapshot history when none of the listed snapshots has expired', async () => {
+    const now = Date.now();
+
+    const kept = await snapshotsKeptPastExpiry(ORG, ['d1'], [listedRow('s-live', new Date(now - DAY), new Date(now + DAY))]);
+
+    expect(kept.size).toBe(0);
+    expect(reads.some((r) => r.innerJoined)).toBe(false);
+  });
+
+  it('reads only the expired snapshot\'s device and configuration, and only rows that can decide its keeper', async () => {
+    const now = Date.now();
+    const listedAt = new Date(now - 40 * DAY);
+    answers.push([historyRow('s-old', listedAt, new Date(now - DAY))]);
+
+    const kept = await snapshotsKeptPastExpiry(ORG, ['d1'], [listedRow('s-old', listedAt, new Date(now - DAY))]);
+
+    expect([...kept]).toEqual(['s-old']);
+    const history = reads.find((r) => r.innerJoined)!;
+    const query = dialect.sqlToQuery(history.where as never);
+    expect(query.sql).toContain('"config_id"');
+    expect(query.sql).toContain('"timestamp" >=');
+    expect(query.params).toEqual(expect.arrayContaining(['c1']));
+  });
+
+  it('reports only a listed snapshot as kept', async () => {
+    const now = Date.now();
+    const listedAt = new Date(now - 40 * DAY);
+    // A newer restorable snapshot that has also expired is the group's keeper.
+    answers.push([
+      historyRow('s-newer', new Date(now - 30 * DAY), new Date(now - DAY)),
+      historyRow('s-old', listedAt, new Date(now - DAY)),
+    ]);
+
+    const kept = await snapshotsKeptPastExpiry(ORG, ['d1'], [listedRow('s-old', listedAt, new Date(now - DAY))]);
+
+    expect(kept.size).toBe(0);
+  });
+
+  it('keeps every statement within the parameter limit for an organization with very many expired groups, and reports keepers from all of them', async () => {
+    const now = Date.now();
+    const GROUPS = 14_500;
+    const listedAt = new Date(now - 40 * DAY);
+    const expiredAt = new Date(now - DAY);
+    const listed = Array.from({ length: GROUPS }, (_, i) => ({
+      id: `s-${i}`, deviceId: `d-${i}`, configId: `c-${i}`, timestamp: listedAt, expiresAt: expiredAt,
+    }));
+    const deviceIds = listed.map((row) => row.deviceId);
+    // Each statement answers with the history of the groups it names: the listed row, its keeper.
+    mockDb.select.mockImplementation(() => {
+      const read: Read = { innerJoined: false, where: undefined };
+      reads.push(read);
+      const obj: Record<string, unknown> = {
+        from: () => obj,
+        innerJoin: () => { read.innerJoined = true; return obj; },
+        leftJoin: () => obj,
+        where: (w: unknown) => { read.where = w; return obj; },
+        orderBy: () => obj,
+        limit: () => obj,
+        then: (resolve: (v: unknown[]) => unknown, reject?: (e: unknown) => unknown) => Promise.resolve().then(() => {
+          const params = new Set(dialect.sqlToQuery(read.where as never).params);
+          return listed.filter((row) => params.has(row.configId)).map((row) => ({
+            ...historyRow(row.id, listedAt, expiredAt), deviceId: row.deviceId, configId: row.configId,
+          }));
+        }).then(resolve, reject),
+      };
+      return obj;
+    });
+
+    const kept = await snapshotsKeptPastExpiry(ORG, deviceIds, listed);
+
+    const statements = reads.filter((r) => r.innerJoined).map((r) => dialect.sqlToQuery(r.where as never));
+    expect(statements.length).toBeGreaterThan(0);
+    for (const statement of statements) expect(statement.params.length).toBeLessThanOrEqual(65_535);
+    expect(kept.size).toBe(GROUPS);
   });
 });

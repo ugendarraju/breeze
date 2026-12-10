@@ -13,11 +13,13 @@
  */
 
 import { query } from '@anthropic-ai/claude-agent-sdk';
+import { unknownToolArgsHooks } from './aiSdkToolArgGuard';
 import type { Query, SDKResultMessage, SDKUserMessage, McpSdkServerConfigWithInstance } from '@anthropic-ai/claude-agent-sdk';
 import { db, withDbAccessContext, withSystemDbAccessContext, runOutsideDbContext } from '../db';
+import { runDetachedFromRequest } from '../db/requestStatementBudget';
 import { dbWriteExpectingRows } from '../db/dbWriteExpectingRows';
 import { aiSessions, aiMessages } from '../db/schema';
-import { eq, and, isNull, inArray } from 'drizzle-orm';
+import { eq, and, inArray } from 'drizzle-orm';
 import type { AuthContext } from '../middleware/auth';
 import { buildOrgAccessClosures } from '../middleware/auth';
 import type { AiStreamEvent, AiApprovalMode, AiPendingCardEvent } from '@breeze/shared/types/ai';
@@ -28,9 +30,11 @@ import type { PendingRunResult } from './workspace/chatRunBridge';
 import { AsyncEventQueue } from '../utils/asyncQueue';
 import { prepareSdkChild, sdkModelOptions } from './aiModels/connectionFactory';
 import { takeGatewayFailure, takeGatewayFailureNote } from './aiModels/gateway/failureNotes';
-import { PROVIDER_FAILURE_GENERIC_MESSAGE, providerFailureMessage } from './aiModels/providerFailureMessage';
+import { presentRefusedToolCallNote } from './aiModels/gateway/openai/translateResponse';
+import { PROVIDER_FAILURE_GENERIC_MESSAGE, providerFailureCode, providerFailureMessage } from './aiModels/providerFailureMessage';
 import { classifySdkAssistantError } from './aiModels/failover';
 import { catalogEndpointOf } from './aiModels/sdkChildEnv';
+import { SDK_PERMISSION_MODE } from './llm/sdkChildEnvGuards';
 import {
   newSdkTurnObservation,
   observeSdkMessage,
@@ -47,14 +51,24 @@ import type { ResolvedModel } from './aiModels/resolveModel';
 import { carriesQueryValues, safeErrorMessage } from './aiModels/safeDbError';
 import { priceUsage, quoteInvocationCents, settleInvocation, sumCostCents } from './aiModels/settleInvocation';
 import { liveQueryKey, turnBindingFrom, type TurnBinding } from './aiModels/turnBinding';
+import { DEFAULT_TOOL_PROFILE_FACTS, toolProfileKey, type ToolExposure } from './aiModels/toolExposure';
+import { allowedToolsUnder, finalizeSessionToolExposure } from './aiModels/sessionToolExposure';
 import { REFUSAL_DOCS_URL, listRefusalAlternatives, refusalMessageText, type RefusalAlternative } from './aiModels/refusals';
 import { describeTurnModel, persistLastTurnModel, turnDisplayFrom, type TurnDisplay } from './aiModels/turnModel';
 import { sanitizeErrorForClient } from './aiAgent';
 import { captureException, captureMessage } from './sentry';
-import { storeSdkSessionPointer } from './aiSdkSessionPointer';
-import { createBreezeMcpServer, BREEZE_MCP_TOOL_NAMES } from './aiAgentSdkTools';
+import { clearSdkSessionPointer, storeSdkSessionPointer } from './aiSdkSessionPointer';
+import { createBreezeMcpServer, BREEZE_MCP_TOOL_NAMES, chatToolDomain, listChatSurfaceToolNames } from './aiAgentSdkTools';
 import type { TopologyTurnRuntime } from './topology/aiInvestigation';
+import type { PlanApprovalState } from './approvals/chatPlanApproval';
 import { createSessionPreToolUse, createSessionPostToolUse, settleApprovalWaits } from './aiAgentSdk';
+import {
+  flagSessionNow,
+  flushDeferredToolFailureFlags,
+  holdToolFailureFlag,
+  isMcpInputValidationErrorText,
+  type DeferredToolFailureFlag,
+} from './aiSessionAutoFlag';
 import type { RequestLike } from './auditEvents';
 import type { WispSessionGrant } from './wisp/chatCeiling';
 import { appendWispAssistantText, beginWispTurn, type WispCurrentTurn } from './wisp/turnRecord';
@@ -80,7 +94,13 @@ import {
   sdkMaxTurns,
   workTurns,
   type RoundTripTally,
+  type ToolSearchReason,
 } from './aiToolSearchPolicy';
+import { createToolDiscoveryObserver, type ToolDiscoveryObserver } from './aiToolDiscoveryObserver';
+import { persistTurnDiscovery } from './aiToolDiscoveryLedger';
+import { toolSurfaceFingerprint } from './aiToolSurfaceFingerprint';
+import { advertisedToolsOf } from './aiSdkToolArgGuard';
+import { isAlwaysLoadedToolName } from './aiToolNames';
 import { noteStreamedToolUse, resetToolUseCorrelationMarkers, takeDroppedToolUse } from './aiToolUseCorrelation';
 import { finalizeWispSummaries, sessionExpiryReason } from './aiSessionExpiry';
 
@@ -372,6 +392,14 @@ function reportableError(err: unknown): unknown {
   return carriesQueryValues(err) ? new Error(safeErrorMessage(err)) : err;
 }
 
+/**
+ * The Agent SDK's abort (its `AbortError` class or a `DOMException` named AbortError), matched by name:
+ * the SDK class is not imported here so suites that mock the SDK module keep working.
+ */
+function isAbortError(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as { name?: unknown }).name === 'AbortError';
+}
+
 /** Immutable audit snapshot extracted from the HTTP request context */
 export interface AuditSnapshot {
   ip: string | undefined;
@@ -458,6 +486,8 @@ export interface ActiveSession {
   /** Logs any buffered (redacted) SDK stderr tail. Idempotent; called on teardown. */
   flushSdkStderr?: () => void;
   sdkSessionId: string | null;
+  /** In-flight init pointer store (#11818: a clear must not race it). */
+  sdkPointerStore?: Promise<unknown>;
   query: Query;
   abortController: AbortController;
   inputController: StreamInputController;
@@ -546,6 +576,13 @@ export interface ActiveSession {
    */
   pendingTurnRoundTrips?: RoundTripTally;
   /**
+   * #11968: this turn's correctable input refusals, held back from the
+   * session auto-flag until the turn ends (aiSessionAutoFlag.ts). Written
+   * by postToolUse, flushed at every turn end. Optional so fixtures that
+   * build ActiveSession literals compile unchanged.
+   */
+  deferredToolFailureFlags?: Map<string, DeferredToolFailureFlag>;
+  /**
    * #10400: the work turns this query may spend, set only when it can search.
    * Its SDK `maxTurns` carries search headroom, so the SDK no longer stops real
    * work at the session's limit and the background processor has to.
@@ -553,6 +590,13 @@ export interface ActiveSession {
   workTurnLimit?: number;
   /** Set when workTurnLimit stopped the turn; cleared at settlement. */
   workTurnLimitStopped?: boolean;
+  /**
+   * #11676: the technician pressed Stop on this turn (`interrupt()`). The CLI
+   * then ends it with a non-success result, which is the stop, not a failure:
+   * the turn ends with `done.stopped` and no `error`. Cleared when the turn
+   * ends and when the next turn claims the slot.
+   */
+  userInterrupted?: boolean;
   /** Synchronously reserved focal auto-link slots; shares the tool-count reset lifecycle. */
   pendingTurnAutoLinkCount: number;
   /**
@@ -612,6 +656,12 @@ export interface ActiveSession {
   /** Optional MCP allowlist for restricted sessions such as helper chat. */
   allowedTools?: string[];
   /**
+   * #11393: the tool exposure this live query was created with (fixed for its
+   * life; a profile change moves `liveKey` and recreates the query). Absent on
+   * sessions built outside getOrCreate.
+   */
+  toolExposure?: ToolExposure;
+  /**
    * Topology M4 Task 3 (#6000): the host-owned investigation runtime for the
    * CURRENT turn of a topology session (bound by the route through
    * `tryTransitionToProcessing` — only when it wins the slot — and cleared
@@ -641,8 +691,19 @@ export interface ActiveSession {
   approvedPlanSteps: Map<number, { toolName: string; input: Record<string, unknown> }>;
   /** Current step index in the active plan */
   currentPlanStepIndex: number;
-  /** Resolver for the plan approval promise (in-memory, no DB polling) */
+  /**
+   * Settles the wait for the active plan's approval. `false` ends the wait
+   * as not approved (a reject, an abort, a pause). `true` only asks the wait
+   * to check now: a plan starts only once its approval request is approved
+   * through the decide core (`waitForPlanApproval`).
+   */
   planApprovalResolver: ((approved: boolean) => void) | null;
+  /**
+   * The approval request the active plan is decided on, rated at its
+   * highest-risk step (services/approvals/chatPlanApproval.ts). Kept while
+   * the plan runs: a step riskier than this takes its own approval.
+   */
+  planApproval?: PlanApprovalState | null;
   /**
    * #9427: cards this turn is blocked on and not yet decided, keyed
    * `approval:<executionId>` / `plan:<planId>`. Maintained only through
@@ -665,6 +726,11 @@ export interface ActiveSession {
   /** Client org policy writeMode, refreshed on every client message; the
    *  client tool handler rejects mutating tools when 'readonly'. */
   clientWriteMode?: 'readonly' | 'readwrite';
+  /** Client org policy writeApproval, refreshed on every client message and
+   *  tool result, and re-read just before each mutating tool_request
+   *  (clientAiTools.ts); carried on each tool_request so an open pane learns
+   *  of a change to 'ask'. The approval itself is a control in the pane. */
+  clientWriteApproval?: 'ask' | 'allow_auto';
   /** client_ai_org_policies.dlp_config (jsonb, unknown — the DLP engine parses
    *  it itself), refreshed on every client message. */
   clientDlpConfig?: unknown;
@@ -696,6 +762,47 @@ export interface ActiveSession {
    * the gated tier instead of the core classifier's "unknown tool" answer.
    */
   flowToolGatedTiers?: Map<string, 1 | 2 | 3>;
+  /**
+   * #12421 W01: the tool-discovery observer (aiToolDiscoveryObserver.ts), fed
+   * every assistant and user message of the stream. Set at creation only for
+   * a `discoveryEligible` session (web chat and Wisp); null for every other
+   * surface, whose ledger rows then stamp `discovery = 'unknown'`. Optional
+   * so fixtures that build ActiveSession literals compile unchanged.
+   */
+  discovery?: ToolDiscoveryObserver | null;
+  /**
+   * #12421 W01: the tool-search policy this live query was created with
+   * (`resolveToolSearchPolicy`). Unset for a session that never resolved one.
+   */
+  toolSearch?: { enabled: boolean; reason: ToolSearchReason } | null;
+  /**
+   * #12421 W01 (plan Decision 3): hash of what this session's tool server
+   * advertises (aiToolSurfaceFingerprint.ts), stored on every discovery row.
+   * Computed only for a discovery-eligible session.
+   */
+  toolSurfaceFingerprint?: string | null;
+}
+
+/** Assist delivers this card on the live stream; only the person can submit it. */
+function isLiveRequestProposal(session: ActiveSession, toolName: string): boolean {
+  return session.turnBinding.surface === 'helper'
+    && (toolName === 'propose_request' || toolName === `${session.mcpPrefix}propose_request`);
+}
+
+/**
+ * #12421 W01: whether a session records tool-discovery telemetry. Only a
+ * chat-surface session that registered the full chat registry behind tool
+ * search (`getOrCreate`'s `toolSearch` option: web chat and Wisp) observes.
+ * A topology investigation is on the chat surface too but builds its own
+ * narrowed server and never opts in; helper, Office, script builder and agent
+ * runs bind other surfaces. Fixed at session creation: a session's surface
+ * and server do not change across turns.
+ */
+export function discoveryEligible(
+  session: Pick<ActiveSession, 'turnBinding'>,
+  opts: { fullChatRegistry: boolean },
+): boolean {
+  return session.turnBinding.surface === 'chat' && opts.fullChatRegistry;
 }
 
 /**
@@ -820,6 +927,8 @@ const TURN_LIMIT_ERROR = {
 
 export class StreamingSessionManager {
   private sessions = new Map<string, ActiveSession>();
+  /** #11818: SDK session ids whose transcript lost writes; never resumed, even if the pointer clear failed. */
+  private lostTranscriptSdkIds = new Set<string>();
   private evictionTimer: ReturnType<typeof setInterval> | null = null;
 
   private lastCapacityAlarmAt = 0;
@@ -833,7 +942,10 @@ export class StreamingSessionManager {
     // the sweep starts clean. `markSessionsExpired` still re-enters the escape
     // per statement — that is what actually guarantees the write's context,
     // and it does not depend on this construction-order accident holding.
-    this.evictionTimer = setInterval(() => this.evictStaleSessions(), EVICTION_INTERVAL_MS);
+    // Created detached from any request statement budget for the same reason:
+    // eviction is background work, whoever constructs the manager.
+    this.evictionTimer = runDetachedFromRequest(() =>
+      setInterval(() => this.evictStaleSessions(), EVICTION_INTERVAL_MS));
   }
 
   /**
@@ -884,6 +996,8 @@ export class StreamingSessionManager {
     // the caller that takes the slot binds its turn's runtime (or clears a
     // previous one) and resets the cap stop. A loser binds nothing, so the
     // running turn keeps streaming into its OWN gate and its cap stop holds.
+    // #11676: a Stop that landed as the previous turn finished never hides this turn's failure.
+    session.userInterrupted = false;
     if (turn) {
       session.topologyInvestigation = turn.topologyInvestigation;
       session.topologyStopped = false;
@@ -980,6 +1094,14 @@ export class StreamingSessionManager {
        * (spike D3) — silently: the user asked for it.
        */
       modelSwitch?: boolean;
+      /**
+       * #11395: the caller's `mcpServerFactory` registers the Breeze registry
+       * (`createBreezeMcpServer`, e.g. the helper's per-level factory), so the
+       * tool exposure narrows it like the default server. Unset for a factory
+       * that registers its own tools (client-declared helper tools, Office,
+       * the script builder).
+       */
+      registersBreezeServer?: boolean;
     },
   ): Promise<ActiveSession> {
     const snapshot: AuditSnapshot = {
@@ -988,7 +1110,11 @@ export class StreamingSessionManager {
     };
 
     const binding = turnBindingFrom(resolved);
-    const key = liveQueryKey(binding);
+    // #11393: the tool profile's key segment comes from facts alone, so a
+    // reused session compares it every turn without resolving extras; null
+    // (the identity exposure) keeps the key byte-identical.
+    const toolFacts = resolved.toolProfileFacts ?? DEFAULT_TOOL_PROFILE_FACTS;
+    const key = liveQueryKey(binding, toolProfileKey(toolFacts, resolved.surface));
     const existing = this.sessions.get(breezeSessionId);
     if (existing && existing.state !== 'closed') {
       // Spec §9.2: a live SDK query is reused only while connection id,
@@ -1012,6 +1138,7 @@ export class StreamingSessionManager {
             existing.eventBus.publish({
               type: 'error',
               message: 'AI provider configuration changed — please resend your message',
+              code: 'config_changed',
             });
             existing.eventBus.publish({ type: 'done' });
           }
@@ -1040,7 +1167,8 @@ export class StreamingSessionManager {
           dbSession.writeDefaultOrgId,
         );
         reusable.auditSnapshot = snapshot;
-        reusable.allowedTools = allowedTools;
+        // A constrained live query keeps its exposure's narrowing on reuse.
+        reusable.allowedTools = reusable.toolExposure ? allowedToolsUnder(reusable.toolExposure, allowedTools) : allowedTools;
         // Topology fields are NOT touched here (PR #7147 F1): this session may
         // be processing another request's turn, which this caller is about to
         // lose with a 409. Rebinding here streamed the running turn into the
@@ -1100,8 +1228,10 @@ export class StreamingSessionManager {
     const eventBus = new SessionEventBus();
     const abortController = new AbortController();
 
-    if (dbSession.sdkSessionId) {
-      inputController.setSdkSessionId(dbSession.sdkSessionId);
+    const trustedSdkSessionId = dbSession.sdkSessionId && !this.lostTranscriptSdkIds.has(dbSession.sdkSessionId)
+      ? dbSession.sdkSessionId : null;
+    if (trustedSdkSessionId) {
+      inputController.setSdkSessionId(trustedSdkSessionId);
     }
 
     const [approvalMode, approvalWaitBudgetMs] = await timePreStreamPhase('approvalMode', () => Promise.all([
@@ -1176,10 +1306,31 @@ export class StreamingSessionManager {
     }
     const flowToolsByName = new Map(flowDescriptors.map((d) => [d.name, d]));
 
+    // #11393: ONE exposure for this live query — registration (`onlyTools`),
+    // kept extras and `allowedTools` all read it. The identity exposure
+    // (`full`, or `auto` with an unknown window) changes none of them. A
+    // profile that drops a surface-required tool throws here, before any
+    // provider call. Tenant tools count as `integrations`, flow tools as
+    // `scripts` (plan Decision 4).
+    const sessionTools = finalizeSessionToolExposure({
+      surface: resolved.surface,
+      facts: toolFacts,
+      allowedTools,
+      // Lambdas, not references: read only under a constrained profile.
+      registryNames: () => listChatSurfaceToolNames(),
+      breezeServer: !mcpServerFactory || options?.registersBreezeServer === true,
+      domainOf: (name) => chatToolDomain(name),
+      extraTools: [
+        ...tenantDescriptors.map((d) => ({ name: d.qualifiedName, domain: 'integrations' as const })),
+        ...flowDescriptors.map((d) => ({ name: d.name, domain: 'scripts' as const })),
+      ],
+      approvalMode,
+    });
+
     // Build partial session object so callbacks can reference it.
     // query and processorPromise are filled in after creation.
     const now = Date.now();
-    const resumeSdkSessionId = dbSession.sdkSessionId ?? undefined;
+    const resumeSdkSessionId = trustedSdkSessionId ?? undefined;
     // W11: the canary is sticky per breeze session — the same session keeps
     // its variant across query re-creations while the registry is unchanged.
     const promptProvenance = promptProvenanceFor({
@@ -1198,7 +1349,7 @@ export class StreamingSessionManager {
       forceRecreate: false,
       budgetReservationId: options?.budgetReservationId,
       revokeEgressGrant: undefined,
-      sdkSessionId: dbSession.sdkSessionId,
+      sdkSessionId: trustedSdkSessionId,
       query: null as unknown as Query, // set below
       abortController,
       inputController,
@@ -1229,7 +1380,8 @@ export class StreamingSessionManager {
       pendingApprovalWaits: 0,
       approvalMode,
       approvalWaitBudgetMs,
-      allowedTools,
+      allowedTools: sessionTools.allowedTools,
+      toolExposure: sessionTools.exposure,
       // Seeds a brand-new session only; a reused session is never rebound
       // here (see the reuse branch and tryTransitionToProcessing).
       topologyInvestigation: options?.topologyInvestigation,
@@ -1239,11 +1391,19 @@ export class StreamingSessionManager {
       approvedPlanSteps: new Map(),
       currentPlanStepIndex: 0,
       planApprovalResolver: null,
+      planApproval: null,
       pendingCards: new Map(),
       pendingRunResults: [],
       tenantTools: tenantToolsByName,
       flowTools: flowToolsByName,
     };
+
+    // #12421 W01: only a full-registry chat session observes tool discovery.
+    // `toolSearch` is the caller's opt-in (web chat and Wisp); a caller with
+    // its own server factory never sets it.
+    session.discovery = discoveryEligible(session, { fullChatRegistry: options?.toolSearch === true && !mcpServerFactory })
+      ? createToolDiscoveryObserver({ isAlwaysLoaded: isAlwaysLoadedToolName })
+      : null;
 
     // Create session-scoped callbacks (close over session object)
     const preToolUse = createSessionPreToolUse(session);
@@ -1278,11 +1438,16 @@ export class StreamingSessionManager {
           // `session.orgId` only when `toolAuth` carries none (non-device
           // sessions, whose org doesn't drift the same way).
           [
-            ...buildTenantSdkTools(tenantDescriptors, () => session.toolAuth, () => session.toolAuth.orgId ?? session.orgId),
+            ...buildTenantSdkTools(tenantDescriptors, () => session.toolAuth, () => session.toolAuth.orgId ?? session.orgId, () => session.toolExposure?.resultCharBudget),
             // W5 PR C: flow tools — gated per call (live tier) in createSessionPreToolUse.
             ...buildFlowSdkTools(flowDescriptors, chatFlowToolRunStarter(() => session)),
-          ],
-          wispAdmitTool ? { admitTool: wispAdmitTool } : undefined,
+          ].filter((extra) => sessionTools.exposure.names === null || sessionTools.keepsExtra(extra.name)),
+          wispAdmitTool || sessionTools.onlyTools
+            ? {
+                ...(wispAdmitTool ? { admitTool: wispAdmitTool } : {}),
+                ...(sessionTools.onlyTools ? { onlyTools: sessionTools.onlyTools } : {}),
+              }
+            : undefined,
         ),
       };
     });
@@ -1323,6 +1488,8 @@ export class StreamingSessionManager {
     // deny-all proxy grant for a gateway connection (W06), nothing otherwise.
     const child = await timePreStreamPhase('prepareSdkChild', () => prepareSdkChild(resolved, {
       key: breezeSessionId, orgId: dbSession.orgId, aiSessionId: breezeSessionId,
+      // #11395: a constrained profile on a gateway connection compacts the advertised schemas.
+      ...(sessionTools.exposure.compactSchemas ? { compactSchemas: true } : {}),
     }));
     const revokeEgressGrant = child.revoke;
     session.revokeEgressGrant = revokeEgressGrant;
@@ -1386,15 +1553,24 @@ export class StreamingSessionManager {
     try {
       // #11004: query() spawns the CLI subprocess synchronously on the main
       // thread. Detached from the request's timer so the long-lived
-      // background processor never retains it.
-      timePreStreamPhase('spawn', () => exitPreStreamTiming(() => runOutsideDbContextSafe(() => {
+      // background processor never retains it. Detached from the request's
+      // statement budget too: the processor is reused by later turns from
+      // other callers, so the tool calls it runs carry no request limit
+      // (requestStatementBudget.ts).
+      timePreStreamPhase('spawn', () => exitPreStreamTiming(() => runOutsideDbContextSafe(() => runDetachedFromRequest(() => {
         const childEnv = child.env;
         const toolSearchPolicy = resolveToolSearchPolicy({
           surfaceSearch: options?.toolSearch === true,
+          profileSearch: sessionTools.exposure.toolSearchAllowed,
           childEnv,
           remainingTurns: maxTurns,
         });
         session.workTurnLimit = toolSearchPolicy.enabled ? maxTurns : undefined;
+        session.toolSearch = { enabled: toolSearchPolicy.enabled, reason: toolSearchPolicy.reason };
+        // #12421 W01: examples land in W03; until then examplesApplied is false.
+        session.toolSurfaceFingerprint = session.discovery
+          ? toolSurfaceFingerprint({ tools: advertisedToolsOf(mcpServer) ?? [], examplesApplied: false, searchEnabled: toolSearchPolicy.enabled })
+          : null;
         const sdkQuery = query({
           prompt: inputController.getInputStream(),
           options: {
@@ -1406,8 +1582,10 @@ export class StreamingSessionManager {
             maxTurns: sdkMaxTurns(maxTurns, toolSearchPolicy.enabled),
             maxBudgetUsd,
             tools: toolSearchPolicy.tools,
-            allowedTools: allowedTools ?? [...BREEZE_MCP_TOOL_NAMES, ...tenantMcpToolNames(tenantDescriptors), ...flowMcpToolNames(flowDescriptors)],
+            allowedTools: sessionTools.allowedTools ?? [...BREEZE_MCP_TOOL_NAMES, ...tenantMcpToolNames(tenantDescriptors), ...flowMcpToolNames(flowDescriptors)],
             mcpServers: { [mcpServerName]: mcpServer },
+            // #11861: refuse an argument the tool does not define (the SDK would strip it).
+            hooks: unknownToolArgsHooks({ [mcpServerName]: mcpServer }),
             includePartialMessages: true,
             abortController,
             env: { ...childEnv, ...toolSearchPolicy.env },
@@ -1420,6 +1598,9 @@ export class StreamingSessionManager {
             resume: resumeSdkSessionId,
             persistSession: true,
             settingSources: [],
+            // #11817: never the SDK's provider-dependent default; after the
+            // queryOptions spread so nothing spread in can override it.
+            permissionMode: SDK_PERMISSION_MODE,
             // Redacted per complete line, never per chunk (see createSdkStderrRedactor).
             stderr: (data: string) => stderrLog.write(data),
           }
@@ -1433,7 +1614,7 @@ export class StreamingSessionManager {
           captureException(err);
           console.error('[StreamingSessionManager] Background processor error:', err);
         }).finally(() => stderrLog.flush());
-      })));
+      }))));
     } catch (err) {
       // The subprocess never started (a rejected child env, a query() throw).
       // Release the egress grant here — the session was never registered in
@@ -1517,9 +1698,13 @@ export class StreamingSessionManager {
       // conclude the turn (#3089). The tier-3 intents stay pending_approval
       // and are still executed by the durable release worker once decided.
       settleApprovalWaits(session);
+      // #11676: recorded before the SDK call, so the result that ends the
+      // turn (which can arrive before interrupt() resolves) reads as a stop.
+      session.userInterrupted = true;
       await session.query.interrupt();
       return { interrupted: true };
     } catch (err) {
+      session.userInterrupted = false;
       captureException(err);
       console.error('[StreamingSessionManager] Interrupt failed:', err);
       return { interrupted: false, reason: 'Failed to interrupt SDK query' };
@@ -1586,7 +1771,7 @@ export class StreamingSessionManager {
           session.topologyTurnSealed = true;
           // A topology turn never shows gateway text; drop the note so a rebuilt session can't surface it later.
           takeGatewayFailureNote(session.breezeSessionId);
-          session.eventBus.publish({ type: 'error', message: 'AI request timed out. Please try again.' });
+          session.eventBus.publish({ type: 'error', message: 'AI request timed out. Please try again.', code: 'timeout' });
           session.eventBus.publish({ type: 'done' });
           this.remove(session.breezeSessionId);
           return;
@@ -1594,10 +1779,17 @@ export class StreamingSessionManager {
         this.stopThinking(session);
         // #7794: a model-gateway failure behind the timeout (the CLI keeps
         // retrying it) is the actionable part; say it.
+        // #9428: coded so a client can offer "Try again"; the note also rides
+        // as `detail` so a client can headline the timeout and show the reason
+        // under it. The message is unchanged for clients that read only it.
+        // (A retry starts from a fresh query: the next message removes this
+        // session, which closes the still-running SDK turn — routes/ai.ts.)
         const gatewayNote = this.takeTurnGatewayNote(session);
         session.eventBus.publish({
           type: 'error',
           message: gatewayNote ? `AI request timed out. ${gatewayNote}` : 'AI request timed out. Please try again.',
+          code: 'timeout',
+          ...(gatewayNote ? { detail: gatewayNote } : {}),
         });
         session.eventBus.publish({ type: 'done' });
         session.state = 'idle';
@@ -1617,12 +1809,9 @@ export class StreamingSessionManager {
     session.topologyInvestigation = undefined;
     if (!succeeded || session.topologyStopped) {
       await runtime.abort().catch((err) => captureException(err));
-      session.eventBus.publish({
-        type: 'error',
-        message: session.topologyStopped
-          ? 'This investigation reached its limit. Start a new investigation to continue.'
-          : 'The topology explanation could not be completed.',
-      });
+      session.eventBus.publish(session.topologyStopped
+        ? { type: 'error', message: 'This investigation reached its limit. Start a new investigation to continue.', code: 'topology_limit' }
+        : { type: 'error', message: 'The topology explanation could not be completed.', code: 'topology_failed' });
       session.topologyStopped = false;
       return;
     }
@@ -1632,7 +1821,7 @@ export class StreamingSessionManager {
       result = await runtime.complete();
     } catch (err) {
       captureException(err);
-      session.eventBus.publish({ type: 'error', message: 'The topology explanation could not be completed.' });
+      session.eventBus.publish({ type: 'error', message: 'The topology explanation could not be completed.', code: 'topology_failed' });
       return;
     }
     session.eventBus.publish({ type: 'topology_explanation', explanation: result.explanation });
@@ -1715,16 +1904,62 @@ export class StreamingSessionManager {
               session.sdkSessionId = sid;
               session.inputController.setSdkSessionId(sid);
 
-              storeSdkSessionPointer({
+              const storing = storeSdkSessionPointer({
                 breezeSessionId: session.breezeSessionId,
                 orgId: session.orgId,
                 sdkSessionId: sid,
                 startedFrom,
-              }).then((stored) => {
+              });
+              session.sdkPointerStore = storing.catch(() => undefined);
+              storing.then((stored) => {
                 // Expected only when retention cleared the pointer while this
                 // query was starting: the chat works, the next resume is fresh.
                 if (!stored) console.warn('[StreamingSessionManager] SDK session pointer changed since this query started (retention scrub?); not stored', { breezeSessionId: session.breezeSessionId });
               }).catch((err) => { captureException(err); console.error('[StreamingSessionManager] Failed to store SDK session ID:', err); });
+            }
+
+            if ('subtype' in message && message.subtype === 'session_writes_lost') {
+              // #11818: the CLI could not save (part of) a transcript. Never
+              // log message content — ids and the SDK's own codes only.
+              console.error('[StreamingSessionManager] session_writes_lost: the SDK could not persist session data', {
+                breezeSessionId: session.breezeSessionId,
+                sdkSessionId: session.sdkSessionId,
+                errorCode: message.error_code,
+                lost: message.lost,
+                transcriptSessionIds: message.transcript_session_ids,
+              });
+              const lostId = session.sdkSessionId;
+              if (lostId && message.lost.includes('transcript') && message.transcript_session_ids?.includes(lostId)) {
+                // Resuming it would drop part of the conversation: forget the
+                // id and rebuild the live query without `resume` next turn.
+                session.sdkSessionId = null;
+                session.forceRecreate = true;
+                // Durable even if the DB clear below fails: createSession
+                // never resumes an id in this set.
+                this.lostTranscriptSdkIds.add(lostId);
+                captureMessage('SDK session transcript writes lost; session will not be resumed', {
+                  eventCode: 'ai_sdk_session_writes_lost',
+                  level: 'error',
+                  tags: { sdk_error_code: String(message.error_code) },
+                });
+                try {
+                  // The init pointer store is fire-and-forget; let it land first
+                  // so the compare-and-clear below cannot miss it.
+                  await session.sdkPointerStore;
+                  const cleared = await clearSdkSessionPointer({
+                    breezeSessionId: session.breezeSessionId, orgId: session.orgId, sdkSessionId: lostId,
+                  });
+                  if (!cleared) {
+                    console.warn('[StreamingSessionManager] session_writes_lost: SDK session pointer already changed; nothing to clear', {
+                      breezeSessionId: session.breezeSessionId, sdkSessionId: lostId,
+                    });
+                  }
+                } catch (err) {
+                  captureException(err);
+                  console.error('[StreamingSessionManager] Failed to clear SDK session pointer after session_writes_lost (id stays blocked in this process):', err);
+                }
+              }
+              break;
             }
 
             if (session.state === 'initializing') {
@@ -1762,9 +1997,11 @@ export class StreamingSessionManager {
                 // gate at THIS publish point — never onto the bus/replay ring.
                 if (session.topologyInvestigation) session.topologyInvestigation.append(event.delta.text);
                 else {
-                  session.eventBus.publish({ type: 'content_delta', delta: event.delta.text });
+                  // W04 (#11397): a constrained profile shows its own note for a refused tool-call batch.
+                  const text = presentRefusedToolCallNote(event.delta.text, session.toolExposure?.promptMode);
+                  session.eventBus.publish({ type: 'content_delta', delta: text });
                   // #10427: only a Wisp turn has a record (W05), so ordinary chat buffers nothing.
-                  if (session.currentTurn) appendWispAssistantText(session.currentTurn, event.delta.text);
+                  if (session.currentTurn) appendWispAssistantText(session.currentTurn, text);
                 }
               }
             } else if (event.type === 'content_block_start') {
@@ -1805,6 +2042,7 @@ export class StreamingSessionManager {
                 // would misattribute the next postToolUse and turn its result
                 // into a #3094 "rejected before execution" drop.
                 && !isSdkBuiltinToolUse(event.content_block.name)
+                && !isLiveRequestProposal(session, event.content_block.name)
               ) {
                 const block = event.content_block;
 
@@ -1844,6 +2082,8 @@ export class StreamingSessionManager {
           }
 
           case 'assistant': {
+            // #12421 W01: the discovery observer reads the message first (pure, in-memory).
+            session.discovery?.onMessage(message);
             // Accumulate per-API-call usage as the fallback token source for
             // this turn's cost recording (#3095). Each SDK assistant message
             // wraps one model API response whose `usage` is authoritative for
@@ -1872,7 +2112,9 @@ export class StreamingSessionManager {
               // (#3089). Settling only acts on a wait already in flight; the
               // over-limit call's preToolUse may be past its stop check and not
               // yet waiting, so spend the cycle's wait budget too: its wait then
-              // returns at once (the hook refuses any later call outright).
+              // returns at once, refused, even for a row PAM policy already
+              // auto-approved (a zero budget never honours an approval, #12084);
+              // the hook refuses any later call outright.
               settleApprovalWaits(session);
               session.approvalWaitDeadline = Date.now();
               void Promise.resolve().then(() => session.query.interrupt()).catch(() => undefined);
@@ -1918,9 +2160,15 @@ export class StreamingSessionManager {
                 { platformKey: session.turnBinding.connectionKind === 'platform' },
               )
               : null;
-            const assistantContent = syntheticErrorText ?? message.message.content
+            // W04 (#11397): persisted exactly as streamed, a constrained
+            // profile's refused-batch note included.
+            const promptMode = session.toolExposure?.promptMode;
+            const transcriptBlocks = message.message.content.filter(block =>
+              block.type !== 'tool_use' || !isLiveRequestProposal(session, block.name));
+            if (transcriptBlocks.length === 0 && message.message.content.length > 0 && syntheticErrorText === null) break;
+            const assistantContent = syntheticErrorText ?? transcriptBlocks
               .filter((b: { type: string }) => b.type === 'text')
-              .map((b: { type: string; text?: string }) => b.text ?? '')
+              .map((b: { type: string; text?: string }) => presentRefusedToolCallNote(b.text ?? '', promptMode))
               .join('\n\n');
 
             try {
@@ -1937,10 +2185,12 @@ export class StreamingSessionManager {
                     // land here in cleartext.
                     contentBlocks: (syntheticErrorText !== null
                       ? [{ type: 'text', text: syntheticErrorText }]
-                      : message.message.content.map((b) =>
+                      : transcriptBlocks.map((b) =>
                         b.type === 'tool_use'
                           ? { ...b, input: redactSensitiveToolInput(b.input as Record<string, unknown>) }
-                          : b,
+                          : b.type === 'text'
+                            ? { ...b, text: presentRefusedToolCallNote(b.text, promptMode) }
+                            : b,
                       )) as unknown as Record<string, unknown>[],
                     inputTokens: message.message.usage?.input_tokens ?? 0,
                     outputTokens: message.message.usage?.output_tokens ?? 0,
@@ -1951,7 +2201,7 @@ export class StreamingSessionManager {
               console.error('[StreamingSessionManager] Failed to save assistant message:', err);
             }
 
-            for (const block of message.message.content) {
+            for (const block of transcriptBlocks) {
               // ToolSearch stays in the assistant row's contentBlocks above but
               // gets no tool row or tool card (A-W04).
               if (block.type === 'tool_use' && !isSdkBuiltinToolUse(block.name)) {
@@ -1998,6 +2248,9 @@ export class StreamingSessionManager {
           }
 
           case 'user': {
+            // #12421 W01: before the dropped-result check below, so a drop's
+            // discovery sees this message's search results.
+            session.discovery?.onMessage(message);
             // Ordinary user content is skipped (the SDK replays user messages
             // during resume; they are already in DB). BUT this is also the only
             // place a tool_result the model received WITHOUT our MCP handler
@@ -2049,6 +2302,9 @@ export class StreamingSessionManager {
             }
 
             const resultMsg = message as SDKResultMessage;
+            // #11676: read (and cleared) before anything below awaits.
+            const userInterrupted = session.userInterrupted === true;
+            session.userInterrupted = false;
             // #7794: the model gateway's reason for this turn's failure, if it
             // had one. Always taken here, so a note from a retry that later
             // recovered never surfaces on a later turn.
@@ -2077,7 +2333,34 @@ export class StreamingSessionManager {
             const providerMessage = providerFailure?.terminal
               ? providerFailureMessage(providerFailure.cause, sawOutput, { platformKey: turnBinding.connectionKind === 'platform' })
               : null;
+            // #9428: read here for the same reason (the gateway-note read above marked the observation).
+            const failureCode = providerFailureCode(
+              providerFailure?.terminal ? providerFailure.cause : null,
+              session.refusalObservation.contextWindowExceeded === true,
+            );
             let isErrorSuccessMessage: string | null = null;
+            // #11676: the technician pressed Stop and the turn ended in the
+            // shape an interrupt produces (a non-success result, or a success
+            // flagged is_error). That result is the stop, not a failure: no
+            // error event, and `done` says stopped. Never a stop: a turn that
+            // completed before the Stop landed, a coded limit (work/turn limit,
+            // budget: they say why), a topology turn (its own fixed ending), or
+            // a provider/gateway failure the turn already reported as final.
+            const isErrorResult = (resultMsg as { is_error?: unknown }).is_error === true;
+            const stoppedByUser = userInterrupted
+              && !topologyTurn
+              && !session.workTurnLimitStopped
+              && (resultMsg.subtype !== 'success' || isErrorResult)
+              && resultMsg.subtype !== 'error_max_budget_usd'
+              && resultMsg.subtype !== 'error_max_turns'
+              && !gatewayNote
+              && !providerMessage;
+            if (stoppedByUser) {
+              // Diagnosable later without a Sentry event or an error banner.
+              console.info('[StreamingSessionManager] Turn stopped by the user:', {
+                breezeSessionId: session.breezeSessionId, subtype: resultMsg.subtype, isError: isErrorResult,
+              });
+            }
 
             if (session.workTurnLimitStopped) {
               // Whatever the interrupted query reported, the reason is the limit.
@@ -2089,20 +2372,23 @@ export class StreamingSessionManager {
               if (topologyTurn) {
                 // A fixed error was already published; provider error text never reaches a topology turn.
               } else if (resultMsg.subtype === 'error_max_budget_usd') {
-                session.eventBus.publish({ type: 'error', message: 'AI budget limit reached for this query.' });
+                session.eventBus.publish({ type: 'error', message: 'AI budget limit reached for this query.', code: 'budget_exceeded' });
               } else if (resultMsg.subtype === 'error_max_turns') {
                 // Coded: the session's remaining turns ran out mid-loop, so the
                 // next send would be refused too (preflight). Wisp rolls to a
                 // fresh session on this code; the user re-sends by hand (work
                 // may have run partway, so never automatically).
                 session.eventBus.publish(TURN_LIMIT_ERROR);
+              } else if (stoppedByUser) {
+                // #11676: the interrupted turn's result (see above); `done` says stopped.
               } else {
                 session.eventBus.publish({
                   type: 'error',
                   message: gatewayNote ?? providerMessage ?? sanitizeErrorForClient(new Error(errorMsg ?? 'Unknown error')),
+                  code: failureCode,
                 });
               }
-            } else if (!topologyTurn && (resultMsg as { is_error?: unknown }).is_error === true) {
+            } else if (!topologyTurn && !stoppedByUser && isErrorResult) {
               // The CLI gave up on the upstream after its own retries (529 /
               // 429 / 401) or got a non-retried failure (low-credit 400), and
               // reports that as a "success" flagged is_error. Without an error
@@ -2118,9 +2404,12 @@ export class StreamingSessionManager {
             // recur. The Office per-user ledger, the `done` event and the org
             // settlement all read this one number.
             const turn = await this.settleSdkTurn(session, resultMsg);
+            // #11968: flag the session for an input refusal the model did not
+            // correct this turn. Before `done`, so it cannot outlive the turn.
+            await flushDeferredToolFailureFlags(session);
 
             if (isErrorSuccessMessage && !turn.outcome.refused) {
-              session.eventBus.publish({ type: 'error', message: isErrorSuccessMessage });
+              session.eventBus.publish({ type: 'error', message: isErrorSuccessMessage, code: failureCode });
             }
 
             // §9.1a: a refused final answer is explained, never a silent empty
@@ -2166,7 +2455,11 @@ export class StreamingSessionManager {
                 costCents: turn.costCents,
               },
               ...wispDone,
+              ...(stoppedByUser ? { stopped: true } : {}),
             });
+            // #11676: a Stop that landed while this turn settled (after the
+            // result was read) has nothing left to stop.
+            session.userInterrupted = false;
             session.state = 'idle';
             try {
               wispTurnEnd?.scheduleWispTurnEndAfterDone(session, wispDone);
@@ -2181,6 +2474,15 @@ export class StreamingSessionManager {
         }
       }
     } catch (err) {
+      // #11676: the SDK aborting the iterator after the technician pressed
+      // Stop is the stop, not a failure: no Sentry event, no error banner.
+      if (session.userInterrupted === true && !session.topologyInvestigation && !session.workTurnLimitStopped && isAbortError(err)) {
+        session.userInterrupted = false;
+        console.info('[StreamingSessionManager] Turn stopped by the user:', session.breezeSessionId);
+        this.stopThinking(session);
+        session.eventBus.publish({ type: 'done', stopped: true });
+        return;
+      }
       captureException(reportableError(err));
       console.error('[StreamingSessionManager] Query error:', safeErrorMessage(err));
       this.stopThinking(session);
@@ -2191,9 +2493,18 @@ export class StreamingSessionManager {
       await this.abortTopologyTurn(session);
       const gatewayNote = this.takeTurnGatewayNote(session);
       workTurnLimitReported = session.workTurnLimitStopped === true;
-      session.eventBus.publish(workTurnLimitReported ? TURN_LIMIT_ERROR : {
+      session.eventBus.publish(workTurnLimitReported ? TURN_LIMIT_ERROR : topologyTurn ? {
         type: 'error',
-        message: topologyTurn ? 'The topology explanation could not be completed.' : gatewayNote ?? sanitizeErrorForClient(err),
+        message: 'The topology explanation could not be completed.',
+        code: 'topology_failed',
+      } : {
+        type: 'error',
+        message: gatewayNote ?? sanitizeErrorForClient(err),
+        // #9428: a crashed query with no terminal provider cause is a retryable provider_error.
+        code: providerFailureCode(
+          session.refusalObservation.providerFailure?.terminal ? session.refusalObservation.providerFailure.cause : null,
+          session.refusalObservation.contextWindowExceeded === true,
+        ),
       });
       session.eventBus.publish({ type: 'done' });
     } finally {
@@ -2221,7 +2532,19 @@ export class StreamingSessionManager {
         || session.pendingTurnToolExecutionCount > 0
       ) {
         await this.settleSdkTurn(session, null);
+      } else if (session.discovery) {
+        // #12421 W01: a turn with nothing to bill (e.g. it only searched, no
+        // reservation) skips settlement, but its discovery state must still be
+        // flushed — otherwise this turn's searches leak into the next one.
+        const roundTrips = session.pendingTurnRoundTrips ?? newRoundTripTally();
+        if (roundTrips.builtinCalls.size > 0 || roundTrips.workCalls.size > 0 || roundTrips.anonymous > 0) {
+          session.pendingTurnRoundTrips = newRoundTripTally();
+          await this.flushTurnDiscovery(session, { aborted: true, tally: roundTrips });
+        }
       }
+      // #11968: a turn that ended without a `result` still flags the session
+      // for an input refusal it never corrected (no-op when nothing is held).
+      await flushDeferredToolFailureFlags(session);
 
       // Only when a settlement failed AND marking it indeterminate at the time
       // failed too: retry the mark — never a re-settle (S5).
@@ -2347,6 +2670,10 @@ export class StreamingSessionManager {
         // W11: the live query's prompt, not the claimed binding's profile (a
         // reused query keeps the system prompt it was created with).
         prompt: session.promptProvenance,
+        // #11395: the tool exposure this live query was created with.
+        toolExposure: session.toolExposure
+          ? { profile: session.toolExposure.profile, fingerprint: session.toolExposure.fingerprint }
+          : null,
         toolExecutionCount,
         // #10400: work round-trips only — a ToolSearch-only round-trip loads
         // tool definitions and is not charged to the session's turn budget.
@@ -2374,7 +2701,57 @@ export class StreamingSessionManager {
       console.error('[StreamingSessionManager] Failed to settle SDK turn usage:', { reservationId: reservationId ?? null, error: message });
       if (reservationId) await this.retainUnsettled(session, reservationId);
     }
+    // #12421 W01: after settlement, awaited and alone (never in a Promise.all).
+    await this.flushTurnDiscovery(session, { aborted: result === null, tally: roundTrips });
     return { ...tokens, costCents, outcome: turn.outcome };
+  }
+
+  /**
+   * #12421 W01: write this turn's tool-discovery telemetry (one `turn` row,
+   * one `search` row per ToolSearch) and reconcile the turn's
+   * ai_tool_executions.discovery stamps. Telemetry never fails the turn:
+   * persistTurnDiscovery returns its failures, and anything thrown here is
+   * caught and logged.
+   *
+   * `turnUserMessageId` is read, not reset: the Wisp turn-end hooks and the
+   * attach route read it after settlement, and every eligible turn sets it
+   * before it is pushed (routes/ai.ts).
+   */
+  private async flushTurnDiscovery(
+    session: ActiveSession,
+    input: { aborted: boolean; tally: RoundTripTally },
+  ): Promise<void> {
+    const observer = session.discovery;
+    if (!observer) return;
+    try {
+      const { events, turn, discoveryByToolUseId } = observer.endTurn(input);
+      const outcome = await persistTurnDiscovery({
+        sessionId: session.breezeSessionId,
+        orgId: session.orgId,
+        turnMessageId: session.turnUserMessageId ?? null,
+        surface: session.turnBinding.surface,
+        surfaceFingerprint: session.toolSurfaceFingerprint ?? '',
+        events,
+        turn,
+        reconcile: discoveryByToolUseId,
+      });
+      if (!outcome.ok) {
+        console.error('[StreamingSessionManager] tool discovery write failed:', outcome.error);
+        captureException(new Error(`ai_tool_discovery_write_failed: ${outcome.error}`), undefined, {
+          org_id: session.orgId,
+          cas_label: 'streamingSessionManager.flushTurnDiscovery',
+        });
+      }
+    } catch (err) {
+      const message = safeErrorMessage(err);
+      console.error('[StreamingSessionManager] tool discovery flush threw:', message);
+      try {
+        captureException(new Error(`ai_tool_discovery_flush_threw: ${message}`), undefined, {
+          org_id: session.orgId,
+          cas_label: 'streamingSessionManager.flushTurnDiscovery',
+        });
+      } catch { /* the console line above stands */ }
+    }
   }
 
   /**
@@ -2402,11 +2779,21 @@ export class StreamingSessionManager {
   /**
    * The gateway's reason for this turn's failure, removed as it is read. A
    * context-window refusal also marks the turn's observation, so that
-   * settlement records it by name (#10577).
+   * settlement records it by name (#10577). A refused tool-call batch
+   * (W04 #11397) is recorded by name the same way (the turn's stop reason)
+   * and its log-safe description (names only) is logged; it is never the technician-facing
+   * reason (the model's text already carries the note), so it returns null.
    */
   private takeTurnGatewayNote(session: ActiveSession): string | null {
     const failure = takeGatewayFailure(session.breezeSessionId);
     if (failure?.code === 'context_window_exceeded') session.refusalObservation.contextWindowExceeded = true;
+    if (failure?.code === 'refused_tool_batch') {
+      session.refusalObservation.refusedToolBatch = failure.message;
+      console.warn('[StreamingSessionManager] turn had a refused tool-call batch', {
+        breezeSessionId: session.breezeSessionId, toolProfile: session.toolExposure?.profile ?? null, detail: failure.message,
+      });
+      return null;
+    }
     return failure?.message ?? null;
   }
 
@@ -2557,7 +2944,9 @@ export class StreamingSessionManager {
             sessionId: session.breezeSessionId,
             role: 'tool_result',
             toolName,
-            toolOutput: output,
+            // #12421 W01: final at persist time — this runs in the consumer,
+            // in stream order, after the observer read this message.
+            toolOutput: { ...output, discovery: session.discovery?.discoveryOf(toolName) ?? 'unknown' },
             toolUseId,
           })
       );
@@ -2567,24 +2956,14 @@ export class StreamingSessionManager {
     }
 
     // Auto-flag the session (first failure only) so flagged-session review
-    // surfaces these drops — mirrors postToolUse's tool-failure flag.
-    try {
-      await withDbAccessContext(
-        { scope: 'organization', orgId: session.orgId, accessibleOrgIds: [session.orgId] },
-        () =>
-          db.update(aiSessions)
-            .set({
-              flaggedAt: new Date(),
-              flagReason: `Tool rejected before execution: ${toolName} — ${errorText.slice(0, 300)}`,
-            })
-            .where(and(
-              eq(aiSessions.id, session.breezeSessionId),
-              isNull(aiSessions.flaggedAt),
-            ))
-      );
-    } catch (err) {
-      captureException(err);
-      console.error('[StreamingSessionManager] Failed to auto-flag session for dropped tool_result:', session.breezeSessionId, err);
+    // surfaces these drops — mirrors postToolUse's tool-failure flag. An
+    // input-validation drop is held until the turn ends and dropped if the
+    // model's retry of the same tool succeeds (#11968, aiSessionAutoFlag.ts).
+    const flag = { flagReason: `Tool rejected before execution: ${toolName} — ${errorText.slice(0, 300)}` };
+    if (isMcpInputValidationErrorText(rawText)) {
+      holdToolFailureFlag(session, toolName, flag);
+    } else {
+      await flagSessionNow(session, flag);
     }
   }
 
@@ -2638,7 +3017,8 @@ export class StreamingSessionManager {
    */
   private markSessionsExpired(sessionIdsByOrg: Map<string, string[]>): void {
     if (sessionIdsByOrg.size === 0) return;
-    void (async () => {
+    // Background work: never bounded by a request's statement budget.
+    void runDetachedFromRequest(() => (async () => {
       // One org per statement, one statement at a time. A single tick can
       // retire a whole cohort that idled out together, and a transaction per
       // session would put up to MAX_ACTIVE_SESSIONS (200) of them against a
@@ -2689,7 +3069,7 @@ export class StreamingSessionManager {
           );
         }
       }
-    })().catch((err) => {
+    })()).catch((err) => {
       // The loop body is fully guarded, so arriving here means the guard itself
       // threw. Terminate the promise regardless: this helper's whole purpose is
       // that an eviction never silently leaves a row 'active'.
@@ -2728,6 +3108,7 @@ export class StreamingSessionManager {
           message: reason === 'max_age'
             ? 'Session expired (24h limit). Please start a new session.'
             : 'Session expired due to inactivity. Please start a new session.',
+          code: 'session_expired',
         });
         session.eventBus.publish({ type: 'done' });
 
@@ -2789,7 +3170,7 @@ export class StreamingSessionManager {
     console.log(`[StreamingSessionManager] LRU evicting session ${oldest.id}`);
     const session = this.sessions.get(oldest.id);
     if (session) {
-      session.eventBus.publish({ type: 'error', message: 'Session evicted due to server capacity. Please start a new session.' });
+      session.eventBus.publish({ type: 'error', message: 'Session evicted due to server capacity. Please start a new session.', code: 'session_evicted' });
       session.eventBus.publish({ type: 'done' });
     }
     this.remove(oldest.id);

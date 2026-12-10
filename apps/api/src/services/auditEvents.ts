@@ -1,6 +1,7 @@
 import { createAuditLog, createAuditLogAsync, type CreateAuditLogParams, type InitiatedByType } from './auditService';
 import { getTrustedClientIpOrUndefined } from './clientIp';
 import { sanitizeAuditPayload } from './auditPayloadSanitizer';
+import { boundAuditLogFields } from './auditFieldBounds';
 import * as dbModule from '../db';
 
 export const ANONYMOUS_ACTOR_ID = '00000000-0000-0000-0000-000000000000';
@@ -147,7 +148,12 @@ export function writeAuditEventStrict(c: RequestLike, event: AuditEventInput): P
   return createAuditLog(buildAuditLogParams(c, event));
 }
 
-function buildAuditLogParams(c: RequestLike, event: AuditEventInput): CreateAuditLogParams {
+/**
+ * The audit row `writeAuditEvent*` would write, for a service that inserts it
+ * itself inside the transaction of the change it records (so the two commit
+ * or roll back together). The caller then calls `markRequestAuditWritten`.
+ */
+export function buildAuditLogParams(c: RequestLike, event: AuditEventInput): CreateAuditLogParams {
   const details = (event.details && typeof event.details === 'object')
     ? { ...event.details }
     : {};
@@ -186,7 +192,9 @@ function buildAuditLogParams(c: RequestLike, event: AuditEventInput): CreateAudi
     ? (sanitizeAuditPayload(details) as Record<string, unknown>)
     : undefined;
 
-  return {
+  // Bounded here too (not only at persist time) because some services insert
+  // this row themselves inside their own transaction.
+  return boundAuditLogFields({
     orgId: event.orgId ?? undefined,
     // Resolved now, not at persist time: a failed write is replayed from the
     // retry queue long after the request (and its auth) is gone.
@@ -204,7 +212,7 @@ function buildAuditLogParams(c: RequestLike, event: AuditEventInput): CreateAudi
     result: event.result ?? 'success',
     errorMessage: event.errorMessage,
     initiatedBy,
-  };
+  });
 }
 
 /** Fire-and-forget compatibility wrapper for existing audit call sites. */

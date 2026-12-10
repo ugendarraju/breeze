@@ -15,16 +15,29 @@ Rules:
 - A KPI regresses when it is worse than the baseline by more than 15% **and** by more than an absolute floor: 2 CPU-ms (agent cost), 10 ms (heartbeat p95), 0.25 tx (DB intensity). The floors stop a small wobble on a small number from reading as a regression.
 - Improvements never fail. A KPI more than 15% better prints `consider re-baselining`.
 - If the first run regresses, the workflow runs once more and fails only if the confirm run regresses on at least one of the same KPIs.
+- The comparator does not look at the simulator's request mix: it checks the three gated KPIs plus hardware, stack and profile name. Since #13617 the simulator polls like a current agent by default (`--cadence-profile current`), which lowers the mix from 5.2 to 2.5 requests per agent-minute. Expect the gated KPIs to read lower than the committed baseline (reported as `improved`, never a regression) until the baseline is re-recorded from a real run. `--cadence-profile legacy` reproduces the older mix.
 - An invalid run exits 2 instead of passing or failing on percentages. Causes: the simulator's acceptance check failed; a gated KPI is missing or not finite; `agentMinutes` is 0; a window edge has no good sample within 30 s, or the window has a gap of more than 30 s without one (the API was not observed); a counter went down inside the window (a restart); the report schema is not `breeze.agentsim.report/v1`; the hardware fingerprint is incomplete; or the hardware fingerprint (`cpuModel`, `cpus`, `memGiB`), `baselineGrade`, stack profile or role, or profile differs from the baseline.
 
 Idle CPU, p50/p99, request mix, event-loop and pool figures are recorded in the record for reading but are not gated.
+
+### Transactions by context label (informational)
+
+The API counts each top-level database transaction it opens in `breeze_db_contexts_total{label,scope}` (`apps/api/src/db/dbContextCounts.ts`). A context nested inside an open one and a savepoint are not counted, so the sum tracks the API's share of `xact_commit`; transactions opened by anything else (workers in other containers, migrations, psql, the sampler's own query) show up in the remainder. Labels are the static names passed at the call sites, `unlabelled` when a call site passes none; there are at most 500 distinct labels per process and later ones count as `other`.
+
+`sample.sh` writes the counters beside the samples as `samples.contexts.csv` (`ts,label,scope,count`). `cli.mjs build --contexts` turns them into two extra `kpis` fields:
+
+- **`dbTxByLabel`**: the top 15 labels by rate, transactions per agent-minute, summed across scopes.
+- **`dbTxUnattributedPerAgentMin`**: `dbTxPerAgentMin` minus the sum over **all** labels. It is reported as is, also when negative (more contexts counted than commits seen) or large.
+
+`compare` adds a table to the step summary: when the baseline record has `dbTxByLabel`, the labels that moved most against it; otherwise the candidate's own top labels. Neither field is gated, a baseline without them is not an error, and when the breakdown cannot be produced (a counter that went backwards, a missing or unreadable sidecar, no rows sampled) the record omits it and says why in `notes` (`dbTxByLabel omitted: ...`) instead of failing the run. "Unattributed" means not counted by the scraped API process: it also holds commits from other containers, migrations and ad-hoc sessions. Each record lists only its top 15, so a label outside one list reads as 0 there.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `run-perf.sh` | One measured run: stack up, lab setup, idle sample, simulator under the sampler, acceptance check, hardware fingerprint, KPI record, stack down |
-| `sample.sh` | Every 10 s, scrapes `/metrics/scrape` inside the API container and reads `xact_commit` from Postgres into a CSV |
+| `run-perf.sh` | One measured run: stack up (dev images rebuilt from the checkout, `wt-stack up --rebuild`, so a persistent runner never measures an image from another commit), lab setup, idle sample, simulator under the sampler, acceptance check, hardware fingerprint, KPI record, stack down |
+| `storm-measured.sh` | Decides whether a failed storm report measured anything (every fault fired, every event ran its window, every failing gate has data); the workflow keeps only such a miss warn-only |
+| `sample.sh` | Every 10 s, scrapes `/metrics/scrape` inside the API container and reads `xact_commit` from Postgres into a CSV, plus the per-label `breeze_db_contexts_total` counters into `<name>.contexts.csv` |
 | `kpi.mjs` | Pure record builder and comparator (no I/O) |
 | `cli.mjs` | `build` and `compare` subcommands over the files |
 | `inject/slow-heartbeat.patch` | A deliberate 30 ms busy-wait in the heartbeat handler, for the self-test |
@@ -72,7 +85,7 @@ Exit codes: `0` pass, `1` regression (with `--confirm`, only if the confirm run 
 `.github/workflows/perf.yml` runs on a dedicated self-hosted runner labelled `breeze-perf`. It never runs on pull requests, because this is a public repository.
 
 - **Nightly** (cron): runs only when the repository variable `PERF_NIGHTLY_ENABLED` is `true`. Measures `nightly-200`, compares with `baselines/nightly-200.json`, and runs a confirm run on a regression. On failure a second job opens or comments on the single open issue labelled `perf-regression`.
-- **Storm suite** (#8642, `storm` job, after the KPI job): `run-perf.sh --storm storm-suite` runs `load-tests/agentsim/storm.sh storm-suite` (400 agents, admission `enforce`, caddy port pinned) with `--gate-heartbeat-p95 1s --gate-pool-min-ratio 0.8 --gate-pool-recovery 30s` (values in the workflow `env`). **Warn-only** (`continue-on-error`) until the repository variable `PERF_GATES_ENFORCE` is `true`; flip it on or after 2026-10-31. Report: artifact `perf-storm-*`, `storm/storm.json`.
+- **Storm suite** (#8642, `storm` job, after the KPI job): `run-perf.sh --storm storm-suite` runs `load-tests/agentsim/storm.sh storm-suite` (400 agents, admission `enforce`, caddy port pinned) with `--gate-heartbeat-p95 1s --gate-pool-min-ratio 0.8 --gate-pool-recovery 30s` (values in the workflow `env`). **Warn-only** until the repository variable `PERF_GATES_ENFORCE` is `true` (flip it on or after 2026-10-31), and only for a measured gate miss: exit 3 is a `::warning::` and a green job only when `storm-measured.sh` confirms every fault step ran, every planned event ran its whole window, and every failing gate has data. Any other failure (the stack did not start, the simulator never ran its window, agents never reached the API) fails the job and files the nightly issue (#11623). Report: artifact `perf-storm-*`, `storm/storm.json`.
 - **Workspace ownership**: each self-hosted job ends with an `if: always()` step that chowns the workspace back to the runner user, because the lab stack's containers write as root into bind mounts of the checkout and would otherwise make the next run's `actions/checkout` fail to clean it. If a checkout is already wedged (`not a git repository`), delete `_work/<repo>/<repo>` on the runner.
 - **Manual dispatch**: same measurement, no issue filed. With input `inject=slow-heartbeat` it runs a clean run, applies `inject/slow-heartbeat.patch` to the throwaway checkout, runs again, and compares the two with `--expect regression`. That job **passes only if the gate goes red**, naming both agent cost and heartbeat p95. It needs no committed baseline and is the self-test that the gate can fail.
 
@@ -85,6 +98,14 @@ Exit codes: `0` pass, `1` regression (with `--confirm`, only if the confirm run 
 3. Check which KPI regressed and whether the confirm run agreed. A first-run regression the confirm run did not repeat passes with a warning.
 4. Exit 2 is not a regression: read the `invalid run:` line in the log (restart, hardware mismatch, failed acceptance).
 5. For a real regression, bisect the commits since the last green run. The `perf-regression` issue collects the nightly failures.
+
+### Runner disk low (not a regression)
+
+If the first step, `Runner disk precheck`, fails with `runner disk low: N GB free, need at least 10 GB`, the runner's disk is nearly full and nothing was measured. The cause is on the runner, not in the code; do not bisect. A full disk used to surface as "run was invalid" with no comparator summary (#11623).
+
+- Each job clears leftovers of a previous cancelled or timed-out run (wt-stack compose projects named `breeze-wt-*`, their volumes and networks) and, on low disk, reclaims once more before failing. Docker images are kept because runs reuse them.
+- Each job ends with an `if: always()` teardown (so also on cancel and timeout): compose down with volumes, `docker volume prune -a`, `docker builder prune -a --keep-storage 2GB`, and `go clean -cache` once the Go build cache passes 4 GB. This runs after the measurement, never inside it. The `breeze-perf` runner is dedicated to this gate, which is why unused volumes and networks are pruned host-wide. The precheck measures the smaller of the workspace disk and Docker's data root, and fails closed if free space cannot be read. A green teardown step does not prove the cleanup worked; it emits a `::warning::` if a `breeze-wt-*` project is still present.
+- If the precheck still fails, free the disk by hand: `docker system df`, then remove old volumes and build cache, and check the Go build cache and `_work` under the runner home. The threshold is `PERF_MIN_FREE_GB` in `perf.yml`.
 
 ## Regenerate the slowdown patch
 

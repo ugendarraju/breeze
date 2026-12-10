@@ -31,9 +31,17 @@ vi.mock('./commandDispatch', () => ({
 }));
 vi.mock('../routes/agentWs', () => ({ isAgentConnected: vi.fn(() => true), sendCommandToAgent: vi.fn() }));
 vi.mock('./commandQueue', () => ({ CommandTypes: { WAKE_ON_LAN: 'wake_on_lan' } }));
+// No Wake-on-LAN policy applies: the gate is covered in wakeOnLan.test.ts.
+vi.mock('./wakeAvailability', async () => ({
+  ...(await vi.importActual<typeof import('./wakeAvailability')>('./wakeAvailability')),
+  resolveWakeAvailability: vi.fn(async (ids: readonly string[]) => new Map(ids.map(id => [id, {
+    show: true, mode: 'none', state: 'no_data', testWakeAllowed: false, flaggedTimeouts: false,
+  }]))),
+}));
 
 import { dispatchWake } from './wakeOnLan';
 import { sendCommandToAgent } from '../routes/agentWs';
+import { tenantStateByDevice } from '../__tests__/tenantWorkFixture';
 
 const TARGET = '11111111-1111-4111-8111-111111111111';
 
@@ -84,6 +92,32 @@ describe('dispatchWake for a device parked in a holding org', () => {
     const result = prepared.ok ? await prepared.deliver() : prepared;
 
     expect(result).toMatchObject({ ok: false, code: 'DEVICE_PENDING_ASSIGNMENT' });
+    expect(insertMock).not.toHaveBeenCalled();
+    expect(sendCommandToAgent).not.toHaveBeenCalled();
+  });
+});
+
+describe('dispatchWake for a device whose organization or partner is not active', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    parkedDeviceIds.clear();
+    tenantStateByDevice.clear();
+    selectMock.mockReturnValue({
+      from: () => ({
+        where: () => ({
+          limit: async () => [{ id: TARGET, orgId: 'org-off', siteId: 'site-1', hostname: 'h' }],
+        }),
+      }),
+    });
+  });
+
+  it('refuses with TENANT_INACTIVE before resolving a relay or writing a command', async () => {
+    tenantStateByDevice.set(TARGET, null);
+
+    const result = await dispatchWake(TARGET, 'user-1');
+
+    expect(result).toMatchObject({ ok: false, code: 'TENANT_INACTIVE' });
+    expect(selectMock).toHaveBeenCalledTimes(1);
     expect(insertMock).not.toHaveBeenCalled();
     expect(sendCommandToAgent).not.toHaveBeenCalled();
   });

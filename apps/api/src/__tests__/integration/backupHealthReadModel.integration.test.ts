@@ -10,13 +10,19 @@ import {
   backupJobs,
   backupProviderConnections,
   backupProviderCustomers,
+  backupProviderDeviceHistory,
   backupProviderDevices,
   devices,
 } from '../../db/schema';
 import { createOrganization, createPartner, createSite, createUser } from './db-utils';
 import { getTestDb } from './setup';
 import { verifiedBootableState } from '@breeze/shared';
-import { listBackupHealthRows, summarizeBackupHealth } from '../../services/backupHealthReadModel';
+import {
+  BACKUP_HEALTH_SCAN_BATCH,
+  getProviderAttentionItems,
+  listBackupHealthRows,
+  summarizeBackupHealth,
+} from '../../services/backupHealthReadModel';
 
 // Three claims that only a real database and real policies can settle:
 //   1. an ORG token reads its provider device rows while the partner-axis
@@ -341,6 +347,175 @@ describe('backupHealthReadModel against real policies', () => {
     await withDbAccessContext(fx.partnerContext, async () => {
       const { rows } = await listBackupHealthRows({ orgIds: [fx.org.id] }, { page: { limit: 50 } });
       expect(rows.some((r) => r.deviceId === fx.deviceTwoId && r.status === 'no_backups')).toBe(true);
+    });
+  });
+
+  runDb('a provider device re-polled with an unchanged old success shows missed days, not green ones (#12025)', async () => {
+    const fx = await seedFixture();
+    const now = new Date();
+    const stale = new Date(now.getTime() - 200 * 86_400_000);
+    const dayAgo = (n: number) => new Date(now.getTime() - n * 86_400_000).toISOString().slice(0, 10);
+    const [template] = await withSystemDbAccessContext(() =>
+      db
+        .select({ connectionId: backupProviderDevices.connectionId, customerId: backupProviderDevices.customerId })
+        .from(backupProviderDevices)
+        .where(eq(backupProviderDevices.orgId, fx.org.id))
+        .limit(1),
+    );
+    const [device] = await withSystemDbAccessContext(() =>
+      db.insert(backupProviderDevices).values({
+        connectionId: template!.connectionId,
+        partnerId: fx.partner.id,
+        orgId: fx.org.id,
+        customerId: template!.customerId,
+        provider: 'cove',
+        vendorDeviceId: `vd-stale-${randomUUID().slice(0, 8)}`,
+        vendorDeviceName: 'BH-RM-STALE',
+        breezeDeviceId: null,
+        status: 'completed',
+        lastSuccessAt: stale,
+        lastSessionAt: stale,
+      }).returning({ id: backupProviderDevices.id }),
+    );
+    // What the sync stored before the fix: the stale snapshot's `completed`
+    // once per polled day, carrying the same old lastSuccessAt.
+    await withSystemDbAccessContext(() =>
+      db.insert(backupProviderDeviceHistory).values(
+        [3, 2, 1, 0].map((n) => ({
+          providerDeviceId: device!.id,
+          orgId: fx.org.id,
+          day: dayAgo(n),
+          status: 'completed' as const,
+          lastSuccessAt: stale,
+        })),
+      ),
+    );
+
+    await withDbAccessContext(fx.orgContext, async () => {
+      const { rows } = await listBackupHealthRows({ orgIds: [fx.org.id] }, { page: { limit: 50 } });
+      const row = rows.find((r) => r.name === 'BH-RM-STALE');
+      expect(row).toBeDefined();
+      const cells = new Map(row!.history28d.map((c) => [c.day, c.status]));
+      expect(cells.get(dayAgo(3))).toBe('no_backups');
+      expect(cells.get(dayAgo(2))).toBe('no_backups');
+      expect(cells.get(dayAgo(1))).toBe('no_backups');
+      expect(cells.get(dayAgo(0))).toBeNull();
+      expect(row!.history28d.some((c) => c.status === 'completed')).toBe(false);
+      expect(row!.recency).toBe('over_48h');
+
+      // The Status card counts it as overdue; the raw vendor status stays `completed`.
+      const summary = await summarizeBackupHealth({ orgIds: [fx.org.id] }, { sources: ['provider'] });
+      expect(summary.byStatusBucket.overdue).toBeGreaterThanOrEqual(1);
+      expect(summary.byStatus.completed).toBe(summary.byStatusBucket.completed + summary.byStatusBucket.overdue);
+    });
+  });
+});
+
+// #12677: the dashboard's provider attention list must find a critical row no
+// matter how many healthy rows sort ahead of it, and must read in a stable
+// order. Only real SQL settles both: the recent-success skip and the keyset
+// paging are WHERE / ORDER BY clauses a Drizzle mock never evaluates.
+describe('getProviderAttentionItems against real policies', () => {
+  const HOUR = 3_600_000;
+
+  async function insertProviderRows(
+    fx: Awaited<ReturnType<typeof seedFixture>>,
+    rows: Array<{ id: string; name: string; status: 'completed' | 'failed' | 'paused'; lastSuccessAt: Date | null }>,
+  ) {
+    const [template] = await withSystemDbAccessContext(() =>
+      db
+        .select({ connectionId: backupProviderDevices.connectionId, customerId: backupProviderDevices.customerId })
+        .from(backupProviderDevices)
+        .where(eq(backupProviderDevices.orgId, fx.org.id))
+        .limit(1),
+    );
+    await withSystemDbAccessContext(() =>
+      db.insert(backupProviderDevices).values(
+        rows.map((r) => ({
+          id: r.id,
+          connectionId: template!.connectionId,
+          partnerId: fx.partner.id,
+          orgId: fx.org.id,
+          customerId: template!.customerId,
+          provider: 'cove' as const,
+          vendorDeviceId: `vd-${r.id}`,
+          vendorDeviceName: r.name,
+          breezeDeviceId: null,
+          status: r.status,
+          lastSuccessAt: r.lastSuccessAt,
+          lastSessionAt: r.lastSuccessAt,
+        })),
+      ),
+    );
+  }
+
+  runDb('finds a failed device that sorts after 80 healthy ones, and judges the 48-hour edge by the classifier', async () => {
+    const fx = await seedFixture();
+    const now = new Date();
+    const tail = () => randomUUID().slice(9);
+    const failedId = `ffffffff-${tail()}`;
+    const overdueId = `fffffffe-${tail()}`;
+    const neverId = `fffffffc-${tail()}`;
+    await insertProviderRows(fx, [
+      ...Array.from({ length: 80 }, (_, i) => ({
+        id: `00000000-${tail()}`,
+        name: `BH-RM-OK-${i}`,
+        status: 'completed' as const,
+        lastSuccessAt: new Date(now.getTime() - HOUR),
+      })),
+      // Completed with no success on record: critical ("never"). SQL must keep
+      // it even though `last_success_at < cutoff` is NULL for it.
+      { id: neverId, name: 'BH-RM-NEVER', status: 'completed', lastSuccessAt: null },
+      // Completed but 47 h ago: a warning, never critical, and skipped in SQL.
+      { id: `fffffffd-${tail()}`, name: 'BH-RM-47H', status: 'completed', lastSuccessAt: new Date(now.getTime() - 47 * HOUR) },
+      // Completed exactly 48 h ago: critical by the classifier, so SQL must keep it.
+      { id: overdueId, name: 'BH-RM-48H', status: 'completed', lastSuccessAt: new Date(now.getTime() - 48 * HOUR) },
+      { id: failedId, name: 'BH-RM-FAILED', status: 'failed', lastSuccessAt: null },
+    ]);
+
+    await withDbAccessContext(fx.orgContext, async () => {
+      const items = await getProviderAttentionItems(fx.org.id, { allowedDeviceIds: null, limit: 20, now });
+      expect(items.map((i) => i.id)).toEqual([`provider:${neverId}`, `provider:${overdueId}`, `provider:${failedId}`]);
+    });
+  });
+
+  runDb('keyset-pages past a full page of non-critical rows to the failed device behind it', async () => {
+    const fx = await seedFixture();
+    const tail = () => randomUUID().slice(9);
+    const failedId = `ffffffff-${tail()}`;
+    // Paused rows are never critical and are not recent successes, so SQL
+    // returns them: one full page plus one row, all sorting before the failure.
+    await insertProviderRows(fx, [
+      ...Array.from({ length: BACKUP_HEALTH_SCAN_BATCH + 1 }, (_, i) => ({
+        id: `00000000-${tail()}`,
+        name: `BH-RM-PAUSED-${i}`,
+        status: 'paused' as const,
+        lastSuccessAt: new Date(Date.now() - 72 * HOUR),
+      })),
+      { id: failedId, name: 'BH-RM-FAILED', status: 'failed', lastSuccessAt: null },
+    ]);
+
+    await withDbAccessContext(fx.orgContext, async () => {
+      const items = await getProviderAttentionItems(fx.org.id, { allowedDeviceIds: null, limit: 20, now: new Date() });
+      expect(items.map((i) => i.id)).toEqual([`provider:${failedId}`]);
+    });
+  });
+
+  runDb('returns at most `limit` items, the same ones in the same order on every read', async () => {
+    const fx = await seedFixture();
+    const prefix = randomUUID().slice(0, 4);
+    const ids = Array.from({ length: 25 }, (_, i) => `${prefix}${String(i).padStart(4, '0')}-${randomUUID().slice(9)}`);
+    // Inserted in reverse so physical order and id order disagree.
+    await insertProviderRows(
+      fx,
+      [...ids].reverse().map((id, i) => ({ id, name: `BH-RM-FAIL-${i}`, status: 'failed' as const, lastSuccessAt: null })),
+    );
+
+    await withDbAccessContext(fx.orgContext, async () => {
+      const first = await getProviderAttentionItems(fx.org.id, { allowedDeviceIds: null, limit: 20, now: new Date() });
+      const second = await getProviderAttentionItems(fx.org.id, { allowedDeviceIds: null, limit: 20, now: new Date() });
+      expect(first.map((i) => i.id)).toEqual(ids.slice(0, 20).map((id) => `provider:${id}`));
+      expect(second).toEqual(first);
     });
   });
 });

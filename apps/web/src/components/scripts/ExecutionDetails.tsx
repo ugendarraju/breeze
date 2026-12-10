@@ -11,7 +11,7 @@ import RestorePointInline from '../restorePoints/RestorePointInline';
 import { hasPermission } from '@/lib/permissions';
 import type { Permission } from '@/stores/auth';
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog';
-import type { ExecutionStatus } from '@breeze/shared';
+import { isCancelledBeforeDelivery, type ExecutionStatus } from '@breeze/shared';
 
 // Mirrors ExecutionHistory.tsx — kept as a local constant rather than a shared
 // export since this is the only other call site and a shared module would be
@@ -66,13 +66,15 @@ export function OutputSection({
   content,
   icon: Icon,
   defaultOpen = true,
-  variant = 'default'
+  variant = 'default',
+  purgedNote
 }: {
   title: string;
   content?: string;
   icon: typeof Terminal;
   defaultOpen?: boolean;
   variant?: 'default' | 'error';
+  purgedNote?: string;
 }) {
   const { t } = useTranslation('scripts');
   const [isOpen, setIsOpen] = useState(defaultOpen);
@@ -153,7 +155,7 @@ export function OutputSection({
       {isOpen && (
         <div className="p-4">
           {isEmpty ? (
-            <p className="text-sm text-muted-foreground italic">{t('executionDetails.output.noOutput')}</p>
+            <p className="text-sm text-muted-foreground italic">{purgedNote ?? t('executionDetails.output.noOutput')}</p>
           ) : (
             <pre className={cn(
               'overflow-x-auto rounded-md p-4 text-sm font-mono whitespace-pre-wrap wrap-break-word',
@@ -268,6 +270,11 @@ export default function ExecutionDetails({
   const canCancel = hasPermission(permissions, 'scripts', 'execute');
   const isCancellable = CANCELLABLE_STATUSES.has(execution.status);
   const isCancelling = execution.status === 'cancelling';
+  // #13159 — cancelled while still queued: nothing ran, so no duration/exit.
+  const neverRan = isCancelledBeforeDelivery(execution.status, execution.cancelPrevStatus);
+  const purgedNote = execution.outputPurgedAt
+    ? t('executionDetails.output.purged', { date: formatDateTime(execution.outputPurgedAt, timezone) })
+    : undefined;
 
   const handleConfirmCancel = async (graceSeconds: number) => {
     if (!onCancel) return;
@@ -338,7 +345,7 @@ export default function ExecutionDetails({
                   {t(/* i18n-dynamic */ `executionDetails.${resolveExecutionStatusLabel(execution.status, execution.cancelState, execution.deviceStatus)}`)}
                 </p>
                 <p className="text-sm text-muted-foreground">
-                  {t(/* i18n-dynamic */ `executionDetails.${resolveExecutionStatusDescription(execution.status, execution.deviceStatus)}`)}
+                  {t(/* i18n-dynamic */ `executionDetails.${resolveExecutionStatusDescription(execution.status, execution.deviceStatus, execution.cancelPrevStatus)}`)}
                 </p>
               </div>
             </div>
@@ -353,13 +360,15 @@ export default function ExecutionDetails({
             <div className="rounded-md border bg-muted/20 p-4">
               <p className="text-xs font-medium text-muted-foreground">{t('executionDetails.fields.startedAt')}</p>
               <p className="text-sm font-medium mt-1">
-                {execution.startedAt ? formatDateTime(execution.startedAt, timezone) : '—'}
+                {execution.startedAt && !neverRan ? formatDateTime(execution.startedAt, timezone) : '—'}
               </p>
             </div>
             <div className="rounded-md border bg-muted/20 p-4">
               <p className="text-xs font-medium text-muted-foreground">{t('executionDetails.fields.duration')}</p>
               <p className="text-sm font-medium mt-1">
-                {execution.status === 'running' ? (
+                {neverRan ? (
+                  <span className="text-muted-foreground">{t('executionDetails.fields.durationNotRun')}</span>
+                ) : execution.status === 'running' ? (
                   <span className="flex items-center gap-1">
                     <Loader2 className="h-3 w-3 animate-spin" />
                     {t('executionDetails.status.running')}
@@ -372,7 +381,7 @@ export default function ExecutionDetails({
             <div className="rounded-md border bg-muted/20 p-4">
               <p className="text-xs font-medium text-muted-foreground">{t('executionDetails.fields.exitCode')}</p>
               <p className="text-sm font-medium mt-1">
-                {execution.exitCode !== undefined ? (
+                {!neverRan && execution.exitCode !== undefined ? (
                   <span className={cn(
                     'inline-flex items-center rounded px-2 py-0.5 font-mono',
                     execution.exitCode === 0
@@ -412,6 +421,7 @@ export default function ExecutionDetails({
               content={execution.stdout}
               icon={Terminal}
               defaultOpen={true}
+              purgedNote={purgedNote}
             />
 
             <OutputSection
@@ -420,6 +430,7 @@ export default function ExecutionDetails({
               icon={AlertOctagon}
               defaultOpen={!!execution.stderr}
               variant="error"
+              purgedNote={purgedNote}
             />
           </div>
 

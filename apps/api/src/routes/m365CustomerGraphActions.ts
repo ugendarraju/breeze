@@ -1,6 +1,7 @@
 import {
   M365_PERMISSION_PROFILES,
   type CanonicalAppRoleAssignment,
+  type GrantReconciliationMode,
   type M365ApplicationGrant,
 } from '@breeze/shared/m365';
 import { randomUUID } from 'node:crypto';
@@ -45,8 +46,7 @@ import {
   type M365CustomerGraphActionsOutcome,
 } from '../services/m365ControlPlane/metrics';
 
-import { isHoldingOrg } from '../services/unassignedPool/protectedOrg';
-import { PROTECTED_ORG_ERROR } from '../services/unassignedPool/orgType';
+import { managedOrgRefusal } from '../services/unassignedPool/protectedOrg';
 const PROFILE_ID = 'customer-graph-actions' as const;
 const PROFILE_DISPLAY_NAME = 'Customer Graph Actions';
 const profileManifest = M365_PERMISSION_PROFILES[PROFILE_ID];
@@ -99,6 +99,12 @@ export interface CustomerGraphActionsConnectionDto {
   missingGrants: CanonicalAppRoleAssignment[];
   unexpectedGrants: CanonicalAppRoleAssignment[];
   grantsVerifiedAt: string | null;
+  /**
+   * How the stored grants were verified (#12085). `graph_token_only`: only
+   * Microsoft Graph roles were checked (the tenant has not granted
+   * Application.Read.All). Null until a grant observation exists.
+   */
+  grantReconciliationMode: GrantReconciliationMode | null;
   lastVerifiedAt: string | null;
   lastErrorCode: string | null;
 }
@@ -140,6 +146,9 @@ function toConnectionDto(value: ConnectionWithHealth): CustomerGraphActionsConne
     missingGrants: [...health.missingGrants],
     unexpectedGrants: [...health.unexpectedGrants],
     grantsVerifiedAt: iso(value.grantsVerifiedAt),
+    // Observations stored before the column existed were all exact.
+    grantReconciliationMode: value.grantReconciliationMode
+      ?? (value.grantsVerifiedAt === null ? null : 'exact'),
     lastVerifiedAt: iso(value.lastVerifiedAt),
     lastErrorCode: value.lastErrorCode,
   };
@@ -279,8 +288,11 @@ m365CustomerGraphActionsRoutes.post(
     const resolved = mutationOrg(c);
     if (resolved instanceof Response) return resolved;
     if (!('orgId' in resolved)) return c.json({ error: 'Connection not found' }, 404);
-    // canAccessOrg is true for system scope: the holding org is never a target.
-    if (await isHoldingOrg(resolved.orgId)) return c.json(PROTECTED_ORG_ERROR, 409);
+    // Neither Breeze-managed org is a target: canAccessOrg is true for the
+    // holding org under system scope, and the Quick Support org is in every
+    // partner member's accessible set.
+    const managedOrg = await managedOrgRefusal(resolved.orgId);
+    if (managedOrg) return c.json(managedOrg, 409);
     if (!isM365CustomerGraphActionsOnboardingEnabledForOrg(resolved.orgId)) {
       return c.json({ error: 'Customer Graph Actions onboarding is not enabled' }, 404);
     }
@@ -361,8 +373,11 @@ m365CustomerGraphActionsRoutes.post(
   async (c) => {
     const resolved = confirmTenantGate(c);
     if (resolved instanceof Response) return resolved;
-    // canAccessOrg is true for system scope: the holding org is never a target.
-    if (await isHoldingOrg(resolved.orgId)) return c.json(PROTECTED_ORG_ERROR, 409);
+    // Neither Breeze-managed org is a target: canAccessOrg is true for the
+    // holding org under system scope, and the Quick Support org is in every
+    // partner member's accessible set.
+    const managedOrg = await managedOrgRefusal(resolved.orgId);
+    if (managedOrg) return c.json(managedOrg, 409);
     const auth = c.get('auth');
     try {
       const continued = await continueCustomerGraphActionsConsent({
@@ -447,6 +462,8 @@ m365CustomerGraphActionsRoutes.post(
     const resolved = mutationOrg(c);
     if (resolved instanceof Response) return resolved;
     if (!('orgId' in resolved)) return c.json({ error: 'Connection not found' }, 404);
+    const managedOrg = await managedOrgRefusal(resolved.orgId);
+    if (managedOrg) return c.json(managedOrg, 409);
     const { id } = c.req.valid('param');
     try {
       const correlationId = randomUUID();

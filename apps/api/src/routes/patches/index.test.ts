@@ -18,6 +18,7 @@ const REPORT_SITE_A = '66666666-6666-4666-8666-666666666666';
 const REPORT_SITE_B = '77777777-7777-4777-8777-777777777777';
 
 const mockAuthState = vi.hoisted(() => ({
+  allowedSiteIds: undefined as string[] | undefined,
   scope: 'organization' as 'organization' | 'partner' | 'system',
   orgId: '11111111-1111-1111-1111-111111111111' as string | null,
   partnerId: null as string | null,
@@ -64,6 +65,7 @@ vi.mock('../../db', () => ({
   // decide whether a patch_approvals read can run on the request's own
   // connection (#7663). Default: no ambient context → the system escape.
   getCurrentDbAccessContext: vi.fn(() => undefined),
+  withDbTransaction: (fn: () => Promise<unknown>) => fn(),
   runOutsideDbContext: vi.fn((fn) => fn()),
   withDbAccessContext: vi.fn(async (_ctx: unknown, fn: () => Promise<unknown>) => fn()),
   withSystemDbAccessContext: vi.fn(async (fn: () => Promise<unknown>) => fn()),
@@ -217,6 +219,12 @@ vi.mock('../../services/siteScope', async (importOriginal) => {
   };
 });
 
+// Approve, decline and defer act only on catalog rows a device in the
+// caller's scope reported (catalogVisibility.ts); every id here is one.
+vi.mock('./catalogVisibility', () => ({
+  visibleCatalogIds: vi.fn(async (_auth: unknown, ids: string[]) => new Set(ids)),
+}));
+
 vi.mock('../../jobs/patchComplianceReportWorker', () => ({
   enqueuePatchComplianceReport: vi.fn(async () => ({ enqueued: true, jobId: 'patch-compliance-report:test' }))
 }));
@@ -238,6 +246,7 @@ vi.mock('../../middleware/auth', () => ({
       partnerId: mockAuthState.partnerId,
       partnerOrgAccess: mockAuthState.partnerOrgAccess,
       accessibleOrgIds: mockAuthState.accessibleOrgIds,
+      allowedSiteIds: mockAuthState.allowedSiteIds,
       canAccessOrg,
       orgCondition: () => ({ op: 'orgCondition' })
     });
@@ -401,6 +410,7 @@ describe('patch routes', () => {
     mockAuthState.partnerOrgAccess = null;
     mockAuthState.accessibleOrgIds = [ACCESSIBLE_ORG_ID];
     mockAuthState.permissions = [{ resource: '*', action: '*' }];
+    mockAuthState.allowedSiteIds = undefined;
     const defaultScope = restrictedReportScope(ACCESSIBLE_ORG_ID, [REPORT_SITE_A]);
     reportAuthorityState.result = {
       ok: true,
@@ -578,7 +588,8 @@ describe('patch routes', () => {
     expect(body.data[0].installFailure).toBeNull();
   });
 
-  it('overlays the last failed install attempt and its reason on the list row (#4223)', async () => {
+  it.each([[undefined], [[REPORT_SITE_A]], [[]]])('passes the caller site restriction %j to the failure overlay (#4223)', async (allowedSiteIds) => {
+    mockAuthState.allowedSiteIds = allowedSiteIds;
     const failure = {
       deviceCount: 1,
       error: 'preflight check "battery" failed: running on battery power (battery: 76%)',
@@ -615,7 +626,7 @@ describe('patch routes', () => {
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.data[0].installFailure).toEqual(failure);
-    expect(vi.mocked(loadPatchInstallFailures)).toHaveBeenCalledWith([PATCH_ID], { orgId: undefined });
+    expect(vi.mocked(loadPatchInstallFailures)).toHaveBeenCalledWith([PATCH_ID], { orgId: undefined, allowedSiteIds });
   });
 
   describe('outstanding device count (#8728)', () => {
@@ -895,13 +906,31 @@ describe('patch routes', () => {
       .mockReturnValueOnce(selectWhereResult([{ count: 0 }]) as any)
       .mockReturnValueOnce(selectSourceCountsResult() as any);
 
-    const res = await app.request('/patches?sortBy=title&sortDir=desc', {
+    const res = await app.request('/patches?sortBy=source&sortDir=desc', {
       method: 'GET',
       headers: { Authorization: 'Bearer token' }
     });
 
     expect(res.status).toBe(200);
-    expect(capture.orderBy).toEqual({ op: 'desc', value: 'patches.title' });
+    expect(capture.orderBy).toEqual({ op: 'desc', value: 'patches.source' });
+  });
+
+  it('sorts sortBy=title on the same resolved title the list returns', async () => {
+    const capture: { orderBy?: unknown } = {};
+    vi.mocked(db.select)
+      .mockReturnValueOnce(selectPatchListCapture([], capture) as any)
+      .mockReturnValueOnce(selectWhereResult([{ count: 0 }]) as any)
+      .mockReturnValueOnce(selectSourceCountsResult() as any);
+
+    const res = await app.request('/patches?sortBy=title&sortDir=asc', {
+      method: 'GET',
+      headers: { Authorization: 'Bearer token' }
+    });
+
+    expect(res.status).toBe(200);
+    const projectedTitle = (vi.mocked(db.select).mock.calls[0]?.[0] as { title: unknown }).title;
+    expect(projectedTitle).not.toBe('patches.title');
+    expect(capture.orderBy).toEqual({ op: 'asc', value: projectedTitle });
   });
 
   it('defaults sort direction to asc when sortBy is given without sortDir', async () => {
@@ -2049,8 +2078,6 @@ describe('patch routes', () => {
     mockAuthState.orgId = null;
     mockAuthState.partnerId = null;
     mockAuthState.accessibleOrgIds = null;
-
-    vi.mocked(db.select).mockReturnValueOnce(selectWhereLimitResult([{ id: PATCH_ID }]) as any);
 
     const res = await app.request(`/patches/${PATCH_ID}/approve`, {
       method: 'POST',

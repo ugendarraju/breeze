@@ -14,6 +14,13 @@ import type { ConfigFeatureType } from '@breeze/shared/constants';
  * names only — this file is public.
  */
 export const INLINE_SETTINGS_EXAMPLES: Readonly<Partial<Record<ConfigFeatureType, unknown>>> = {
+  helper: {
+    enabled: true,
+    assistantEnabled: false,
+    firstTab: 'requests',
+    firstRunNotice: true,
+    customLinks: [{ label: 'Service status', url: 'https://status.example.com' }],
+  },
   compliance: {
     items: [
       {
@@ -35,6 +42,7 @@ export const INLINE_SETTINGS_EXAMPLES: Readonly<Partial<Record<ConfigFeatureType
   },
   maintenance: {
     recurrence: 'weekly',
+    dayOfWeek: 'sat',
     windowStart: '02:00',
     durationHours: 4,
     timezone: 'America/New_York',
@@ -50,6 +58,7 @@ export const INLINE_SETTINGS_EXAMPLES: Readonly<Partial<Record<ConfigFeatureType
     reboot: 'overnight',
     vendors: { dell: { enabled: true, categories: {}, blockedUpdateIds: [] } },
   },
+  wake_on_lan: { configureSettings: false, buttonMode: 'always' },
   containment: { version: 1, extraAllow: [], defaultTtlHours: 72, deadManMinutes: 0, remoteRelay: true, requireSignedReleaseToken: false },
   system_protection: { beforePatching: true, beforeScripts: true, beforeSoftwareInstall: false, labelPrefix: 'Breeze' },
   security_agents: { version: 1, agents: [{ vendor: 'huntress', enabled: false, platforms: ['windows'] }] },

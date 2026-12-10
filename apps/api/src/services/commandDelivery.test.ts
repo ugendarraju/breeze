@@ -534,9 +534,17 @@ describe('storage-destination delivery refreshers', () => {
       'mssql_verify',
       'hyperv_backup',
       'hyperv_restore',
+      'vault_sync',
     ]) {
       expect(typeof deliveryRefreshers[type], type).toBe('function');
     }
+  });
+
+  // #11858: vault_sync persists a destination reference; only the plain
+  // destination refresher resolves it (no storage session, no integrity gate).
+  it('resolves a vault sync destination reference with the destination refresher', async () => {
+    const { materializeBackupStorageCredentials } = await import('./backupCommandCredentials');
+    expect(deliveryRefreshers.vault_sync).toBe(materializeBackupStorageCredentials);
   });
 
   it('routes the eight restore-shaped types through the storage-session refresher and writes through the write-session refresher', async () => {
@@ -595,6 +603,30 @@ describe('storage-destination delivery refreshers', () => {
         reportedBackupIntegrityProtocolVersion: 2,
         reportedBackupWriteProtocolVersion: 1,
       },
+    ]);
+  });
+
+  it.each([
+    { reported: 1, expected: { reportedBackupHypervCheckpointProtocolVersion: 1 } },
+    { reported: 0, expected: { reportedBackupHypervCheckpointProtocolVersion: 0 } },
+    // A null beat is carried through (it defers a checkpoint command) rather
+    // than dropped to "no report", which would fall back to the stored column.
+    { reported: null, expected: { reportedBackupHypervCheckpointProtocolVersion: null } },
+    { reported: undefined, expected: {} },
+  ])('hands the Hyper-V checkpoint capability $reported to the refresher (#13125 W05a)', async ({ reported, expected }) => {
+    const seen: unknown[] = [];
+    deliveryRefreshers.hyperv_backup = async (p, ctx) => {
+      seen.push(ctx);
+      return p;
+    };
+
+    await prepareClaimedCommandsForDelivery(
+      [{ id: 'cmd-h', type: 'hyperv_backup', deviceId: CLAIM_DEVICE, payload: {}, executedAt: claimedAt }],
+      { reportedBackupHypervCheckpointProtocolVersion: reported },
+    );
+
+    expect(seen).toEqual([
+      { commandId: 'cmd-h', deviceId: CLAIM_DEVICE, type: 'hyperv_backup', claimedAt, ...expected },
     ]);
   });
 

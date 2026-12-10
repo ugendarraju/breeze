@@ -1,3 +1,4 @@
+import AlertResolutionInfo from './AlertResolutionInfo';
 import { useState, useEffect, useCallback } from 'react';
 import { usePermissions } from '../../lib/permissions';
 import { useTranslation } from 'react-i18next';
@@ -69,6 +70,9 @@ type Alert = AlertSubjectFields & {
   resolvedAt?: string;
   resolvedBy?: string;
   resolvedByName?: string | null;
+  // Why/how it resolved (#13577): stored note + machine reason, e.g. 'source_retired'.
+  resolutionNote?: string | null;
+  resolutionReason?: string | null;
   context?: Record<string, unknown>;
   contextData?: Record<string, unknown>;
   anomalyContext?: MetricAnomalyAlertContext | null;
@@ -472,7 +476,7 @@ export default function AlertDetailPage({ alertId }: AlertDetailPageProps) {
       {/* Alert Message */}
       <div className="rounded-lg border bg-card p-6 shadow-xs">
         <h3 className="text-sm font-semibold text-muted-foreground mb-2">{t('alertDetailPage.message')}</h3>
-        <p className="text-sm">{alert.message}</p>
+        <p className="whitespace-pre-wrap [overflow-wrap:anywhere] text-sm">{alert.message}</p>
       </div>
 
       <RemediationSuggestionsPanel sourceType="alert" sourceId={alert.id} orgId={alert.orgId} />
@@ -641,6 +645,11 @@ export default function AlertDetailPage({ alertId }: AlertDetailPageProps) {
                       </span>
                     )}
                   </p>
+                  <AlertResolutionInfo
+                    resolvedBy={alert.resolvedBy}
+                    resolutionReason={alert.resolutionReason}
+                    resolutionNote={alert.resolutionNote}
+                  />
                 </div>
               </div>
             )}

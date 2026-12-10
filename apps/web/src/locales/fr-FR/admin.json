@@ -234,6 +234,7 @@
     "thirdPartyCatalog": {
       "title": "Catalogue de paquets tiers",
       "description": "Breeze des métadonnées sélectionnées pour des logiciels tiers détectés par winget sur des agents.",
+      "scopeNote": "Ce catalogue fournit uniquement un nom convivial, l'éditeur, la catégorie et la gravité par défaut d'un correctif tiers signalé par un appareil. Il ne détermine pas quelles applications sont mises à jour, et les applications absentes de cette liste apparaissent quand même dans Correctifs. Les mises à jour proviennent des sources de correctifs d'une politique de configuration, d'un anneau de mise à jour et de ce que winget, Chocolatey ou Homebrew signalent sur l'appareil. Les installations winget par utilisateur sont détectées, mais jamais mises à jour.",
       "totalEntries": "Total des participations :",
       "refresh": "Actualiser",
       "addPackage": "Ajouter un package",
@@ -622,7 +623,8 @@
       "tabs": {
         "label": "Sections du système",
         "connections": "Connexions",
-        "deprecations": "Dépréciations"
+        "deprecations": "Dépréciations",
+        "health": "Santé"
       },
       "connections": {
         "enabledMeaning": "Activé signifie configuré. Breeze ne contacte pas le service pour vérifier qu'il répond.",
@@ -720,6 +722,57 @@
           "load": "Impossible de charger l’état des tâches."
         },
         "retry": "Réessayer"
+      },
+      "health": {
+        "coverage": "Uniquement les travaux de fond partagés : nombres de files et heartbeats des tâches planifiées, lus depuis Redis. Cet onglet n’affiche pas de verdict global. La santé par processus et par hôte se trouve dans /health/ready et la superposition de supervision.",
+        "loading": "Chargement de l’état des travaux de fond…",
+        "refresh": "Actualiser",
+        "never": "jamais",
+        "errors": {
+          "load": "Impossible de charger l’état des travaux de fond."
+        },
+        "status": {
+          "operational": "Opérationnel",
+          "degraded": "Dégradé",
+          "unavailable": "Indisponible",
+          "unknown": "Inconnu",
+          "disabled": "Désactivé"
+        },
+        "detail": {
+          "redis_unavailable": "Redis est indisponible, la lecture est impossible.",
+          "read_failed": "La lecture a échoué.",
+          "timeout": "La lecture a dépassé le délai.",
+          "stale": "Le dernier heartbeat est plus ancien que prévu.",
+          "missing": "Aucun heartbeat n’a été enregistré.",
+          "no_threshold": "Nombres seulement. Aucun seuil de santé n’est encore défini pour cette file."
+        },
+        "queues": {
+          "title": "Files",
+          "description": "Travail en attente dans chaque file partagée. Les nombres ne constituent pas un verdict de santé.",
+          "items": {
+            "connection-health-reconcile": "Réconciliateur de santé des connexions",
+            "connection-health-digest": "Synthèse de santé des connexions",
+            "alerts": "Alertes",
+            "event-dispatch": "Distribution des événements"
+          },
+          "counts": {
+            "waiting": "En attente",
+            "prioritized": "Prioritaires",
+            "delayed": "Différés",
+            "active": "Actifs"
+          }
+        },
+        "jobs": {
+          "title": "Tâches planifiées",
+          "description": "Dernière exécution enregistrée de chaque tâche de santé des connexions.",
+          "items": {
+            "reconcile": "Réconciliateur de santé des connexions",
+            "digest": "Synthèse de santé des connexions"
+          },
+          "kind": "Vérification de connexion : {{kind}}",
+          "lastRun": "Dernière exécution : {{when}}",
+          "failureStreak": "Série d’échecs : {{count}}"
+        }
       }
     },
     "aiModels": {
@@ -915,7 +968,12 @@
       "script.delete": "Script supprimé",
       "automation.create": "Automatisation créée",
       "automation.update": "Automatisation mise à jour",
-      "automation.delete": "Automatisation supprimée"
+      "automation.delete": "Automatisation supprimée",
+      "ticket.assist_conversation.view": "Conversation avec l’assistant IA ouverte",
+      "unifi.controller.register": "Contrôleur UniFi enregistré",
+      "unifi.controller.remove": "Contrôleur UniFi supprimé",
+      "unifi.site.map": "Site UniFi associé",
+      "unifi.site.unmap": "Association du site UniFi retirée"
     },
     "resourceTypes": {
       "abuse_signal": "Signal d'abus",
@@ -931,6 +989,7 @@
       "ai_agent": "Agent AI",
       "ai_agent_impact": "Impact de l'agent AI",
       "ai_agent_impact_weights": "Pondérations d'impact de l'agent AI",
+      "ai_agent_run": "Exécution d'agent AI",
       "ai_agent_schedule": "Planification de l'agent AI",
       "ai_alert_verdict": "Verdict d'alerte AI",
       "ai_budget": "Budget AI",
@@ -1081,8 +1140,10 @@
       "pam_rule": "Règle PAM",
       "pam_signer_group": "Groupe de signataires PAM",
       "partner": "Partenaire",
+      "partner_deploy_key": "Clé de déploiement du partenaire",
       "partner_entitlement": "Droit du partenaire",
       "partner_export": "Export du partenaire",
+      "partner_feature_preview": "Fonctionnalité en aperçu du partenaire",
       "partner_login_branding": "Image de marque de connexion du partenaire",
       "partner_sender_identity": "Identité d'expéditeur du partenaire",
       "partner_sending_domain": "Domaine d'envoi du partenaire",
@@ -1100,6 +1161,8 @@
       "policy": "Politique",
       "portal_access_request": "Demande d'accès au portail",
       "portal_auth": "Connexion au portail",
+      "portal_directory_run": "Analyse d'annuaire du portail",
+      "portal_scim_token": "Jeton de provisionnement du portail",
       "portal_user": "Utilisateur du portail",
       "psa_connection": "Connexion PSA",
       "psa_ticket_mapping": "Association de ticket PSA",
@@ -1147,6 +1210,7 @@
       "sso_provider": "Fournisseur SSO",
       "sso_verified_domain": "Domaine vérifié SSO",
       "system": "Système",
+      "td_synnex_sftp_integration": "Intégration SFTP TD SYNNEX",
       "tenant_variable": "Variable de tenant",
       "ticket": "Ticket",
       "ticket_approval_request": "Demande d'approbation de ticket",
@@ -1193,6 +1257,7 @@
       "webhook": "Webhook",
       "wisp_concern": "Préoccupation Wisp",
       "wisp_grant": "Autorisation Wisp",
+      "wisp_operation_promotion": "Promotion Wisp",
       "wisp_thread": "Fil Wisp",
       "wisp_thread_attachment": "Pièce jointe de fil Wisp",
       "wisp_watch": "Surveillance Wisp",
@@ -1363,6 +1428,108 @@
         "action": "Action",
         "resource": "Ressource",
         "ip": "IP"
+      }
+    }
+  },
+  "previewFeatures": {
+    "title": "Fonctionnalités en aperçu",
+    "description": "Activez une fonctionnalité inachevée pour un partenaire. Les aperçus ne sont pas pris en charge.",
+    "serverCount_one": "Serveur : {{count}} aperçu activé pour tous",
+    "serverCount_other": "Serveur : {{count}} aperçus activés pour tous",
+    "partnerLabel": "Partenaire",
+    "searchPartners": "Rechercher des partenaires…",
+    "noPartner": {
+      "title": "Aucun partenaire sélectionné",
+      "description": "Choisissez un partenaire pour voir ses aperçus et les activer ou les désactiver."
+    },
+    "columns": {
+      "feature": "Fonctionnalité",
+      "everyone": "Tous",
+      "thisPartner": "Ce partenaire",
+      "switchedOn": "Activé"
+    },
+    "everyone": {
+      "on": "Activé (serveur)",
+      "off": "Désactivé"
+    },
+    "thisPartner": {
+      "onForAll": "Activé pour tous",
+      "notYet": "Pas encore",
+      "switchLabel": "{{feature}} pour ce partenaire"
+    },
+    "switchedOn": {
+      "line": "{{who}} · {{date}} · « {{reason}} »",
+      "none": "—",
+      "unknownUser": "Utilisateur inconnu"
+    },
+    "where": {
+      "title": "Où les aperçus sont activés",
+      "partnerCount_one": "{{count}} partenaire",
+      "partnerCount_other": "{{count}} partenaires",
+      "serverWide": "Activé pour tous (serveur)",
+      "serverOnly": "Pour l’instant, à l’échelle du serveur uniquement"
+    },
+    "dialog": {
+      "onTitle": "Activer {{feature}} pour {{partner}} ?",
+      "onConfirm": "Activer",
+      "unsupported": "Aperçu non pris en charge : il peut ne pas fonctionner et peut changer",
+      "offTitle": "Désactiver {{feature}} pour {{partner}} ?",
+      "offConfirm": "Désactiver",
+      "offMessage": "La fonctionnalité disparaît pour ce partenaire. Ses données sont conservées et les tâches déjà en cours se terminent.",
+      "reasonLabel": "Motif",
+      "reasonHint": "Au moins {{min}} caractères. Le motif est conservé dans le journal d’audit."
+    },
+    "notice": {
+      "on": "{{feature}} est activé pour {{partner}}",
+      "off": "{{feature}} est désactivé pour {{partner}}"
+    },
+    "errors": {
+      "load": "Impossible de charger les fonctionnalités en aperçu.",
+      "loadPartner": "Impossible de charger les aperçus de ce partenaire.",
+      "search": "Impossible de rechercher les partenaires.",
+      "partnerNotFound": "Ce partenaire est introuvable. Il a peut-être été supprimé.",
+      "save": "Impossible de modifier l’aperçu.",
+      "mfaRequired": "L’activation ou la désactivation d’une fonctionnalité en aperçu nécessite l’authentification multifacteur. Activez l’AMF dans les paramètres de sécurité de votre profil, puis réessayez.",
+      "notPreviewable": "Cette fonctionnalité ne peut pas encore être activée pour un seul partenaire.",
+      "unknownFeature": "Ce serveur ne connaît pas cette fonctionnalité."
+    },
+    "accessDenied": "Seuls les administrateurs de la plateforme peuvent activer ou désactiver les fonctionnalités en aperçu.",
+    "features": {
+      "c2c_backup": {
+        "name": "Sauvegarde cloud",
+        "description": "Sauvegarde de cloud à cloud des données Microsoft 365."
+      },
+      "device_compare": {
+        "name": "Comparaison d’appareils",
+        "description": "Comparez côte à côte le matériel et les logiciels des appareils sélectionnés."
+      },
+      "session_recording": {
+        "name": "Lien vers l’enregistrement de session",
+        "description": "Un lien vers l’enregistrement d’une session à distance dans l’historique des sessions."
+      },
+      "asset_circuits": {
+        "name": "Circuits des actifs",
+        "description": "Circuits WAN sur les appareils et les actifs réseau, avec fournisseur et sites desservis."
+      },
+      "backup_client_encryption": {
+        "name": "Chiffrement des sauvegardes",
+        "description": "L’onglet Chiffrement de la page des sauvegardes."
+      },
+      "backup_vm_restore_new": {
+        "name": "Restauration de VM",
+        "description": "Restaurer une sauvegarde sous forme de nouvelle machine virtuelle Hyper-V."
+      },
+      "backup_instant_boot": {
+        "name": "Démarrage instantané",
+        "description": "Démarrer une machine virtuelle directement à partir d’une sauvegarde."
+      },
+      "hp_warranty_collection": {
+        "name": "Collecte de la garantie HP",
+        "description": "Collecter les détails de garantie HP depuis l’appareil."
+      },
+      "remote_multi_monitor": {
+        "name": "Sélecteur d’écran (visionneuse)",
+        "description": "Choisir l’écran à afficher dans la visionneuse du bureau à distance."
       }
     }
   }

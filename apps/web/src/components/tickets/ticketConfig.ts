@@ -1,5 +1,5 @@
 // Sourced from the shared Zod enums so the UI can't drift from the validators.
-import type { TicketStatus, TicketPriority, TicketAttachmentMeta, TicketType } from '@breeze/shared';
+import type { TicketStatus, TicketPriority, TicketAttachmentMeta, TicketType, DeviceLinkSource, RequesterVerification, ContactCreatedVia } from '@breeze/shared';
 export type { TicketStatus, TicketPriority, TicketAttachmentMeta, TicketType };
 
 export interface TicketSummary {
@@ -21,6 +21,9 @@ export interface TicketSummary {
   deviceHostname: string | null;
   assignedTo: string | null;
   assigneeName: string | null;
+  /** Requester display name. The detail endpoint always carries it; the list
+   *  endpoint does not yet, so queue rows render it only when present. */
+  submitterName?: string | null;
   categoryId: string | null;
   dueDate: string | null;
   tags?: string[];
@@ -48,6 +51,23 @@ export interface TicketSummary {
   // tickets; optional so older payloads and fixtures read as not merged.
   mergedIntoTicketId?: string | null;
   mergedAt?: string | null;
+  // #8313: the migration window that imported the ticket; null when live.
+  migrationWindowId?: string | null;
+  // #13240 W05: set only for a ticket sent from Breeze Assist; absent on older APIs.
+  assist?: TicketAssistInfo | null;
+}
+
+/** The Breeze Assist request behind a ticket (#13240 W05). The account name,
+ *  the hostname and the contact hint are requester-supplied or device-attested
+ *  text: render them as text only. */
+export interface TicketAssistInfo {
+  entryPoint: 'form' | 'chat';
+  wantsPerson: boolean;
+  blocking: boolean;
+  ownerDisplayName: string | null;
+  deviceHostname: string | null;
+  contactHint: string | null;
+  hasConversation: boolean;
 }
 
 export interface TicketComment {
@@ -59,6 +79,8 @@ export interface TicketComment {
   /** Who wrote the row: 'user', 'ai_agent', 'service_principal', 'system', …
    *  'system' marks a note Breeze posted itself (#9960). Absent on older payloads. */
   originPrincipalKind?: string | null;
+  /** W07: name of the technician who approved a reviewed AI reply; null for every other comment. */
+  replyApprovedByName?: string | null;
   commentType: 'comment' | 'internal' | 'status_change' | 'assignment' | 'time_entry' | 'system';
   content: string;
   isPublic: boolean;
@@ -85,17 +107,39 @@ export interface TicketDetail extends TicketSummary {
   requesterContactId?: string | null;
   submitterName: string | null;
   submitterEmail: string | null;
+  // How the device and requester were chosen (absent on older APIs).
+  deviceLinkSource?: DeviceLinkSource | null;
+  deviceLinkConfirmedBy?: string | null;
+  deviceLinkConfirmedAt?: string | null;
+  deviceLinkConfirmedByName?: string | null;
+  requesterVerification?: RequesterVerification | null;
+  // null when the ticket has no requester contact.
+  requesterContactTrust?: { createdVia: ContactCreatedVia; confirmed: boolean } | null;
   pendingReason: string | null;
   resolutionNote: string | null;
   // Stamped by the API on resolve/close, cleared on reopen. The detail endpoint
   // returns the full ticket row, so this is always present (unlike the list).
   resolvedAt: string | null;
-  // Legacy display number; the UI prefers internalNumber (see ticketDisplayNumber).
+  // The 10-character code. Customers see internalNumber (#12865); this is their
+  // fallback and the display fallback when internalNumber is absent (see ticketDisplayNumber).
   ticketNumber?: string | null;
   // #8972: who merged this tombstone (null once that user is deleted).
   mergedByUserId?: string | null;
+  // #13240 W05: on the old ticket of a continued or merged Assist request, the
+  // live ticket where the conversation carries on (null when this is it).
+  continuedAs?: { ticketId: string; ticketNumber: string | null } | null;
   comments: TicketComment[];
   alertLinks: Array<{ id: string; alertId: string; linkType: string; alertTitle: string | null; alertSeverity: string | null; alertStatus: string | null }>;
+}
+
+/** Up to two initials for an owner avatar: "Todd Hebebrand" → "TH",
+ *  "todd@example.com" → "T". */
+export function nameInitials(name: string): string {
+  const words = name.replace(/@.*$/, '').split(/[\s._-]+/).filter(Boolean);
+  if (words.length === 0) return '?';
+  const first = words[0]!.charAt(0);
+  const last = words.length > 1 ? words[words.length - 1]!.charAt(0) : '';
+  return (first + last).toLocaleUpperCase();
 }
 
 /** The number a technician reads for a ticket: internal number, then the
@@ -110,6 +154,9 @@ export function ticketDisplayNumber(t: { id: string; internalNumber?: string | n
  *  global --muted-foreground is unchanged. */
 export const NEUTRAL_CHIP_TEXT = 'text-foreground/70 dark:text-muted-foreground';
 
+/** The box every queue-row chip shares (priority, status, merged, imported, …). */
+export const TICKET_ROW_CHIP_CLASS = 'inline-flex shrink-0 items-center whitespace-nowrap rounded-md border px-1.5 py-0.5 text-xs font-medium';
+
 // Chip text uses the *-ink tokens: the fill tokens measure 1.8–4.0:1 as
 // text-xs on their own tint (ticketChipContrast.test.tsx guards every chip).
 export const statusConfig: Record<TicketStatus, { label: string; color: string }> = {
@@ -121,10 +168,12 @@ export const statusConfig: Record<TicketStatus, { label: string; color: string }
   closed: { label: 'Closed', color: `bg-muted ${NEUTRAL_CHIP_TEXT} border-border` },
 };
 
+// Priority is not status, so it carries no status colour: red on the board
+// means a breach and amber means pending or at risk. Weight and fill rank it
+// instead: Urgent is a solid foreground pill, High an outline, Low faint.
 export const priorityConfig: Record<TicketPriority, { label: string; color: string; weight: number }> = {
-  urgent: { label: 'Urgent', color: 'text-red-700 dark:text-red-400 bg-red-500/10 border-red-500/30', weight: 0 },
-  // orange-700 is 4.2:1 on its tint under a selected row; 800 clears 5.9:1.
-  high: { label: 'High', color: 'text-orange-800 dark:text-orange-400 bg-orange-500/10 border-orange-500/30', weight: 1 },
+  urgent: { label: 'Urgent', color: 'bg-foreground text-background border-foreground font-semibold', weight: 0 },
+  high: { label: 'High', color: 'bg-background text-foreground border-foreground/50', weight: 1 },
   normal: { label: 'Normal', color: `${NEUTRAL_CHIP_TEXT} bg-muted border-border`, weight: 2 },
   low: { label: 'Low', color: `${NEUTRAL_CHIP_TEXT} bg-muted/50 border-border`, weight: 3 },
 };

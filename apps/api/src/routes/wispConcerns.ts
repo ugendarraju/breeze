@@ -60,6 +60,7 @@ import {
   dismissConcern,
   getConcernForCeiling,
   listConcernsForCeiling,
+  needsYouCountForCeiling,
   markAnswered,
   recordFeedback,
   resolveConcern,
@@ -74,6 +75,7 @@ import {
   type GrantCeiling,
 } from '../services/wisp/grantAuthority';
 import { MemoryServiceError, recordHumanBlock } from '../services/wisp/memoryService';
+import { forgetStandingStateFacts } from '../services/wisp/standingStateTurn';
 
 // ---------------------------------------------------------------------------
 // Shared with routes/wispWatches.ts: grant access, ceiling, error shapes
@@ -185,7 +187,9 @@ wispConcernsRoutes.get('/', zValidator('query', listConcernsQuerySchema), async 
   const access = await grantCeilingFor(c, grantId, 'reader', { allowPaused: true });
   if (!access.ok) return access.response;
   const concerns = await listConcernsForCeiling(access.ceiling, { status, orgId });
-  return c.json({ concerns });
+  // #12946: the rail shows this, not concerns.length (capped, unfolded, and filtered by status).
+  const needsYouCount = await needsYouCountForCeiling(access.ceiling, { orgId });
+  return c.json({ concerns, needsYouCount });
 });
 
 wispConcernsRoutes.get('/:id', zValidator('query', concernGrantQuerySchema), async (c) => {
@@ -232,6 +236,8 @@ async function mutateConcern(
     if (err instanceof ConcernNotFoundError) return c.json(WISP_NOT_FOUND, 404);
     throw err;
   }
+  // #11611: the grant's next chat turn reads this action, not facts cached before it.
+  forgetStandingStateFacts(access.grant.id);
 
   writeRouteAudit(c, {
     orgId: concern.orgId,

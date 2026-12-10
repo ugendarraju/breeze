@@ -250,6 +250,20 @@ describe('heartbeatSchema — Layer A tolerance', () => {
     if (malformed.success) expect(malformed.data.rollbackComponentVersions).toBeUndefined();
   });
 
+  it('keeps an inventory that names only the components installed on the device', () => {
+    // The agent leaves out a component that is not installed (no Assist, no
+    // user helper on macOS/Linux). Such an inventory is complete, not malformed.
+    for (const inventory of [
+      { agent: '2.0.0' },
+      { agent: '2.0.0', watchdog: '2.0.0', backup: '2.0.0' },
+      { agent: '2.0.0', helper: '2.0.0', 'user-helper': '2.0.0' },
+    ]) {
+      const parsed = heartbeatSchema.safeParse({ ...minimal, rollbackComponentVersions: inventory });
+      expect(parsed.success).toBe(true);
+      if (parsed.success) expect(parsed.data.rollbackComponentVersions).toEqual(inventory);
+    }
+  });
+
   it('parses a full battery snapshot (#2142)', () => {
     const result = heartbeatSchema.safeParse({
       ...minimal,
@@ -520,6 +534,22 @@ describe('heartbeatSchema — Layer A tolerance', () => {
     };
     const result = heartbeatSchema.safeParse(payload);
     expect(result.success).toBe(false);
+  });
+});
+
+// Learned networks (#12369, contract C1): the report is parsed by the learner, report-locally, so the heartbeat
+// schema hands it over untouched and a malformed one never rejects the beat.
+describe('heartbeatSchema — networkAttachmentsV1', () => {
+  const minimal = { status: 'ok' as const, agentVersion: '0.65.15' };
+
+  it('passes networkAttachmentsV1 through untouched, even when malformed', () => {
+    for (const v of [{ epoch: 'x' }, 'junk', 7, null, { epoch: '9f2c1e7ab4d04c11', attachments: [], extra: true }]) {
+      expect(heartbeatSchema.parse({ ...minimal, networkAttachmentsV1: v }).networkAttachmentsV1).toEqual(v);
+    }
+  });
+
+  it('leaves the key absent when the beat carries none', () => {
+    expect('networkAttachmentsV1' in heartbeatSchema.parse(minimal)).toBe(false);
   });
 });
 
@@ -1163,6 +1193,69 @@ describe('heartbeatSchema — watchdogInstall tolerance (#8620)', () => {
   });
 });
 
+// Control-plane block episodes (#8868). Same contract as watchdogInstall: the
+// wire field is z.unknown().optional(), so old agents omit it and a malformed
+// object never rejects the beat. Strict parsing lives in parseControlPlaneBlock.
+describe('heartbeatSchema — controlPlaneBlock tolerance (#8868)', () => {
+  const minimal = { status: 'ok' as const, agentVersion: '0.65.15' };
+  const valid = {
+    kind: 'web_filter',
+    host: 'cp.example',
+    firstSeenAt: '2026-10-18T09:00:00Z',
+    lastSeenAt: '2026-10-18T09:03:00Z',
+    httpStatus: 302,
+    locationHost: 'warn.filter-a.example',
+  };
+
+  it('an old agent that omits the field parses, and the key stays undefined', () => {
+    const r = heartbeatSchema.safeParse(minimal);
+    expect(r.success).toBe(true);
+    if (r.success) expect((r.data as Record<string, unknown>).controlPlaneBlock).toBeUndefined();
+  });
+
+  it('carries a well-formed controlPlaneBlock object through untouched', () => {
+    const r = heartbeatSchema.safeParse({ ...minimal, echActive: true, controlPlaneBlock: valid });
+    expect(r.success).toBe(true);
+    if (r.success) expect((r.data as Record<string, unknown>).controlPlaneBlock).toEqual(valid);
+  });
+
+  it.each([
+    ['a string', 'garbage'],
+    ['a number', 42],
+    ['null', null],
+    ['unknown kind', { ...valid, kind: 'isp_filter' }],
+    ['markup in locationHost', { ...valid, locationHost: '<script>' }],
+    ['a 5KB host', { ...valid, host: 'a'.repeat(5000) }],
+  ])('never rejects the heartbeat for %s', (_label, bad) => {
+    expect(heartbeatSchema.safeParse({ ...minimal, controlPlaneBlock: bad }).success).toBe(true);
+  });
+});
+
+describe('heartbeatSchema — Hyper-V checkpoint capability (#13125 W05a)', () => {
+  const base = { status: 'ok' as const, agentVersion: '0.65.15' };
+
+  it('keeps a number and an explicit null; a malformed value reads as absent', () => {
+    for (const v of [1, 0, null]) {
+      const r = heartbeatSchema.safeParse({ ...base, backupHypervCheckpointProtocolVersion: v });
+      expect(r.success).toBe(true);
+      if (r.success) expect(r.data.backupHypervCheckpointProtocolVersion).toBe(v);
+    }
+    for (const bad of ['1', 1.5, true, {}]) {
+      const r = heartbeatSchema.safeParse({ ...base, backupHypervCheckpointProtocolVersion: bad });
+      expect(r.success).toBe(true);
+      if (r.success) expect(r.data.backupHypervCheckpointProtocolVersion).toBeUndefined();
+    }
+  });
+
+  // What a server without this wave does with the new field: the plain
+  // z.object drops a key it does not know, and the beat still parses.
+  it('the heartbeat schema strips a key it does not know', () => {
+    const r = heartbeatSchema.parse({ ...base, backupWriteProtocolVersion: 2, backupFutureProtocolVersion: 1 });
+    expect(Object.hasOwn(r, 'backupFutureProtocolVersion')).toBe(false);
+    expect(r.backupWriteProtocolVersion).toBe(2);
+  });
+});
+
 describe('heartbeatSchema — ECH keys (#8869)', () => {
   const base = { status: 'ok' as const, agentVersion: '0.65.15' };
 
@@ -1204,5 +1297,64 @@ describe('heartbeatSchema — ECH keys (#8869)', () => {
       expect(r.data.echActive).toBeUndefined();
       expect(r.data.filterSignatureSeenAt).toBeUndefined();
     }
+  });
+});
+
+// Free-text fields stored per beat (device_metrics.interface_stats, the
+// watchdog restart log row) carry a length bound like every other string.
+describe('heartbeatSchema — stored string bounds', () => {
+  const minimal = { status: 'ok' as const, agentVersion: '0.65.15' };
+  const iface = (name: string) => ({
+    name,
+    inBytesPerSec: 1,
+    outBytesPerSec: 1,
+    inBytes: 1,
+    outBytes: 1,
+    inPackets: 1,
+    outPackets: 1,
+    inErrors: 0,
+    outErrors: 0,
+  });
+  const withIfaces = (names: string[]) => ({
+    ...minimal,
+    metrics: {
+      cpuPercent: 1,
+      ramPercent: 1,
+      ramUsedMb: 1,
+      diskPercent: 1,
+      diskUsedGb: 1,
+      interfaceStats: names.map(iface),
+    },
+  });
+
+  it('keeps interface stats with ordinary names', () => {
+    const r = heartbeatSchema.safeParse(
+      withIfaces(['Ethernet', 'Intel(R) Ethernet Connection (7) I219-V #2', 'x'.repeat(256)]),
+    );
+    expect(r.success).toBe(true);
+    if (r.success) expect(r.data.metrics?.interfaceStats).toHaveLength(3);
+  });
+
+  it('drops interface stats carrying a 10,000-character name and keeps the beat', () => {
+    const r = heartbeatSchema.safeParse(withIfaces(['Ethernet', 'x'.repeat(10_000)]));
+    expect(r.success).toBe(true);
+    if (r.success) {
+      expect(r.data.metrics).toBeDefined();
+      expect(r.data.metrics?.interfaceStats).toBeUndefined();
+    }
+  });
+
+  it('keeps every watchdog state the watchdog sends', () => {
+    for (const state of ['CONNECTING', 'MONITORING', 'RECOVERING', 'STANDBY', 'FAILOVER']) {
+      const r = heartbeatSchema.safeParse({ ...minimal, role: 'watchdog', watchdogState: state });
+      expect(r.success).toBe(true);
+      if (r.success) expect(r.data.watchdogState).toBe(state);
+    }
+  });
+
+  it('drops a 10,000-character watchdog state and keeps the beat', () => {
+    const r = heartbeatSchema.safeParse({ ...minimal, role: 'watchdog', watchdogState: 'F'.repeat(10_000) });
+    expect(r.success).toBe(true);
+    if (r.success) expect(r.data.watchdogState).toBeUndefined();
   });
 });

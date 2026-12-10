@@ -33,6 +33,7 @@ import { deviceGroupMemberships, deviceGroups, devices, organizations } from '..
 import {
   auditRefusedExecutionGroups,
   resolveExecutionSafeGroupIds,
+  type ExecutionTargetScan,
   type RefusedExecutionGroup,
 } from './executionTargetGating';
 import { matchesRoleOsFilter, type RoleOsFilterable } from './featureConfigResolver';
@@ -86,8 +87,16 @@ export interface AssignmentExpansionOptions {
    *    surface a warning.
    */
   refusedGroups: 'resolve' | 'exclude';
-  /** Audit action recorded for a refused group. */
-  auditAction: string;
+  /**
+   * Audit action recorded for a refused group. `null` records nothing: a read
+   * that only counts devices (policy reach, #12465) must never write audit
+   * rows. With 'exclude' the refusal is still returned in `refusedGroups`;
+   * with 'resolve' and no audit nothing uses the verdict, so the group is not
+   * judged at all and `refusedGroups` is empty.
+   */
+  auditAction: string | null;
+  /** Shared by every expansion of one scan, so each group's member check runs once. */
+  scan?: ExecutionTargetScan;
 }
 
 export interface ExpandedAssignment {
@@ -109,7 +118,11 @@ const candidateColumns = {
  * `devices.org_id` (#3954). Exported so a unit test can pin the compiled SQL;
  * a Drizzle mock that ignores `.where()` cannot catch that regression.
  */
-export function buildPartnerLevelCondition(partnerTargetId: string, policyOrgId: string | null): SQL {
+export function buildPartnerLevelCondition(
+  partnerTargetId: string,
+  policyOrgId: string | null,
+  policyPartnerId: string | null = null,
+): SQL {
   const conditions: SQL[] = [
     eq(organizations.partnerId, partnerTargetId),
     eq(devices.isEphemeral, false),
@@ -119,6 +132,11 @@ export function buildPartnerLevelCondition(partnerTargetId: string, policyOrgId:
   // Legacy backstop: an org-owned policy carrying a partner-level assignment
   // clamps to its own org.
   if (policyOrgId) conditions.push(eq(devices.orgId, policyOrgId));
+  // A partner-owned policy reaches only its own partner's devices, whatever
+  // partner id the stored assignment names. Both write paths derive the target
+  // from the policy, so this only matters for a row written some other way;
+  // the subset levels carry the same clamp (subsetClampConditions).
+  else if (policyPartnerId) conditions.push(eq(organizations.partnerId, policyPartnerId));
   return and(...conditions)!;
 }
 
@@ -155,7 +173,7 @@ async function selectCandidates(
       .select(candidateColumns)
       .from(devices)
       .innerJoin(organizations, eq(devices.orgId, organizations.id))
-      .where(buildPartnerLevelCondition(targetId, scope.policyOrgId));
+      .where(buildPartnerLevelCondition(targetId, scope.policyOrgId, scope.policyPartnerId ?? null));
     return { rows, refusedGroups: [] };
   }
 
@@ -173,9 +191,14 @@ async function selectCandidates(
     }
 
     case 'device_group': {
-      const { refusedGroups } = await resolveExecutionSafeGroupIds([targetId]);
+      // Judged on its rules and the groups they reference (one read, plus one
+      // per level of references), unless nothing would use the verdict.
+      const judge = options.refusedGroups === 'exclude' || options.auditAction !== null;
+      const { refusedGroups } = judge ? await resolveExecutionSafeGroupIds([targetId], { members: { scope: 'group', scan: options.scan } }) : { refusedGroups: [] };
       if (refusedGroups.length > 0) {
-        auditRefusedExecutionGroups(scope.policyOrgId, options.auditAction, refusedGroups);
+        if (options.auditAction !== null) {
+          auditRefusedExecutionGroups(scope.policyOrgId, options.auditAction, refusedGroups, { partnerId: scope.policyPartnerId });
+        }
         if (options.refusedGroups === 'exclude') return { rows: [], refusedGroups };
       }
       // #3182: membership and device must share an org. An org-owned group

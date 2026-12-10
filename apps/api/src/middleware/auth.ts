@@ -7,7 +7,9 @@ import { normalizeSiteAllowlist } from '../services/siteAllowlist';
 import { isTokenIssuedBeforePasswordChange, isUserTokenRevoked } from '../services/tokenRevocation';
 import { runPreContextChecks } from './preContextChecks';
 import { chargeUserRateBudget } from './rateLimitBudget';
-import { db, runOutsideDbContext, withDbAccessContext, withSystemDbAccessContext, type DbAccessContext, type DbAccessScope } from '../db';
+import { db, runOutsideDbContext, withDbAccessContext, withRequestDbAccessContext, withSystemDbAccessContext, type DbAccessContext, type DbAccessScope } from '../db';
+import { runWithRequestStatementBudget } from '../db/requestStatementBudget';
+import { getDbRequestStatementTimeoutMs } from '../db/requestStatementTimeout';
 import { users, partnerUsers, organizations } from '../db/schema';
 import { UNASSIGNED_POOL_ORG_TYPE } from '../services/unassignedPool/orgType';
 import { orderAccessibleOrgIds } from './accessibleOrgOrder';
@@ -66,7 +68,12 @@ export type PrincipalKind =
   // id: consumers that resolve `apiKeyId` against api_keys must check
   // isPartnerServicePrincipal() first. `auth.user` is the principal's owner,
   // borrowed for per-tool RBAC only; it never reaches breeze.user_id.
-  | { kind: 'api_key'; apiKeyId?: string; partnerServicePrincipalId?: string }
+  // `servicePrincipalId` is set only for an org service-principal key
+  // (api_keys.principal_type = 'service') on the MCP endpoint. `auth.user` is
+  // then the user recorded as the key's creator (whoever adopted or last
+  // rotated it), whose role the per-tool check reads; that check also requires
+  // the user to still be an active member (aiGuardrails).
+  | { kind: 'api_key'; apiKeyId?: string; partnerServicePrincipalId?: string; servicePrincipalId?: string }
   | { kind: 'oauth_grant'; grantId?: string }
   | { kind: 'agent'; deviceId?: string }
   | { kind: 'helper'; deviceId?: string }
@@ -925,11 +932,13 @@ export async function authMiddleware(c: Context, next: Next): Promise<void | Res
   // Response as a value (it does not throw). Dropping it leaves the Hono
   // context unfinalized — every gated request then 500s with "Context is
   // not finalized" instead of the intended 403/503.
-  // Organization-session JWTs deliberately keep partnerId=null so they cannot
-  // acquire partner-axis RLS authority. IP policy is a different boundary:
-  // every organization belongs to a partner, and the live users.partner_id is
-  // constrained to that same owner by the users (org_id, partner_id) FK. Bind
-  // the guard to that current owner without widening the request DB context.
+  // Organization-session JWTs carry their org's owning partner (pinned at
+  // issuance, #12246), but it only sets `currentPartnerId` — read visibility of
+  // partner-wide rows. `accessiblePartnerIds` stays empty for organization
+  // scope (computeAccessiblePartnerIds), so an org session never acquires
+  // partner-axis RLS authority. IP policy is a different boundary: bind the
+  // guard to the live users.partner_id, which the users (org_id, partner_id)
+  // FK constrains to that same owner.
   // #1448 — a small set of routes (the Stripe pay routes) opt OUT of the auto
   // request-transaction so a slow outbound HTTP call isn't made inside a held
   // transaction (pinning a pooled connection idle-in-transaction, the #1105
@@ -947,25 +956,30 @@ export async function authMiddleware(c: Context, next: Next): Promise<void | Res
       c.res = preContextDenied;
       return;
     }
-    if (isSelfManagedDbContextRoute(c.req.method, c.req.path)) {
-      return next();
-    }
-    // Built via buildDbAccessContext (the single source of truth) so the
-    // request context can never drift from the one bulk handlers re-enter
-    // per item. `currentPartnerId` (own-partner read visibility) and
-    // `accessiblePartnerIds` (partner-axis access grant) are both derived
-    // there from scope+partnerId.
-    return withDbAccessContext(
-      buildDbAccessContext({
-        scope: payload.scope,
-        orgId: payload.orgId,
-        accessibleOrgIds,
-        partnerId: payload.partnerId,
-        userId: user.id,
-        reportHistoryOrgIds: reportHistory?.orgIds,
-      }),
-      next
-    );
+    // The default per-statement limit applies on both branches: the
+    // request-long transaction below, and every context a self-managed
+    // handler opens for itself (requestStatementBudget.ts).
+    return runWithRequestStatementBudget(getDbRequestStatementTimeoutMs(), () => {
+      if (isSelfManagedDbContextRoute(c.req.method, c.req.path)) {
+        return next();
+      }
+      // Built via buildDbAccessContext (the single source of truth) so the
+      // request context can never drift from the one bulk handlers re-enter
+      // per item. `currentPartnerId` (own-partner read visibility) and
+      // `accessiblePartnerIds` (partner-axis access grant) are both derived
+      // there from scope+partnerId.
+      return withRequestDbAccessContext(
+        buildDbAccessContext({
+          scope: payload.scope,
+          orgId: payload.orgId,
+          accessibleOrgIds,
+          partnerId: payload.partnerId,
+          userId: user.id,
+          reportHistoryOrgIds: reportHistory?.orgIds,
+        }),
+        next
+      );
+    });
   };
 
   // The allowlist read uses its own short system transaction. Run it before
@@ -1037,8 +1051,42 @@ export function requireOrg(c: Context, next: Next) {
   return next();
 }
 
+/**
+ * A readable, machine-coded refusal a gate can opt into instead of the bare
+ * "Permission denied". Used where a denial reaches a user who needs to know
+ * WHICH grant they are missing (e.g. remote desktop, #11621). The status stays
+ * 403 and the response shape stays `{ error, message }` plus `code`.
+ */
+export interface PermissionDenial {
+  message: string;
+  code: string;
+}
+
+/** 403 carrying a {@link PermissionDenial}; the body includes `code` on every error path. */
+export class PermissionDeniedError extends HTTPException {
+  readonly code: string;
+
+  constructor(denial: PermissionDenial) {
+    super(403, { message: denial.message });
+    this.code = denial.code;
+    this.name = 'PermissionDeniedError';
+  }
+
+  // A fresh Response every call: a body may only be read once.
+  override getResponse(): Response {
+    return Response.json(
+      { error: this.message, message: this.message, code: this.code },
+      { status: 403 },
+    );
+  }
+}
+
 // Permission-based middleware
-export function requirePermission(resource: string, action: string) {
+export function requirePermission(
+  resource: string,
+  action: string,
+  options?: { denial?: PermissionDenial },
+) {
   return markPermissionGate(async (c: Context, next: Next) => {
     const auth = c.get('auth');
 
@@ -1063,11 +1111,14 @@ export function requirePermission(resource: string, action: string) {
       scope: auth.scope
     });
 
+    // No resolvable role is a membership/context problem, not a missing
+    // grant, so it never takes the opted-in denial ("add X to your role").
     if (!userPerms) {
       throw new HTTPException(403, { message: 'No permissions found' });
     }
 
     if (!hasPermission(userPerms, resource, action)) {
+      if (options?.denial) throw new PermissionDeniedError(options.denial);
       throw new HTTPException(403, { message: 'Permission denied' });
     }
 

@@ -48,6 +48,7 @@ import {
 import {
   setAnomalyMetricsRecorder,
   type AuthenticatorL4Outcome,
+  AUTH_RATE_LIMITED_ROUTES,
 } from '../services/anomalyMetrics';
 import { authenticatorPlatformBoundBasisEnum } from '../db/schema/authenticatorDevices';
 import { setAuthTransitionMetricsRecorder } from '../services/authTransitionMetrics';
@@ -259,6 +260,26 @@ const agentFilterSignatureReportsTotal = new Counter({
   registers: [register]
 });
 
+const agentControlPlaneBlockReportsTotal = new Counter({
+  name: 'breeze_agent_control_plane_block_reports_total',
+  help: 'Heartbeats carrying a controlPlaneBlock episode (#8868), by parse result. A rising result="invalid" means the server is discarding agent reports (contract drift between agent and API)',
+  labelNames: ['result'] as const,
+  registers: [register]
+});
+
+const NETWORK_ATTACHMENT_REPORT_OUTCOMES = [
+  'confirm', 'apply', 'apply_failed', 'disabled', 'ephemeral', 'invalid_report', 'stale_sequence',
+  'capture_time_out_of_bounds',
+] as const;
+export type NetworkAttachmentReportOutcome = (typeof NETWORK_ATTACHMENT_REPORT_OUTCOMES)[number];
+
+const networkAttachmentReportsTotal = new Counter({
+  name: 'breeze_network_attachment_reports_total',
+  help: 'REST heartbeats carrying networkAttachmentsV1 (learned networks #12369), by ingest outcome. A beat without the field is not counted. A rising apply_failed means learning is failing; capture_time_out_of_bounds points at device clocks',
+  labelNames: ['outcome'] as const,
+  registers: [register]
+});
+
 // #4340 — routine agent-telemetry submits used to be chained into audit_logs
 // (~97% of its volume). They are audited now only on failure or on a real
 // change; this counter is where the routine volume stays observable.
@@ -269,6 +290,16 @@ const agentIngestSubmissionsTotal = new Counter({
   name: 'breeze_agent_ingest_submissions_total',
   help: 'Agent telemetry submissions by kind and outcome',
   labelNames: ['kind', 'outcome'] as const,
+  registers: [register]
+});
+
+// #11735 — Windows Security audit records dropped at event-log ingest as known
+// noise (routes/agents/eventLogNoiseFilter.ts). `event_id` is bounded by that
+// list, so its cardinality is fixed.
+const agentEventLogNoiseDroppedTotal = new Counter({
+  name: 'breeze_agent_eventlog_noise_dropped_total',
+  help: 'Windows Security event-log records dropped at ingest as known noise, by Windows event id (a re-sent batch is counted again)',
+  labelNames: ['event_id'] as const,
   registers: [register]
 });
 
@@ -364,8 +395,16 @@ const backupAttestationsTotal = new Counter({
 
 const backupSnapshotFileIndexTotal = new Counter({
   name: 'breeze_backup_snapshot_file_index_total',
-  help: 'Snapshot file index events: inline_dropped (a result arrived without its file list because it did not fit), hydration (a run building the index from the manifest ended) and statistics (a large publish refreshed the table\'s planner statistics), by outcome (dropped, complete, skipped, a failure code, or analyzed/busy/error)',
+  help: 'Snapshot file index events: inline_dropped (a result arrived without its file list because it did not fit), hydration (a run building the index from the manifest ended) statistics (a large publish refreshed the table\'s planner statistics) and publish (a hydration published its index, counting the rows it wrote), by outcome (dropped, complete, skipped, a failure code, analyzed/busy/error, or for publish the format: rows, delta, checkpoint)',
   labelNames: ['event', 'outcome'] as const,
+  registers: [register]
+});
+
+// 0.05 is the checkpoint rebase threshold: past it the publisher writes a new checkpoint.
+const backupSnapshotIndexDeltaRatio = new Histogram({
+  name: 'breeze_backup_snapshot_index_delta_ratio',
+  help: 'Per delta publish of the snapshot file index, (adds + tombstones) / checkpoint entries: how far a snapshot drifted from the checkpoint it diffs against',
+  buckets: [0.001, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1],
   registers: [register]
 });
 
@@ -481,6 +520,16 @@ const failedLoginsTotal = new Counter({
   registers: [register]
 });
 
+// Sign-up and verify-email requests refused by their per-client limiter.
+// Kept apart from breeze_failed_logins_total: they are not login attempts and
+// must not page the failed-login alert.
+const authRateLimitedTotal = new Counter({
+  name: 'breeze_auth_rate_limited_total',
+  help: 'Sign-up and verify-email requests refused by the per-client limiter, by route',
+  labelNames: ['route'] as const,
+  registers: [register]
+});
+
 // #1374: the label sets are derived from the Drizzle enum (single source of
 // truth) rather than re-listed, so a new basis can never ship without its
 // zero-init series.
@@ -589,6 +638,15 @@ const supportCodeMissBudgetTripsTotal = new Counter({
   help: 'Times the deployment-wide Quick Support miss backstop was exhausted in a rolling window (broadly distributed attack; 429s all callers)',
   registers: [register]
 });
+// Refused lookups on the public caller-verification link card, by cause: the
+// source's request limit, the source's miss budget or the per-link limit. A
+// closed three-value label.
+const callerVerificationLinkRefusalsTotal = new Counter({
+  name: 'breeze_caller_verification_link_refusals_total',
+  help: 'Caller-verification link lookups answered 429, by reason (source_limit, source_budget, link_limit)',
+  labelNames: ['reason'] as const,
+  registers: [register]
+});
 
 // ── Runtime-extension request + job signals ──────────────────────────────────
 // Labels are restricted to the manifest-bounded closed sets `extension`,
@@ -658,6 +716,9 @@ function initializeMetricDefaults(): void {
   agentHeartbeatEchTotal.labels('true').inc(0);
   agentHeartbeatEchTotal.labels('false').inc(0);
   agentFilterSignatureReportsTotal.inc(0);
+  agentControlPlaneBlockReportsTotal.labels('valid').inc(0);
+  agentControlPlaneBlockReportsTotal.labels('invalid').inc(0);
+  for (const outcome of NETWORK_ATTACHMENT_REPORT_OUTCOMES) networkAttachmentReportsTotal.labels(outcome).inc(0);
   scriptsExecutedTotal.inc(0);
   backupDispatchFailuresTotal.labels('manual_backup', 'device_offline').inc(0);
   backupVerificationSkipsTotal.labels('integrity', 'device_offline').inc(0);
@@ -672,6 +733,9 @@ function initializeMetricDefaults(): void {
   s1ActionDispatchTotal.labels('isolate', 'accepted').inc(0);
   s1ActionPollTransitionsTotal.labels('queued').inc(0);
   failedLoginsTotal.labels('invalid_password', 'redacted').inc(0);
+  for (const route of AUTH_RATE_LIMITED_ROUTES) {
+    authRateLimitedTotal.labels(route).inc(0);
+  }
   // #1374: zero-init EVERY basis x outcome series. An absent series is
   // indistinguishable from a scrape gap in Prometheus, and "no denials since
   // the flag flipped" is exactly the assertion this metric exists to support —
@@ -690,6 +754,9 @@ function initializeMetricDefaults(): void {
   supportCodeLookupMissesTotal.inc(0);
   supportCodeSourceBudgetTripsTotal.inc(0);
   supportCodeMissBudgetTripsTotal.inc(0);
+  callerVerificationLinkRefusalsTotal.labels('source_limit').inc(0);
+  callerVerificationLinkRefusalsTotal.labels('source_budget').inc(0);
+  callerVerificationLinkRefusalsTotal.labels('link_limit').inc(0);
   extensionRequestsTotal.labels('unknown', 'unknown').inc(0);
   extensionRequestErrorsTotal.labels('unknown', 'unknown').inc(0);
   extensionJobsTotal.labels('unknown', 'unknown').inc(0);
@@ -711,6 +778,7 @@ const httpRequestState = new Map<string, CounterValue>();
 const agentHeartbeatState = new Map<string, CounterValue>();
 const agentHeartbeatEchState = new Map<string, CounterValue>();
 let agentFilterSignatureReports = 0;
+const agentControlPlaneBlockReports = { valid: 0, invalid: 0 };
 const softwarePolicyEvaluationState = new Map<string, CounterValue>();
 const softwareRemediationDecisionState = new Map<string, CounterValue>();
 const sensitiveDataFindingState = new Map<string, CounterValue>();
@@ -873,8 +941,23 @@ export function recordAgentFilterSignatureReport(): void {
   agentFilterSignatureReports += 1;
 }
 
+/** #8868 — one heartbeat that carried a `controlPlaneBlock` object, by parse result. */
+export function recordAgentControlPlaneBlockReport(result: 'valid' | 'invalid'): void {
+  agentControlPlaneBlockReportsTotal.labels(result).inc();
+  agentControlPlaneBlockReports[result] += 1;
+}
+
+/** Learned networks (#12369): one REST heartbeat that carried `networkAttachmentsV1`, by ingest outcome. */
+export function recordNetworkAttachmentReport(outcome: NetworkAttachmentReportOutcome): void {
+  networkAttachmentReportsTotal.labels(outcome).inc();
+}
+
 export function recordAgentIngestSubmission(kind: AgentIngestKind, outcome: AgentIngestOutcome): void {
   agentIngestSubmissionsTotal.labels(kind, outcome).inc();
+}
+
+export function recordEventLogNoiseDropped(eventId: number, count: number): void {
+  agentEventLogNoiseDroppedTotal.labels(String(eventId)).inc(count);
 }
 
 export function updateBusinessMetrics(metrics: {
@@ -1020,6 +1103,11 @@ function recordSnapshotFileIndexMetric(event: string, outcome: string, count = 1
   backupSnapshotFileIndexTotal
     .labels(normalizeMetricLabel(event, 'unknown'), normalizeMetricLabel(outcome, 'unknown'))
     .inc(safeCount);
+}
+
+function recordSnapshotIndexDeltaRatioMetric(ratio: number): void {
+  if (!Number.isFinite(ratio) || ratio < 0) return;
+  backupSnapshotIndexDeltaRatio.observe(ratio);
 }
 
 function recordRestoreIntegrityMetric(commandType: string, status: string, reason: string, count = 1): void {
@@ -1253,6 +1341,7 @@ function bindMetricsRecorders(): void {
     onSnapshotPublishRefused: recordSnapshotPublishRefusedMetric,
     onRestoreIntegrity: recordRestoreIntegrityMetric,
     onSnapshotFileIndex: recordSnapshotFileIndexMetric,
+    onSnapshotIndexDeltaRatio: recordSnapshotIndexDeltaRatioMetric,
   });
 
   setAnomalyMetricsRecorder({
@@ -1260,6 +1349,7 @@ function bindMetricsRecorders(): void {
     onAgentEnrollment: recordAgentEnrollmentMetric,
     onCommandDispatch: recordCommandDispatchMetric,
     onAuthenticatorL4Basis: recordAuthenticatorL4BasisMetric,
+    onAuthRateLimited: (route) => authRateLimitedTotal.labels(route).inc(),
   });
 
   setAuthTransitionMetricsRecorder({
@@ -1282,6 +1372,7 @@ function bindMetricsRecorders(): void {
     onMiss: () => supportCodeLookupMissesTotal.inc(),
     onSourceBudgetTrip: () => supportCodeSourceBudgetTripsTotal.inc(),
     onGlobalBudgetTrip: () => supportCodeMissBudgetTripsTotal.inc(),
+    onCallerVerificationRefusal: (reason) => callerVerificationLinkRefusalsTotal.labels(reason).inc(),
   });
 
   setExtensionMetricsRecorder({
@@ -1306,6 +1397,8 @@ export function resetMetricsForTesting(): void {
   agentHeartbeatState.clear();
   agentHeartbeatEchState.clear();
   agentFilterSignatureReports = 0;
+  agentControlPlaneBlockReports.valid = 0;
+  agentControlPlaneBlockReports.invalid = 0;
   softwarePolicyEvaluationState.clear();
   softwareRemediationDecisionState.clear();
   sensitiveDataFindingState.clear();
@@ -1840,6 +1933,7 @@ metricsRoutes.get('/json', authMiddleware, requireScope('system'), async (c) => 
     agent_heartbeats: Array.from(agentHeartbeatState.values()),
     agent_heartbeat_ech: Array.from(agentHeartbeatEchState.values()),
     agent_filter_signature_reports_total: agentFilterSignatureReports,
+    agent_control_plane_block_reports: { ...agentControlPlaneBlockReports },
     process: {
       uptime_seconds: process.uptime(),
       node_version: process.version

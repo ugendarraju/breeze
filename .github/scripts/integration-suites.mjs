@@ -105,9 +105,12 @@ const MANIFEST = /(?:^|\/)(?:package\.json|\.npmrc|\.nvmrc|\.node-version)$/;
 const UNREACHABLE = /^(?:docs\/|apps\/docs\/|agent\/|apps\/(?:web|portal|viewer|helper|mobile|excel-addin|word-addin|powerpoint-addin|outlook-addin|m365-graph-read-executor|m365-graph-actions-executor|m365-communications-executor)\/|Cargo\.|rust-toolchain)|\.mdx?$/;
 const API_UNIT_TEST = /^apps\/api\/.*\.test\.[cm]?[jt]sx?$/;
 const INTEGRATION_TEST = /\.integration\.test\.ts$|^apps\/api\/src\/__tests__\/integration\//;
+// Inside an otherwise unreachable app, read by the integration suite (#12956 W02:
+// the Wisp trust tests compare live route bodies with the committed web fixtures).
+const INTEGRATION_READ = /^apps\/web\/src\/lib\/__fixtures__\/wispTrust\//;
 
 export function neutralPath(path) {
-  if (MANIFEST.test(path)) return false;
+  if (MANIFEST.test(path) || INTEGRATION_READ.test(path)) return false;
   if (UNREACHABLE.test(path)) return true;
   return API_UNIT_TEST.test(path) && !INTEGRATION_TEST.test(path);
 }
@@ -231,7 +234,7 @@ function resolveImport(repoRoot, fromFile, spec) {
 }
 
 // The repo paths under apps/api/src a file imports by string literal (static,
-// re-export, side-effect, and literal dynamic `import('…')`). Direct imports
+// re-export, side-effect, and a dynamic import of a string literal). Direct imports
 // only: the API's import graph is one component through db/index.ts, so a
 // transitive closure would put every test in core.
 // A relative or `@/` specifier that resolves to no file is pushed onto

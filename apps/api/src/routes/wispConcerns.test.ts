@@ -15,6 +15,7 @@ const h = vi.hoisted(() => ({
   hasEntitlement: vi.fn(async () => true),
   resolveGrantCeiling: vi.fn(),
   listConcernsForCeiling: vi.fn(),
+  needsYouCountForCeiling: vi.fn(),
   getConcernForCeiling: vi.fn(),
   snoozeConcern: vi.fn(),
   dismissConcern: vi.fn(),
@@ -22,6 +23,7 @@ const h = vi.hoisted(() => ({
   markAnswered: vi.fn(),
   recordFeedback: vi.fn(),
   recordHumanBlock: vi.fn(),
+  forgetStandingStateFacts: vi.fn(),
   writeRouteAudit: vi.fn(),
   captureException: vi.fn(),
   /** Results handed to successive `await db.select()…` chains, in order. */
@@ -74,6 +76,7 @@ vi.mock('../services/wisp/grantAuthority', async (importOriginal) => ({
 vi.mock('../services/wisp/concerns', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../services/wisp/concerns')>()),
   listConcernsForCeiling: h.listConcernsForCeiling,
+  needsYouCountForCeiling: h.needsYouCountForCeiling,
   getConcernForCeiling: h.getConcernForCeiling,
   snoozeConcern: h.snoozeConcern,
   dismissConcern: h.dismissConcern,
@@ -87,6 +90,7 @@ vi.mock('../services/wisp/memoryService', async (importOriginal) => ({
 }));
 vi.mock('../services/auditEvents', () => ({ writeRouteAudit: h.writeRouteAudit }));
 vi.mock('../services/sentry', () => ({ captureException: h.captureException }));
+vi.mock('../services/wisp/standingStateTurn', () => ({ forgetStandingStateFacts: h.forgetStandingStateFacts }));
 
 import { wispRoutes } from './wisp';
 import { CeilingViolationError, GrantInactiveError } from '../services/wisp/grantAuthority';
@@ -147,6 +151,8 @@ function buildApp(authOverrides: Record<string, unknown> = {}): Hono {
   return app;
 }
 const asPartnerAdmin = { partnerOrgAccess: 'all' };
+/** #12946: the server's count — deliberately not the list's length. */
+const COUNT = { total: 250, bySeverity: { high: 10, medium: 40, low: 200, info: 0 } };
 
 const post = (app: Hono, path: string, body: unknown) =>
   app.request(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -169,6 +175,7 @@ beforeEach(() => {
   h.hasEntitlement.mockResolvedValue(true);
   h.resolveGrantCeiling.mockResolvedValue(ceiling);
   h.listConcernsForCeiling.mockResolvedValue([concern()]);
+  h.needsYouCountForCeiling.mockResolvedValue(COUNT);
   h.getConcernForCeiling.mockResolvedValue(concern());
   h.snoozeConcern.mockResolvedValue(undefined);
   h.dismissConcern.mockResolvedValue(undefined);
@@ -204,10 +211,22 @@ describe('GET /wisp/concerns', () => {
     h.dbResults.push([grantRow()]);
     const res = await buildApp().request(`/wisp/concerns?grantId=${GRANT_ID}&status=open,snoozed&orgId=${ORG}`);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ concerns: [concern()] });
+    expect(await res.json()).toEqual({ concerns: [concern()], needsYouCount: COUNT });
     expectGrantWhere(h.whereArgs[0]);
     expect(h.resolveGrantCeiling).toHaveBeenCalledWith(GRANT_ID, REV, { allowPaused: true });
     expect(h.listConcernsForCeiling).toHaveBeenCalledWith(ceiling, { status: ['open', 'snoozed'], orgId: ORG });
+    // #12946: counted over the same scope the list reads (the org narrowing included), whatever the status filter.
+    expect(h.needsYouCountForCeiling).toHaveBeenCalledWith(ceiling, { orgId: ORG });
+  });
+
+  it('#12946: the count is the server\'s, not the length of the capped list; a status filter does not change it', async () => {
+    h.dbResults.push([grantRow()]);
+    const res = await buildApp().request(`/wisp/concerns?grantId=${GRANT_ID}&status=resolved`);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.concerns).toHaveLength(1);
+    expect(body.needsYouCount).toEqual(COUNT);
+    expect(h.needsYouCountForCeiling).toHaveBeenCalledWith(ceiling, { orgId: undefined });
   });
 
   it('400 without grantId, or with an unknown status', async () => {
@@ -245,8 +264,9 @@ describe('GET /wisp/concerns', () => {
     usePausedResolver();
     const res = await buildApp().request(`/wisp/concerns?grantId=${GRANT_ID}&status=open,snoozed`);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ concerns: [concern()] });
+    expect(await res.json()).toEqual({ concerns: [concern()], needsYouCount: COUNT });
     expect(h.listConcernsForCeiling).toHaveBeenCalledWith(pausedCeiling, { status: ['open', 'snoozed'], orgId: undefined });
+    expect(h.needsYouCountForCeiling).toHaveBeenCalledWith(pausedCeiling, { orgId: undefined });
   });
 
   it('a PAUSED grant does not widen who may read: another tech without partner-wide admin → 404, nothing resolved', async () => {
@@ -475,6 +495,26 @@ describe('POST /wisp/concerns/:id/resolve', () => {
     expect(h.writeRouteAudit).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
       action: 'wisp.concern.resolved', resourceId: CONCERN_ID, orgId: ORG, partnerId: PARTNER,
     }));
+  });
+
+  // #11611: the grant's next chat turn reads the user's action, not a cached
+  // pre-action snapshot.
+  it.each([
+    ['snooze', () => ({ grantId: GRANT_ID, until: daysAhead(2) })],
+    ['dismiss', () => ({ grantId: GRANT_ID })],
+    ['resolve', () => ({ grantId: GRANT_ID, outcome: 'Replied to the customer' })],
+  ])('%s drops the grant\'s cached standing-state facts after the write', async (verb, body) => {
+    h.dbResults.push([grantRow()]);
+    const res = await post(buildApp(), `/wisp/concerns/${CONCERN_ID}/${verb}`, body());
+    expect(res.status).toBe(200);
+    expect(h.forgetStandingStateFacts).toHaveBeenCalledWith(GRANT_ID);
+    expect(h.forgetStandingStateFacts.mock.invocationCallOrder[0]!).toBeGreaterThan(h.markAnswered.mock.invocationCallOrder[0]!);
+  });
+
+  it('a refused mutation keeps the cache', async () => {
+    h.dbResults.push([grantRow({ grantorUserId: OTHER_USER })]);
+    await post(buildApp(), `/wisp/concerns/${CONCERN_ID}/resolve`, { grantId: GRANT_ID, outcome: 'x' });
+    expect(h.forgetStandingStateFacts).not.toHaveBeenCalled();
   });
 
   it('a non-owner of the grant → 404, even as partner admin', async () => {

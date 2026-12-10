@@ -47,11 +47,11 @@ test('classifier: docs-only path sets report code=false docs=true agent=false ap
     const run = classify(paths);
     assert.equal(run.status, 0, run.stderr);
     const readers = paths.includes('apps/docs/src/content/docs/agent.mdx')
-      ? 'apps/api/src/config/redisEvictionPolicyDocs.test.ts apps/web/src/lib/__tests__/alertingDocs.test.ts'
+      ? 'apps/api/src/config/redisEvictionPolicyDocs.test.ts apps/web/src/lib/__tests__/alertingDocs.test.ts apps/web/src/lib/__tests__/maturityDocs.test.ts'
       : paths.includes('README.md')
         ? 'apps/api/src/db/bootstrapDocs.test.ts'
         : paths.includes('apps/docs/astro.config.mjs')
-          ? 'apps/web/src/components/devices/hardware/hardwareMonitoringDocs.test.ts apps/web/src/components/devices/time/timeSyncDocs.test.ts apps/web/src/lib/__tests__/alertingDocs.test.ts'
+          ? 'apps/web/src/components/devices/hardware/hardwareMonitoringDocs.test.ts apps/web/src/components/devices/time/timeSyncDocs.test.ts apps/web/src/lib/__tests__/alertingDocs.test.ts apps/web/src/lib/__tests__/maturityDocs.test.ts'
           : '';
     assert.equal(run.stdout.trim(), 'code=false\ndocs=true\nagent=false\napp=false\napi=false\nweb=false\nportal=false\naddins=false\nm365=false\nrust=false\ntopology_browser=false\nagent_code=false\nintegration=false\npath_readers=' + (readers ? 'true' : 'false') + '\nreader_tests=' + readers, paths.join(', '));
   }
@@ -61,7 +61,7 @@ test('classifier: any non-docs path reports code=true; docs=true only when a doc
   for (const [paths, expected] of [
     [['apps/api/src/index.ts'], 'code=true\ndocs=false\nagent=false\napp=true\napi=true\nweb=false\nportal=false\naddins=false\nm365=false\nrust=false\ntopology_browser=false\nagent_code=false\nintegration=true\npath_readers=false\nreader_tests='],
     [['README.md', 'apps/web/src/App.tsx'], 'code=true\ndocs=true\nagent=false\napp=true\napi=true\nweb=true\nportal=false\naddins=false\nm365=false\nrust=false\ntopology_browser=false\nagent_code=false\nintegration=true\npath_readers=true\nreader_tests=apps/api/src/db/bootstrapDocs.test.ts'],
-    [['docs/guide.md', '.github/workflows/ci.yml'], 'code=true\ndocs=true\nagent=true\napp=true\napi=true\nweb=true\nportal=true\naddins=true\nm365=true\nrust=true\ntopology_browser=true\nagent_code=true\nintegration=true\npath_readers=false\nreader_tests='],
+    [['docs/guide.md', '.github/workflows/ci.yml'], 'code=true\ndocs=true\nagent=true\napp=true\napi=true\nweb=true\nportal=true\naddins=true\nm365=true\nrust=true\ntopology_browser=true\nagent_code=true\nintegration=true\npath_readers=true\nreader_tests=scripts/security/check-security-guards.test.mjs'],
     [['apps/mobile/docs.md.bak'], 'code=true\ndocs=false\nagent=false\napp=true\napi=false\nweb=false\nportal=false\naddins=false\nm365=false\nrust=false\ntopology_browser=false\nagent_code=false\nintegration=true\npath_readers=false\nreader_tests='],
     [['packages/shared/src/markdown/render.ts'], 'code=true\ndocs=false\nagent=false\napp=true\napi=true\nweb=true\nportal=true\naddins=true\nm365=true\nrust=false\ntopology_browser=false\nagent_code=true\nintegration=true\npath_readers=false\nreader_tests='],
   ]) {
@@ -261,7 +261,7 @@ test('merge_group: a docs-only entry is classified docs-only', () => {
     { seed: { 'docs/guide.md': 'a\n', 'apps/docs/src/content/docs/agent.mdx': 'b\n', 'README.md': 'c\n' } },
   );
   assert.equal(execution.status, 0, execution.stdout + execution.stderr);
-  assert.equal(output, 'code=false\ndocs=true\nagent=false\napp=false\napi=false\nweb=false\nportal=false\naddins=false\nm365=false\nrust=false\ntopology_browser=false\nagent_code=false\nintegration=false\npath_readers=true\nreader_tests=apps/api/src/config/redisEvictionPolicyDocs.test.ts apps/api/src/db/bootstrapDocs.test.ts apps/web/src/lib/__tests__/alertingDocs.test.ts');
+  assert.equal(output, 'code=false\ndocs=true\nagent=false\napp=false\napi=false\nweb=false\nportal=false\naddins=false\nm365=false\nrust=false\ntopology_browser=false\nagent_code=false\nintegration=false\npath_readers=true\nreader_tests=apps/api/src/config/redisEvictionPolicyDocs.test.ts apps/api/src/db/bootstrapDocs.test.ts apps/web/src/lib/__tests__/alertingDocs.test.ts apps/web/src/lib/__tests__/maturityDocs.test.ts');
 });
 
 test('merge_group: a mixed entry is classified as code', () => {
@@ -306,7 +306,7 @@ test('merge_group: a tooling-only entry is classified as code but not app', () =
     { seed: { 'scripts/security/check-npm-audit.sh': 'a\n', '.github/workflows/release.yml': 'b\n' } },
   );
   assert.equal(execution.status, 0, execution.stdout + execution.stderr);
-  assert.equal(output, 'code=true\ndocs=false\nagent=false\napp=false\napi=true\nweb=true\nportal=true\naddins=true\nm365=true\nrust=true\ntopology_browser=false\nagent_code=true\nintegration=true\npath_readers=false\nreader_tests=');
+  assert.equal(output, 'code=true\ndocs=false\nagent=false\napp=false\napi=true\nweb=true\nportal=true\naddins=true\nm365=true\nrust=true\ntopology_browser=false\nagent_code=true\nintegration=true\npath_readers=true\nreader_tests=scripts/security/check-security-guards.test.mjs');
 });
 
 test('merge_group: an unresolvable base sha fails safe to the full suite', () => {
@@ -352,7 +352,7 @@ test('ci.yml is the only CI Success reporter and runs on every PR', () => {
   assert.doesNotMatch(trigger, /paths(-ignore)?:/u, 'a path filter on ci.yml starves docs-only PRs of CI Success');
   assert.match(job('changes'), /gh api "repos\/\$\{GITHUB_REPOSITORY\}\/pulls\/\$\{PR_NUMBER\}\/files" --paginate/u);
   assert.match(job('changes'), /bash \.github\/scripts\/classify-pr-paths\.sh/u);
-  assert.match(job('lint'), /node --test \.github\/scripts\/classify-pr-paths\.test\.mjs/u);
+  assert.match(job('lint'), /node --test --test-timeout=\d+ \.github\/scripts\/classify-pr-paths\.test\.mjs/u);
 });
 
 test('every code job is gated on the classifier', () => {
@@ -362,7 +362,7 @@ test('every code job is gated on the classifier', () => {
     'path-read-contracts', // gated on path_readers, independent of code; pinned in ci-pr-selection.test.mjs
     'changes', // the classifier itself
     'ci-success', // must report on docs-only PRs — that is the whole point
-    'main-red-alert', // workflow_dispatch on main only
+    'main-red-alert', // workflow_dispatch and the nightly schedule on main only
     // W4 (#10748): advisory provenance written after a green CI Success on any PR
     // (docs-only included); continue-on-error, never a gate. Pinned in queue-selection.test.mjs.
     'provenance-record',
@@ -520,7 +520,7 @@ test('integration-test has a 16-way shard matrix and does not wait on lint/typec
   assert.match(body, /^    needs: \[changes\]$/mu, 'integration-test must not needs: lint or typecheck — that added ~8 min to the critical path and a lint failure still fails CI Success via ci-success');
   // Room for a whole-shard retry (W1, #10744): 2 × 24.3 min slowest step + setup.
   assert.match(body, /^    timeout-minutes: 55$/mu);
-  assert.match(body, /run: node \.github\/scripts\/retry-shard\.mjs --runner vitest --label integration-\$\{\{ matrix\.shard \}\} --budget-minutes 50 -- pnpm --filter=@breeze\/api test:integration --shard=\$\{\{ matrix\.shard \}\}\/16$/mu);
+  assert.match(body, /run: python3 \.github\/scripts\/run-integration-pair\.py \$\{\{ matrix\.shard \}\} node \.github\/scripts\/retry-shard\.mjs --runner vitest --label integration-\$\{\{ matrix\.shard \}\} --budget-minutes 50 --stall-minutes 10 -- pnpm --filter=@breeze\/api test:integration$/mu);
 });
 
 // Execute the real summary shell. The bypass may only fire on the literal
@@ -594,7 +594,7 @@ const heavyResultVars = [
   'TYPECHECK_RESULT', 'TEST_API_RESULT', 'TEST_M365_GRAPH_READ_EXECUTOR_RESULT',
   'TEST_M365_GRAPH_ACTIONS_EXECUTOR_RESULT', 'TEST_M365_COMMUNICATIONS_EXECUTOR_RESULT',
   'TEST_WEB_RESULT', 'TEST_MOBILE_RESULT', 'MOBILE_NATIVE_CHANGES_RESULT',
-  'TEST_PORTAL_RESULT', 'TEST_VIEWER_RESULT', 'TEST_SHARED_RESULT', 'TEST_OFFICE_ADDIN_CORE_RESULT',
+  'TEST_PORTAL_RESULT', 'TEST_VIEWER_RESULT', 'TEST_HELPER_RESULT', 'TEST_SHARED_RESULT', 'TEST_OFFICE_ADDIN_CORE_RESULT',
   'TEST_EXCEL_ADDIN_RESULT', 'TEST_WORD_ADDIN_RESULT', 'TEST_POWERPOINT_ADDIN_RESULT',
   'TEST_OUTLOOK_ADDIN_RESULT', 'BUILD_API_RESULT', 'BUILD_M365_GRAPH_READ_EXECUTOR_RESULT',
   'BUILD_M365_GRAPH_ACTIONS_EXECUTOR_RESULT', 'BUILD_M365_COMMUNICATIONS_EXECUTOR_RESULT',
@@ -697,6 +697,7 @@ for (const path of [
   '.github/scripts/mobile-native-ci.test.mjs',
   // its drift test (agent/cmd/breeze-backup/ci_gate_test.go) runs in test-agent.
   '.github/scripts/qemu-gate-paths.txt',
+  '.github/scripts/run-integration-pair.py',
   // apps/api/vitest.integration.config.ts imports it: it shards integration-test (W07a, #10751).
   '.github/scripts/shard-partition.mjs',
   // ...and typecheck (tsconfig.tests.json) checks that import against these types.
@@ -722,6 +723,7 @@ test('every explicit app=true carve-out in the classifier is still referenced by
     '.github/scripts/qemu-gate-paths.txt',
     '.github/scripts/shard-partition.mjs',
     '.github/scripts/shard-partition.d.mts',
+    '.github/scripts/run-integration-pair.py',
     'scripts/security/check-agent-binary-signatures.sh',
     'scripts/release/verify-release-images.sh',
   ]) {
@@ -1047,3 +1049,79 @@ for (const [label, env, passes] of [
     });
   }
 }
+
+// ── W05 (#10749): the nightly full run on main ───────────────────────────
+// The thin merge queue's backstop. A scheduled run has no diff, so the classifier
+// takes the full-suite path (`workflow_dispatch and any other event` above), and it
+// never reads a queue selection, so nothing in it is thinned. `main-red-alert`
+// turns a red nightly into the `ci-red` issue. GitHub can delay or drop a
+// scheduled run: the freshness check (a completed scheduled run on main within
+// 30 h) is the first-week daily check, then the W06 shepherd's.
+test('the nightly schedule: one cron, its own concurrency group, never a thin run', () => {
+  const trigger = workflow.slice(0, workflow.indexOf('\njobs:\n'));
+  assert.match(trigger, /^  schedule:\n    - cron: '17 6 \* \* \*'$/mu);
+  assert.equal((trigger.match(/- cron:/gu) ?? []).length, 1, 'one nightly, no other schedule');
+  // A manual dispatch on main and the nightly must never cancel each other.
+  assert.match(trigger, /^concurrency:\n  group: \$\{\{ github\.workflow \}\}-\$\{\{ github\.ref \}\}\$\{\{ github\.event_name == 'schedule' && '-nightly' \|\| '' \}\}\n  cancel-in-progress: true$/mu);
+  // The only producer of `thin_skip` is the queue consumer, and it runs on
+  // merge_group alone (the output line is pinned in queue-selection.test.mjs).
+  assert.match(job('changes'), /^        id: queue_thin\n        if: github\.event_name == 'merge_group'$/mu);
+  assert.match(job('main-red-alert'),
+    /^    if: always\(\) && \(github\.event_name == 'workflow_dispatch' \|\| github\.event_name == 'schedule'\) && github\.ref == 'refs\/heads\/main'$/mu);
+  // The CI map documents the nightly and how to check that it ran.
+  const doc = readFileSync(new URL('../../docs/agents/testing.md', import.meta.url), 'utf8');
+  for (const text of ['`17 6 * * *`', 'gh run list --workflow CI --branch main --event schedule', '`main-red-alert`']) {
+    assert.ok(doc.includes(text), `testing.md must mention ${text}`);
+  }
+});
+
+// Derived, so a future dispatch-only branch fails here instead of silently
+// skipping on the nightly. Every non-comment line that names `workflow_dispatch`
+// in any form (an expression, either quote style, `==` or `!=`, or a shell test
+// on EVENT_NAME / GITHUB_EVENT_NAME) must also name `schedule`, except the
+// trigger key and the two lines named below. A multi-line condition that puts
+// `schedule` on another line is flagged too: write it on one line.
+const MOBILE_OUTPUT_LINE = "mobile: ${{ github.event_name == 'workflow_dispatch' || steps.changes.outputs.mobile == 'true' || steps.lockfile.outputs.changed == 'true' }}";
+const DISPATCH_EXEMPT = new Map([
+  // The gate replay reads queue history; it says nothing about main's health.
+  ["if: github.event_name == 'workflow_dispatch'", 'ci-gate-replay'],
+  // Pinned byte-for-byte by the CI Gate (ci-gate.mjs MOBILE_OUTPUT); the
+  // schedule forces native through the job's steps (mobile-native-ci.test.mjs).
+  [MOBILE_OUTPUT_LINE, 'mobile-native-changes'],
+]);
+const jobIn = (text, name) => text.match(new RegExp(`^  ${name}:\\n([\\s\\S]*?)(?=^  [a-z][\\w-]*:|$(?![\\s\\S]))`, 'm'))?.[1] ?? '';
+function dispatchOnlyBranches(text) {
+  const lines = text.split('\n').map((line) => line.trim())
+    .filter((line) => !line.startsWith('#') && line !== 'workflow_dispatch:' && /workflow_dispatch/u.test(line));
+  return lines.filter((line) => {
+    const owner = DISPATCH_EXEMPT.get(line);
+    if (owner) return lines.filter((l) => l === line).length !== 1 || !jobIn(text, owner).split('\n').some((l) => l.trim() === line);
+    return !/\bschedule\b/u.test(line);
+  });
+}
+
+test('every workflow_dispatch branch in ci.yml also covers the nightly schedule', () => {
+  assert.deepEqual(dispatchOnlyBranches(workflow), []);
+  // The scan sees each exemption and the main-red-alert branch, so it is not passing on nothing.
+  const seen = workflow.split('\n').filter((line) => !line.trim().startsWith('#') && line.includes('workflow_dispatch')).length;
+  assert.ok(seen >= 4, `scan is stale (${seen} lines)`);
+});
+
+test('the dispatch scan flags every dispatch-only form it promises to', () => {
+  const inject = (line) => workflow.replace('\njobs:\n', `\njobs:\n  injected:\n    runs-on: ubuntu-latest\n    ${line}\n`);
+  for (const line of [
+    "if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'",
+    'if: github.event_name == "workflow_dispatch"',
+    "if: github.event_name != 'workflow_dispatch'",
+    "if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}",
+    'run: \'[[ "${EVENT_NAME}" == "workflow_dispatch" ]] && echo full\'',
+    "if: (github.event_name == 'workflow_dispatch' ||",
+  ]) {
+    assert.deepEqual(dispatchOnlyBranches(inject(line)), [line], line);
+  }
+  // A covered branch passes; an exempt line outside its owner job does not.
+  assert.deepEqual(dispatchOnlyBranches(inject("if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'")), []);
+  // A second copy of an exempt line (here, in another job) flags both copies.
+  assert.deepEqual(dispatchOnlyBranches(inject("if: github.event_name == 'workflow_dispatch'")),
+    ["if: github.event_name == 'workflow_dispatch'", "if: github.event_name == 'workflow_dispatch'"]);
+});

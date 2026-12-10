@@ -43,6 +43,7 @@ import (
 	"github.com/breeze-rmm/agent/internal/httputil"
 	"github.com/breeze-rmm/agent/internal/inbox"
 	"github.com/breeze-rmm/agent/internal/ipc"
+	"github.com/breeze-rmm/agent/internal/isolation"
 	"github.com/breeze-rmm/agent/internal/logging"
 	"github.com/breeze-rmm/agent/internal/mgmtdetect"
 	"github.com/breeze-rmm/agent/internal/monitoring"
@@ -52,6 +53,7 @@ import (
 	"github.com/breeze-rmm/agent/internal/onedrivehelper"
 	"github.com/breeze-rmm/agent/internal/pamdecline"
 	"github.com/breeze-rmm/agent/internal/pamlifetime"
+	"github.com/breeze-rmm/agent/internal/parked"
 	"github.com/breeze-rmm/agent/internal/patching"
 	"github.com/breeze-rmm/agent/internal/peripheral"
 	"github.com/breeze-rmm/agent/internal/privilege"
@@ -67,15 +69,18 @@ import (
 	"github.com/breeze-rmm/agent/internal/state"
 	"github.com/breeze-rmm/agent/internal/tcc"
 	"github.com/breeze-rmm/agent/internal/terminal"
+	"github.com/breeze-rmm/agent/internal/tpmattest"
 	"github.com/breeze-rmm/agent/internal/tunnel"
 	"github.com/breeze-rmm/agent/internal/updater"
+	"github.com/breeze-rmm/agent/internal/wakeconfig"
 	"github.com/breeze-rmm/agent/internal/websocket"
 	"github.com/breeze-rmm/agent/internal/workerpool"
 	"github.com/breeze-rmm/agent/pkg/api"
+	"github.com/breeze-rmm/agent/pkg/httpguard"
 )
 
 var log = logging.L("heartbeat")
-var desktopSessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+var desktopSessionIDPattern = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`) })
 
 const backupProbeThreshold = 10 // keep in sync with agent/cmd/breeze-watchdog
 
@@ -147,7 +152,14 @@ type HeartbeatPayload struct {
 	// unknown keys.
 	ECHActive             bool   `json:"echActive,omitempty"`
 	FilterSignatureSeenAt string `json:"filterSignatureSeenAt,omitempty"`
-	WatchdogVersion       string `json:"watchdogVersion,omitempty"`
+	// ControlPlaneBlock is the current or undelivered control-plane block
+	// episode (#8868): what answered in place of the server (a network
+	// filter's plaintext reply, a captive portal, an untrusted certificate).
+	// Set by doHeartbeatPost from the persisted tracker, so the primary POST
+	// and the backup probe both carry a fresh snapshot. Omitted when there is
+	// none; an older API strips the key.
+	ControlPlaneBlock *ControlPlaneBlockReport `json:"controlPlaneBlock,omitempty"`
+	WatchdogVersion   string                   `json:"watchdogVersion,omitempty"`
 	// WatchdogInstall describes a watchdog that is NOT installed and is being
 	// (or will not be) repaired (#8619). Omitted on a healthy host. Closed
 	// enums only; an API that predates it strips the unknown key.
@@ -172,6 +184,11 @@ type HeartbeatPayload struct {
 	// installed helper reports, under the same rules.
 	BackupIntegrityProtocolVersion *int `json:"backupIntegrityProtocolVersion"`
 	BackupWriteProtocolVersion     *int `json:"backupWriteProtocolVersion"`
+	// BackupHypervCheckpointProtocolVersion is the installed helper's Hyper-V
+	// checkpoint capability (#13125 W06), under the same rules: a number when
+	// the helper answered (absent in an older helper's answer = 0), null
+	// when the probe got no answer. A server that predates it strips the key.
+	BackupHypervCheckpointProtocolVersion *int `json:"backupHypervCheckpointProtocolVersion"`
 	// ServerURL is the control-plane base URL this heartbeat is POSTed to
 	// (#2288). Set per-attempt in postHeartbeat, so a backup probe reports
 	// the backup URL and the device row shows real fleet position.
@@ -274,7 +291,11 @@ type SecurityCapabilities struct {
 	NetworkIsolationMechanism         string `json:"networkIsolationMechanism,omitempty"`
 	NetworkIsolationUnsupportedReason string `json:"networkIsolationUnsupportedReason,omitempty"`
 	NetworkIsolationReady             bool   `json:"networkIsolationReady"`
-	OutboundNetworkPolicyVersion      int    `json:"outboundNetworkPolicyVersion"`
+	// NetworkIsolationDeadMan: this build runs the containment dead-man and
+	// accepts a non-zero deadManSeconds (#10103). Its own flag, not a level
+	// (decision 28); omitted by a build that cannot isolate.
+	NetworkIsolationDeadMan      bool `json:"networkIsolationDeadMan,omitempty"`
+	OutboundNetworkPolicyVersion int  `json:"outboundNetworkPolicyVersion"`
 	// #3409 PR4b — this build decodes `secretEnv`, injects BREEZE_VAR_*, blocks
 	// user-context runs that would drop the credential, and redacts the values
 	// out of stdout/stderr/error. Declared unconditionally: the behavior is
@@ -337,16 +358,29 @@ type SecurityCapabilities struct {
 	// (emission lands in a later wave): send retainState only to a beat
 	// declaring exactly 1; any other value gets the legacy response shape.
 	RetainStateProtocolVersion int `json:"retainStateProtocolVersion,omitempty"`
+	// RebindProtocolVersion (#8318) declares that this build verifies the
+	// signed `rebind` directive and runs the bounded rebind (rebind_flow.go).
+	// The API records it non-sticky; only exactly 1 makes this device eligible
+	// to be the source of a reattach. Never declared by a Quick Support client.
+	RebindProtocolVersion int `json:"rebindProtocolVersion,omitempty"`
 	// PromptIdentityProtocolVersion (#10190 W03) declares that this build
 	// caches HeartbeatResponse.PromptIdentity and fetches its logo from
-	// /agents/:id/prompt-identity/logo. The API sends the block only to a
-	// beat declaring exactly 1.
+	// /agents/:id/prompt-identity/logo. Keep the base claim at 1 for older APIs.
 	PromptIdentityProtocolVersion int `json:"promptIdentityProtocolVersion,omitempty"`
+	PromptIdentitySupportVersion  int `json:"promptIdentitySupportVersion,omitempty"`
+	PromptIdentityTrayIconVersion int `json:"promptIdentityTrayIconVersion,omitempty"`
 	// PamUserNotifyProtocolVersion (#8928) declares that this build claims
 	// pam_request_notify and shows the end-user PAM outcome notices. Windows
 	// builds only (PAM interception is Windows-only); the API normalizes any
 	// value other than 1 to 0 and never dispatches the command to 0.
 	PamUserNotifyProtocolVersion int `json:"pamUserNotifyProtocolVersion,omitempty"`
+	// AssistPrincipalProtocolVersion (#13240 W04) declares that this agent
+	// mints per-person Assist credentials and that the INSTALLED Assist build
+	// can hold one (principal_tokens.go). Runtime, not compiled: it is 1 only
+	// with an Assist build at or above minPrincipalCapableAssistVersion.
+	AssistPrincipalProtocolVersion int `json:"assistPrincipalProtocolVersion"`
+	// AssistRevisionsProtocolVersion advertises owner-scoped revision delivery.
+	AssistRevisionsProtocolVersion int `json:"assistRevisionsProtocolVersion,omitempty"`
 }
 
 type PamReconciliationStatus struct {
@@ -367,6 +401,10 @@ type DesktopAccessState struct {
 }
 
 type HeartbeatResponse struct {
+	// Parked is true on the minimal beat the server returns while the device
+	// waits in its partner's holding area (#8318 D-1a). The full beat never
+	// carries it, so its absence on a successful beat means assigned.
+	Parked                bool                    `json:"parked,omitempty"`
 	Containment           *ContainmentDesired     `json:"containment"`
 	NetworkContextReceipt *networkcontext.Receipt `json:"networkContextReceipt,omitempty"`
 	Commands              []Command               `json:"commands"`
@@ -398,12 +436,21 @@ type HeartbeatResponse struct {
 	// RetainState (#8258) lists features the server made no decision about this
 	// beat (keep current state); see retain_state.go. Absent = today's semantics.
 	RetainState RetainState `json:"retainState"`
+	// Rebind (#8318) is the signed reattach directive, present on the main and
+	// the parked beat while this install is the source of an open intent.
+	// Verified before use; see rebind_directive.go and rebind_flow.go.
+	Rebind *RebindDirective `json:"rebind,omitempty"`
 	// PromptHost is the prompt-host kill switch (#10190); absent = nothing enabled.
 	PromptHost *PromptHostSettings `json:"promptHost,omitempty"`
 	// PromptIdentity is the MSP identity block (#10190 W03), kept raw so a
 	// malformed block never fails the rest of the response; absent = keep
 	// the last-known identity. See prompt_identity.go.
 	PromptIdentity json.RawMessage `json:"promptIdentity,omitempty"`
+	// AssistIdentity (#13240 W04) says whether this device may mint
+	// per-person Assist credentials now; absent = do not mint. Sent only to
+	// an agent claiming assistPrincipalProtocolVersion 1.
+	AssistIdentity  *AssistIdentityDirective `json:"assistIdentity,omitempty"`
+	AssistRevisions json.RawMessage          `json:"assistRevisions,omitempty"`
 }
 
 type HelperSettings struct {
@@ -419,12 +466,22 @@ type HelperSettings struct {
 	// Branding is the partner/organization runtime branding decision (OD3);
 	// nil = not sent (older server), the Agent keeps its last-known branding.
 	Branding *helper.BrandingDecision `json:"branding,omitempty"`
+	// Breeze Assist fields (#13240); absent from an older server.
+	AssistantEnabled *bool               `json:"assistantEnabled,omitempty"`
+	FirstTab         string              `json:"firstTab,omitempty"`
+	FirstRunNotice   bool                `json:"firstRunNotice,omitempty"`
+	CustomLinks      []helper.CustomLink `json:"customLinks,omitempty"`
 }
 
 type Command struct {
 	ID      string         `json:"id"`
 	Type    string         `json:"type"`
 	Payload map[string]any `json:"payload"`
+	// receivedAt is when a backup verification command reached this agent,
+	// stamped by both dispatch sites before it joins its pool's queue
+	// (stampVerificationReceipt). Zero for every other command and for a
+	// handler reached any other way, which then deducts no wait (#11813).
+	receivedAt time.Time
 }
 
 // helperLifecycleController is the subset of *sessionbroker.HelperLifecycleManager
@@ -461,6 +518,8 @@ func (h *Heartbeat) lifecycleMode() string {
 }
 
 type Heartbeat struct {
+	// rebind is the reattach rebind flow's state (#8318, rebind_flow.go).
+	rebind      rebindState
 	containment *containmentRuntime
 	// Endpoint messaging (#8293): cards the Assist helper drew and the user has
 	// not yet closed, for replay after a helper restart; and the upstream event
@@ -507,6 +566,15 @@ type Heartbeat struct {
 	hardwareCollectFn    func() (*collectors.HardwareInfo, error)
 	memoryCollectFn      func() (*collectors.MemoryInfo, error)
 	memoryCollectTimeout time.Duration
+	// TPM EK collection (#8318 T1, tpm_attestation.go). tpmOpen overrides the
+	// platform TPM in tests; tpmAttestedAt is the last success (Unix seconds).
+	tpmOpen           tpmattest.Opener
+	tpmAttestedAt     atomic.Int64
+	tpmAttestInFlight atomic.Bool
+	// tpmEnabled is the server's switch (configUpdate.tpm_attestation_enabled,
+	// default off); tpmBusy is held while a TPM call is out, even abandoned.
+	tpmEnabled atomic.Bool
+	tpmBusy    atomic.Bool
 	// eventLogSendInFlight protects the collect/send/ack cycle from overlapping ticks.
 	eventLogSendInFlight atomic.Bool
 	// changeTrackerMu serializes the change tracker's collect → send → commit
@@ -579,6 +647,10 @@ type Heartbeat struct {
 	hwDisabledSnapshot *hwhealth.Snapshot
 	timeSync           *timeSyncRuntime
 	workloads          *workloadsRuntime
+	// wake runs the Wake-on-LAN readiness collector (writes inactive); wakeApply is a
+	// test seam that replaces wake.ApplySettings.
+	wake      *wakeconfig.Manager
+	wakeApply func(wakeconfig.Settings)
 	// #2728 — a patch submission that fails (e.g. a fleet-wide 429 from the
 	// per-org rate limiter) used to leave posture stale for a full scan
 	// interval, because lastPatchUpdate was stamped at dispatch time whether or
@@ -591,12 +663,30 @@ type Heartbeat struct {
 	helperToken   string // retained copy of the helper-scoped token for connect-time pushes
 	helperTokenMu sync.RWMutex
 	sessionBroker *sessionbroker.Broker
-	promptHost    *prompthost.Host // on-device prompts (#10190); W04 registers notice.info (live only where the server enables it)
+	// linuxDesktopHelpers runs the Linux per-session desktop helpers
+	// (#12117); nil unless on Linux with desktop_wayland_helper on. Set once
+	// in Start, read by Stop.
+	linuxDesktopHelpers atomic.Pointer[sessionbroker.LinuxDesktopHelperManager]
+	// linuxHosted maps a desktop session id to its live mark on the Linux
+	// desktop helper of a logind session (#12117 W3), released exactly once
+	// when its owner is forgotten. linuxHostedMu also orders that release
+	// with the owner's removal (forgetDesktopOwner).
+	linuxHostedMu  sync.Mutex
+	linuxHosted    map[string]linuxHostedMark
+	linuxHostedSeq uint64
+	// Test seams for Linux desktop routing; production leaves them nil.
+	linuxDesktopHelperOverride linuxDesktopHelperController
+	linuxActiveSeatSession     func(context.Context) (*sessionbroker.DetectedSession, error)
+	// desktopDirectStart replaces h.desktopMgr.StartSession on the direct
+	// in-root start path; tests only.
+	desktopDirectStart func(sessionID, offer string, iceServers []desktop.ICEServerConfig, displayIndex int, policy desktop.SessionPolicy) (string, error)
+	promptHost         *prompthost.Host // on-device prompts (#10190); W04 registers notice.info (live only where the server enables it)
 	// MSP identity cache and the prompt list it purges on a scope change
 	// (#10190 W03); see prompt_identity.go.
-	promptIdentity  *promptidentity.Store
-	promptListStore *inbox.Store
-	promptLogoState promptLogoFetchState
+	promptIdentity      *promptidentity.Store
+	promptListStore     *inbox.Store
+	promptLogoState     promptAssetFetchState
+	promptTrayIconState promptAssetFetchState
 	// tccNotices tracks the macOS permission notice per user (#10190 W04);
 	// see notices.go.
 	tccNotices      tccNoticeState
@@ -667,6 +757,9 @@ type Heartbeat struct {
 	pamDeclineCheckerInstalled atomic.Bool
 	// pamWithdrawKick wakes the withdraw drain right after a decline.
 	pamWithdrawKick chan struct{}
+	// userHelperTaskKick wakes the Windows user-helper logon task repair
+	// (#12580) once the helper reconcile has put a missing executable back.
+	userHelperTaskKick chan struct{}
 	// pamDeclineWait bounds how long an apply waits for an open dialog's
 	// answer. Zero means pamDialogTimeout + pamDismissTimeout; tests shrink it.
 	pamDeclineWait time.Duration
@@ -819,8 +912,18 @@ type Heartbeat struct {
 	stopOnce    sync.Once
 	authMon     *authstate.Monitor
 
+	// agentStartsAfter replaces auditLog.AgentStartsAfter for the pending
+	// restart's agent history (#12827); tests only. Nil uses the audit log.
+	agentStartsAfter func(token string) ([]string, bool, error)
+
+	// HP warranty (#5511 observe-first): the in-memory CMSL mode and the
+	// observe schedule (warranty_mode.go, hp_warranty_observe.go). The clock
+	// is a seam for tests; nil means time.Now.
+	hpWarranty    hpWarrantyState
+	hpWarrantyNow func() time.Time
+
 	// verificationPool is the lane for backup_verify and backup_test_restore
-	// (#6106). Each waits up to backupVerificationTimeout on the backup
+	// (#6106). Each waits up to backupVerificationForwardTimeout on the backup
 	// helper; on the shared pool that wait held a slot, so a few
 	// verifications could starve scripts and monitors. It has pool's worker
 	// and queue sizes, so verifications get the concurrency they had, now in
@@ -925,6 +1028,9 @@ type Heartbeat struct {
 	// Helper chat enabled flag from org settings
 	helperEnabled atomic.Bool
 	helperMgr     *helper.Manager
+	// principalTokens mints per-person Assist credentials (principal_tokens.go);
+	// nil without a session broker.
+	principalTokens *principalTokenManager
 
 	// retainStreaks counts consecutive beats each feature was retained
 	// (HeartbeatResponse.RetainState, #8258); see retain_state.go.
@@ -976,6 +1082,16 @@ type Heartbeat struct {
 	// call). Guarded by mu.
 	lastControlPlaneStatus  health.Status
 	lastControlPlaneMessage string
+	// controlPlaneBlockedWarned latches the noteControlPlaneBlockedLiveness
+	// WARN to once per blocked streak (#8868). Reset on a successful
+	// heartbeat via clearControlPlaneBlockedLatch.
+	controlPlaneBlockedWarned atomic.Bool
+	// controlPlaneBlockedUnrecordedWarned latches the WARN for a streak in
+	// which neither the state file nor IPC recorded the marker.
+	controlPlaneBlockedUnrecordedWarned atomic.Bool
+	// blocks holds control-plane block episodes (#8868). nil in most test
+	// literals; every blockTracker method is nil-receiver safe.
+	blocks *blockTracker
 
 	// Tracks whether the read-only FS error has been logged (prevents log spam)
 	updateReadOnlyLogged bool
@@ -1222,6 +1338,13 @@ type Heartbeat struct {
 	// stop, proceed" rather than calling a method on a nil broker.
 	backupHelperStopIfIdle func() bool
 
+	// backupForwarderOverride replaces the session broker for
+	// forwardToBackupHelper, and verificationClock time.Now for a
+	// verification's receipt stamp and its lane wait. Test seams; nil in
+	// production.
+	backupForwarderOverride backupHelperForwarder
+	verificationClock       func() time.Time
+
 	// backupHelperInstallMu serializes installBackupBinary so the periodic
 	// reconcile and any future manual dev-push surface for this component
 	// can't race on the shared install path, mirroring userHelperInstallMu.
@@ -1257,6 +1380,18 @@ type Heartbeat struct {
 	backupPrefetchFailureCount int
 
 	hbConsecutiveFailures int // guarded by h.mu
+
+	// parkedState is whether the device waits in its partner's holding area
+	// (#8318 D-1a, parked_mode.go). Nil-safe: nil is never parked.
+	parkedState *parked.State
+	// parkedSelfRenewAt is the UnixNano of the last self-initiated renewal
+	// started while parked (parkedSelfRenewAllowed).
+	parkedSelfRenewAt atomic.Int64
+	// parkedResumePending and parkedResumeRanAt are, per resume send, whether
+	// a task for it is waiting out the stagger and when one last ran
+	// (resumeAfterParked, parkedResumeMinInterval). Guarded by h.mu.
+	parkedResumePending map[string]bool
+	parkedResumeRanAt   map[string]time.Time
 }
 
 type rollbackController interface {
@@ -1279,7 +1414,9 @@ func newHeartbeatHTTPClient(tlsCfg *tls.Config) *http.Client {
 	// ECH dialer (#8869), plain-first. TLS (including the mTLS client cert)
 	// sits above the cache, so hostname verification is unchanged — the cache
 	// alters where we dial, never what we trust. A nil tlsCfg is handled.
-	return &http.Client{Timeout: 30 * time.Second, Transport: ech.NewTransport(tlsCfg)}
+	// Every call on this client carries the device credential, so redirects
+	// follow the shared credentialed-request policy.
+	return httpguard.NewClient(ech.NewTransport(tlsCfg), 30*time.Second)
 }
 
 func NewWithVersion(cfg *config.Config, version string, token *secmem.SecureString, tlsCfg *tls.Config) *Heartbeat {
@@ -1300,16 +1437,18 @@ func NewWithVersion(cfg *config.Config, version string, token *secmem.SecureStri
 		config:        cfg,
 		secureToken:   secToken,
 		client:        httpClient,
+		parkedState:   parked.New(),
 		stopChan:      make(chan struct{}),
 		pamUnableStop: make(chan struct{}),
 		// Memory-only until SetStatePath gives it a file.
-		pamDeclines:     pamdecline.NewStore("", nil),
-		pamWithdrawKick: make(chan struct{}, 1),
-		metricsCol:      collectors.NewMetricsCollector(),
-		hardwareCol:     collectors.NewHardwareCollector(),
-		softwareCol:     collectors.NewSoftwareCollectorWithVersion(version),
-		inventoryCol:    collectors.NewInventoryCollector(),
-		vpnCol:          collectors.NewVPNCollector(),
+		pamDeclines:        pamdecline.NewStore("", nil),
+		pamWithdrawKick:    make(chan struct{}, 1),
+		userHelperTaskKick: make(chan struct{}, 1),
+		metricsCol:         collectors.NewMetricsCollector(),
+		hardwareCol:        collectors.NewHardwareCollector(),
+		softwareCol:        collectors.NewSoftwareCollectorWithVersion(version),
+		inventoryCol:       collectors.NewInventoryCollector(),
+		vpnCol:             collectors.NewVPNCollector(),
 		changeTrackerCol: collectors.NewChangeTrackerCollector(
 			filepath.Join(config.GetDataDir(), "change_tracker_snapshot.json"),
 		),
@@ -1319,6 +1458,7 @@ func NewWithVersion(cfg *config.Config, version string, token *secmem.SecureStri
 		patchMgr:                       patching.NewDefaultManager(cfg),
 		connectionsCol:                 collectors.NewConnectionsCollector(),
 		eventLogCol:                    collectors.NewPersistentEventLogCollector(filepath.Join(config.GetDataDir(), "eventlog_bookmarks.json")),
+		blocks:                         newBlockTracker(filepath.Join(config.GetDataDir(), controlPlaneBlockFile), time.Now),
 		bootCol:                        collectors.NewBootPerformanceCollector(),
 		reliabilityCol:                 collectors.NewReliabilityCollector(),
 		agentVersion:                   version,
@@ -1354,6 +1494,7 @@ func NewWithVersion(cfg *config.Config, version string, token *secmem.SecureStri
 	h.hwContext, h.hwCancel = context.WithCancel(context.Background())
 	h.initTimeSync()
 	h.initWorkloads()
+	h.initWake()
 	h.accepting.Store(true)
 	h.isService = cfg.IsService
 	h.isHeadless = cfg.IsHeadless
@@ -1494,7 +1635,17 @@ func NewWithVersion(cfg *config.Config, version string, token *secmem.SecureStri
 			socketPath = ipc.DefaultSocketPath()
 		}
 		h.sessionBroker = sessionbroker.New(socketPath, h.handleUserHelperMessage)
-		h.sessionBroker.SetSessionClosedHandler(h.handleHelperSessionClosed)
+		// Before Listen: a Linux desktop helper keeps a CanCapture claim only
+		// with desktop_wayland_helper on and the Wayland backend in this build
+		// (#12117); always false until that backend ships.
+		h.sessionBroker.SetLinuxWaylandCaptureAuthorized(
+			linuxWaylandCaptureAuthorizer(runtime.GOOS, cfg, desktop.WaylandBackendCompiled))
+		h.sessionBroker.SetAssistAccountsPath(filepath.Join(config.GetDataDir(), sessionbroker.AssistAccountsFileName))
+		h.principalTokens = h.newHeartbeatPrincipalTokens()
+		h.sessionBroker.SetSessionClosedHandler(func(session *sessionbroker.Session) {
+			h.handleHelperSessionClosed(session)
+			h.principalTokens.sessionClosed(session)
+		})
 		h.sessionBroker.SetSessionAuthenticatedHandler(h.handleHelperSessionAuthenticated)
 		h.startPromptHost(config.GetDataDir())
 		// Retain the helper-scoped token so connect-time pushes have it even after
@@ -1547,6 +1698,13 @@ func NewWithVersion(cfg *config.Config, version string, token *secmem.SecureStri
 		),
 		cfg.PatchRebootMaxPerDay,
 	)
+	// The boot a pending restart was scheduled in (#12827): a restart from an
+	// earlier boot is never restored. The same identity network isolation
+	// relies on; it falls back to a per-process id, which restores nothing.
+	h.rebootMgr.SetBootID(isolation.SystemClock().BootID)
+	// ...and the enrollment: a reinstall or re-enroll keeps the data folder
+	// but gets a new agent id, and must not inherit the old one's restart.
+	h.rebootMgr.SetEnrollment(func() string { return h.config.AgentID })
 	flashguard.Default().SetCountdownProbe(h.rebootMgr.OSCountdownArmed)
 	// The restart card (#10190 W05): each rung is offered to the prompt host
 	// first; a rung no session can draw goes out as above, unchanged.
@@ -1602,6 +1760,7 @@ func NewWithVersion(cfg *config.Config, version string, token *secmem.SecureStri
 	h.tunnelMgr.CleanupOrphanedVNC()
 	h.initializeRollbackController()
 	h.initializeContainment(config.GetDataDir())
+	h.parkedState.SetObserver(h.onParkedTransition)
 
 	return h
 }
@@ -1663,6 +1822,19 @@ func (h *Heartbeat) applyRevocationLeaseAnswer(msg websocket.RevocationLeaseMess
 	// hits the disk.
 	h.enqueueDesktopFenceAnswer(msg)
 
+	// Resolve the deadlines ONCE (#11840). A current API sends them as time
+	// remaining, measured here from when this agent asked for the renewal
+	// (LeaseClockAnchor), so neither the device's wall clock nor any delay on
+	// the way can make the lease outlast what the server granted. An older API
+	// sends only absolute timestamps, read against the wall clock as before but
+	// capped at the same ceilings, so a slow clock cannot stretch them.
+	// Everything below, including the copy forwarded to a helper, uses these
+	// resolved values.
+	anchor := msg.LeaseClockAnchor()
+	expiresAt := desktop.LeaseExpiry(anchor, msg.ExpiresInMs, msg.ExpiresAtUnixMs)
+	hardDeadline := desktop.LeaseHardDeadline(anchor, msg.HardDeadlineInMs, msg.HardDeadlineUnixMs)
+	msg = withResolvedLeaseDeadlines(msg, expiresAt, hardDeadline)
+
 	// "I cannot answer right now" is not a renewal and not a revocation. It
 	// ends a session whose FIRST renewal it is (owner decision 2) and is
 	// otherwise the silence the grace window budgets for.
@@ -1688,16 +1860,12 @@ func (h *Heartbeat) applyRevocationLeaseAnswer(msg websocket.RevocationLeaseMess
 	go h.forwardRevocationLeaseToHelper(msg)
 
 	if !msg.Revoked {
-		// Deadlines are converted to the monotonic clock at receipt so an NTP
-		// step cannot extend a live lease (desktop.MonotonicDeadline).
-		h.desktopMgr.ApplyRevocationLease(msg.SessionID,
-			desktop.MonotonicDeadline(msg.ExpiresAtUnixMs),
-			desktop.MonotonicDeadline(msg.HardDeadlineUnixMs))
+		// The resolved deadlines are on the monotonic clock, so an NTP step
+		// after receipt cannot extend a live lease either.
+		h.desktopMgr.ApplyRevocationLease(msg.SessionID, expiresAt, hardDeadline)
 		// A WebSocket fallback stream keeps the same lease (desktop/ws_lease.go).
 		if h.wsDesktopMgr != nil {
-			h.wsDesktopMgr.ApplyRevocationLease(msg.SessionID,
-				desktop.MonotonicDeadline(msg.ExpiresAtUnixMs),
-				desktop.MonotonicDeadline(msg.HardDeadlineUnixMs))
+			h.wsDesktopMgr.ApplyRevocationLease(msg.SessionID, expiresAt, hardDeadline)
 		}
 		return
 	}
@@ -1734,10 +1902,34 @@ func (h *Heartbeat) applyRevocationLeaseAnswer(msg websocket.RevocationLeaseMess
 	}()
 }
 
+// withResolvedLeaseDeadlines rewrites an answer's absolute deadlines to the
+// resolved ones, in THIS device's wall clock, and drops the remaining-time
+// form that has now been consumed. The helper reads the absolute fields
+// against the same machine clock (desktop.MonotonicDeadline), so they land on
+// the same instants; an older helper that knows nothing of #11840 reads them
+// correctly too. A zero deadline stays absent.
+//
+// UnixMilli takes the deadline's WALL reading, so this is only right because
+// every anchor carries the wall clock as of receipt: ReceivedAt is a plain
+// time.Now(), and RequestedAt is derived from it by the request's monotonic
+// age (websocket.leaseRequestedAt), never from the agent's start time.
+func withResolvedLeaseDeadlines(msg websocket.RevocationLeaseMessage, expiresAt, hardDeadline time.Time) websocket.RevocationLeaseMessage {
+	msg.ExpiresAtUnixMs, msg.HardDeadlineUnixMs = 0, 0
+	if !expiresAt.IsZero() {
+		msg.ExpiresAtUnixMs = expiresAt.UnixMilli()
+	}
+	if !hardDeadline.IsZero() {
+		msg.HardDeadlineUnixMs = hardDeadline.UnixMilli()
+	}
+	msg.ExpiresInMs, msg.HardDeadlineInMs = 0, 0
+	return msg
+}
+
 // forwardRevocationLeaseToHelper relays a lease answer over IPC to the helper
-// that owns the session, if any. A failure is logged, not escalated: the
-// helper's own watchdog is authoritative and stops the session at
-// expiresAt+grace once answers stop arriving.
+// that owns the session, if any. Its deadlines must already be resolved to
+// this device's clock (withResolvedLeaseDeadlines). A failure is logged, not
+// escalated: the helper's own watchdog is authoritative and stops the session
+// at expiresAt+grace once answers stop arriving.
 func (h *Heartbeat) forwardRevocationLeaseToHelper(msg websocket.RevocationLeaseMessage) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -2004,7 +2196,7 @@ func (h *Heartbeat) handleUserHelperMessage(session *sessionbroker.Session, env 
 			log.Warn("invalid desktop lease renew payload", "error", err.Error())
 			return
 		}
-		if !desktopSessionIDPattern.MatchString(renew.SessionID) {
+		if !desktopSessionIDPattern().MatchString(renew.SessionID) {
 			log.Warn("dropping desktop lease renew with invalid session ID",
 				"sessionId", renew.SessionID, "helperSession", session.SessionID)
 			return
@@ -2027,7 +2219,7 @@ func (h *Heartbeat) handleUserHelperMessage(session *sessionbroker.Session, env 
 			log.Warn("invalid desktop peer disconnect payload", "error", err.Error())
 			return
 		}
-		if !desktopSessionIDPattern.MatchString(notice.SessionID) {
+		if !desktopSessionIDPattern().MatchString(notice.SessionID) {
 			log.Warn("dropping desktop peer disconnect with invalid session ID",
 				"sessionId", notice.SessionID, "helperSession", session.SessionID)
 			return
@@ -2045,7 +2237,7 @@ func (h *Heartbeat) handleUserHelperMessage(session *sessionbroker.Session, env 
 			log.Warn("invalid desktop clipboard summary payload", "error", err.Error())
 			return
 		}
-		if !desktopSessionIDPattern.MatchString(notice.SessionID) {
+		if !desktopSessionIDPattern().MatchString(notice.SessionID) {
 			log.Warn("dropping desktop clipboard summary with invalid session ID",
 				"sessionId", notice.SessionID, "helperSession", session.SessionID)
 			return
@@ -2245,7 +2437,7 @@ func (h *Heartbeat) sendDesktopDisconnectNotification(sessionID, reason string) 
 	if h.wsClient == nil {
 		return
 	}
-	if !desktopSessionIDPattern.MatchString(sessionID) {
+	if !desktopSessionIDPattern().MatchString(sessionID) {
 		log.Warn("refusing to send desktop disconnect notification with invalid session ID", "sessionId", sessionID)
 		return
 	}
@@ -2314,14 +2506,39 @@ func bootstrapThenListenWithRetry(ctx context.Context, bootstrap func() error, l
 	}
 }
 
+// startSessionServices starts the services that sit beside the helper session
+// broker. Called by Start before the session collector starts.
+func (h *Heartbeat) startSessionServices() {
+	if h.sessionBroker != nil {
+		h.startDarwinDesktopWatcher()
+		h.startSessionBannerSweep()
+		// Linux + desktop_wayland_helper only; a no-op otherwise.
+		h.startLinuxDesktopHelperManager()
+	}
+	// Linux only: breeze group membership from logind's graphical sessions.
+	// It runs with or without a broker: a Linux agent started while a
+	// display socket exists has no broker in this run, and the group must
+	// still be right for the helpers of later runs. Before sessionCol.Start,
+	// which feeds it session events.
+	h.startLinuxIPCGroupReconciler()
+}
+
 func (h *Heartbeat) Start() {
 	h.startHardwareHealth()
 	h.startContainment()
 	h.startTimeSync()
 	h.startWorkloads()
+	h.startWake()
+	// #12580: keep the Windows user-helper logon task registered.
+	h.startUserHelperTaskRepair()
 	h.startPamReconciliationRetryLoop()
 	// #8971: deliver the user's PAM declines to the server (outbox drain).
 	go h.runPamWithdrawDrain()
+
+	// #8318 — know whether a staged reattach set is on disk before the
+	// credential and certificate work below starts, so none of it runs on an
+	// unprimed view of the reattach (a new token rotation waits on one).
+	h.primeRebindState()
 
 	// Issue #2621 — before the first heartbeat, finish any credential rotation
 	// that was interrupted between the durable disk write and the server
@@ -2344,6 +2561,10 @@ func (h *Heartbeat) Start() {
 	// first. See maybeSelfInitiateCertRenewal.
 	go h.maybeSelfInitiateCertRenewal()
 
+	// #8318 — resume a reattach a previous process left mid-flight (§6.6);
+	// its state was primed above.
+	h.rebind.running.Go(h.resumeRebind)
+
 	// #11065 — after a firmware update's reboot, report BitLocker and the BIOS
 	// version once. A no-op when nothing is pending.
 	go h.verifyOemUpdates()
@@ -2354,6 +2575,12 @@ func (h *Heartbeat) Start() {
 	// (service_windows.go) for instant notification; the lifecycle manager
 	// also runs a slow reconcile tick as a safety net for helper crashes
 	// and early-boot edge cases.
+	// #13358 — Linux: record signed-in users' helpers still running the
+	// binary a self-update replaced, before the broker listens (they would be
+	// refused and exit), then move them onto the new one. A no-op elsewhere.
+	if h.sessionBroker != nil {
+		sessionbroker.StartStaleUserHelperRelaunch(h.stopChan)
+	}
 	var lifecycle *sessionbroker.HelperLifecycleManager
 	if h.scmSessionCh != nil && h.sessionBroker != nil {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -2370,10 +2597,7 @@ func (h *Heartbeat) Start() {
 	} else if h.sessionBroker != nil {
 		go h.sessionBroker.Listen(h.stopChan)
 	}
-	if h.sessionBroker != nil {
-		h.startDarwinDesktopWatcher()
-		h.startSessionBannerSweep()
-	}
+	h.startSessionServices()
 	if h.promptHost != nil {
 		promptCtx, promptCancel := context.WithCancel(context.Background())
 		go func() { <-h.stopChan; promptCancel() }()
@@ -2476,6 +2700,15 @@ func (h *Heartbeat) Start() {
 	for {
 		select {
 		case <-ticker.C:
+			// #8318 — drive a staged reattach before the auth-dead skip: an
+			// agent whose confirm committed with its answer lost is one whose
+			// source credentials are now refused. Once the reattached identity
+			// is on disk this process holds retired credentials; it only waits
+			// for its restart.
+			h.tickRebind()
+			if h.rebindOwnsIdentity() {
+				continue
+			}
 			// Issue #2621 — retry an unfinished credential rotation on every tick
 			// while one is outstanding. This runs BEFORE the auth-dead skip on
 			// purpose: if the server already promoted but the confirmation
@@ -2506,6 +2739,13 @@ func (h *Heartbeat) Start() {
 				continue
 			}
 			h.sendHeartbeatWithWatchdog()
+			// #8318 D-1a: while the device waits for assignment every route
+			// below is refused; schedule nothing and stamp no cadence gate,
+			// so all of them are due the moment it is assigned
+			// (parked_mode.go).
+			if h.isParked() {
+				continue
+			}
 			now := time.Now()
 			patchRouteReady := h.loopReady("PUT", h.agentRouteURL("patches/pending")) // W09: before the claim; outside h.mu
 			// Send inventory every 15 minutes
@@ -2657,6 +2897,8 @@ func (h *Heartbeat) DrainAndWait(ctx context.Context) {
 	h.stopHardwareHealth()
 	h.stopTimeSync()
 	h.stopWorkloads()
+	h.stopWake()
+	h.stopHpWarrantyObserve()
 	log.Info("draining in-flight commands and inventory goroutines")
 	// Both pools share ctx's deadline: their tasks run concurrently, so
 	// draining them in turn still bounds the whole wait by that deadline.
@@ -2688,12 +2930,26 @@ func (h *Heartbeat) Stop() {
 		h.stopHardwareHealth()
 		h.stopTimeSync()
 		h.stopWorkloads()
+		h.stopWake()
+		h.stopHpWarrantyObserve()
 		shutdownTimeout := h.shutdownTimeout
 		if shutdownTimeout <= 0 {
 			shutdownTimeout = 5 * time.Second
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
+
+		if h.principalTokens != nil {
+			h.principalTokens.shutdown(ctx)
+		}
+
+		// Linux desktop helpers (#12117) are stopped first and synchronously
+		// (bounded to 5 s): every unit is collected and every hosted desktop
+		// session reported ended while the broker and the API link are still
+		// up, and nothing is respawned while the broker closes.
+		if m := h.linuxDesktopHelpers.Load(); m != nil {
+			m.Shutdown()
+		}
 
 		if h.stopBrokerAcceptingAndWait != nil {
 			if err := h.stopBrokerAcceptingAndWait(ctx); err != nil {
@@ -2779,7 +3035,12 @@ func (h *Heartbeat) sendMonitoringResults(results []monitoring.CheckResult) {
 	url := h.monitoringResultsURL()
 	if !h.loopReady("PUT", url) {
 		// Point-in-time results: a deferred cycle drops them, as a shed would.
-		log.Info("monitoring results dropped: route deferred by server Retry-After", "count", len(results))
+		// While parked every cycle is refused: Debug, so parking logs once.
+		logAt := log.Info
+		if h.isParked() {
+			logAt = log.Debug
+		}
+		logAt("monitoring results dropped: "+h.loopRefusalReason(), "count", len(results))
 		return
 	}
 	headers := http.Header{
@@ -2812,6 +3073,11 @@ func (h *Heartbeat) sendMonitoringResults(results []monitoring.CheckResult) {
 //   - hardware / patch:   daily (or configured), dispatched from the tick gate
 //   - security / sessions: every 5 minutes, dispatched from their own tick gates
 func (h *Heartbeat) sendInventory() {
+	if h.isParked() {
+		// Refused while parked; nothing is collected. Re-run on assignment.
+		log.Debug("inventory skipped: device awaiting assignment")
+		return
+	}
 	fns := []func(){
 		h.sendSoftwareInventory,
 		h.sendDiskInventory,
@@ -2849,7 +3115,7 @@ func (h *Heartbeat) authHeader() string {
 func (h *Heartbeat) sendInventoryData(endpoint string, payload any, label string) error {
 	url := fmt.Sprintf("%s/api/v1/agents/%s/%s", h.serverURL(), h.config.AgentID, endpoint)
 	if !h.loopReady("PUT", url) {
-		return ErrDeferred
+		return h.deferredErr()
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -2876,6 +3142,11 @@ func (h *Heartbeat) sendInventoryData(endpoint string, payload any, label string
 			parent = upload.ctx
 		}
 	}
+	if endpoint == "wake-status" {
+		if upload, ok := payload.(wakeUpload); ok && upload.ctx != nil {
+			parent = upload.ctx
+		}
+	}
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 
@@ -2895,6 +3166,8 @@ func (h *Heartbeat) sendInventoryData(endpoint string, payload any, label string
 		}
 		log.Debug("inventory sent", "label", label)
 		return nil
+	} else if h.noteParkedRefusal(resp) {
+		log.Debug("inventory send refused: device awaiting assignment", "label", label)
 	} else {
 		log.Warn("inventory send failed", "label", label, "status", resp.StatusCode)
 	}
@@ -3090,6 +3363,8 @@ func (h *Heartbeat) sendProcessSample() {
 
 	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
 		log.Debug("process sample sent", "count", len(entries))
+	} else if h.noteParkedRefusal(resp) {
+		log.Debug("process sample refused: device awaiting assignment")
 	} else {
 		log.Warn("process sample send failed", "status", resp.StatusCode)
 	}
@@ -3104,7 +3379,7 @@ func (h *Heartbeat) submitPeripheralEvents(events []peripheral.PeripheralEvent) 
 
 	url := fmt.Sprintf("%s/api/v1/agents/%s/peripherals/events", h.serverURL(), h.config.AgentID)
 	if !h.loopReady("PUT", url) {
-		return ErrDeferred
+		return h.deferredErr()
 	}
 	headers := http.Header{
 		"Content-Type":  {"application/json"},
@@ -3131,6 +3406,14 @@ func (h *Heartbeat) sendHardwareInventory() {
 	// Launched as a bare goroutine; without this a panic takes down the process.
 	defer observability.Recoverer("heartbeat.hardwareInventory")
 
+	if h.isParked() {
+		// The hardware route is refused while parked and re-run on
+		// assignment, but TPM attestation is on the parked allow-list: a
+		// parked reattach source must still be able to prove its key.
+		log.Debug("hardware inventory skipped: device awaiting assignment")
+		h.maybeAttestTPM(h.tpmAvailability())
+		return
+	}
 	collectHW := h.hardwareCollectFn
 	if collectHW == nil {
 		collectHW = h.hardwareCol.CollectHardware
@@ -3146,12 +3429,14 @@ func (h *Heartbeat) sendHardwareInventory() {
 	// on the 15-minute change-tracker tick and at enrollment. It is collected
 	// independently: on any failure the `memory` key is omitted (the API then
 	// keeps what it stored) and base hardware still goes out.
-	payload := hardwareInventoryPayload{HardwareInfo: hw, Memory: h.collectMemoryModules()}
+	tpmAvailable := h.tpmAvailability()
+	payload := hardwareInventoryPayload{HardwareInfo: hw, Memory: h.collectMemoryModules(), TPMAvailable: tpmAvailable}
 	label := "hardware"
 	if payload.Memory != nil {
 		label = fmt.Sprintf("hardware (%d memory slots)", len(payload.Memory.Modules))
 	}
 	_ = h.sendInventoryData("hardware", payload, label)
+	h.maybeAttestTPM(tpmAvailable)
 }
 
 // hardwareInventoryPayload is the PUT /agents/:id/hardware body: the base
@@ -3160,6 +3445,9 @@ func (h *Heartbeat) sendHardwareInventory() {
 type hardwareInventoryPayload struct {
 	*collectors.HardwareInfo
 	Memory *collectors.MemoryInfo `json:"memory,omitempty"`
+	// TPMAvailable: whether a TPM 2.0 answers here (#8318 T1); omitted when
+	// the probe could not tell.
+	TPMAvailable *bool `json:"tpmAvailable,omitempty"`
 }
 
 const defaultMemoryCollectTimeout = 45 * time.Second
@@ -3798,6 +4086,17 @@ func (h *Heartbeat) applyConfigUpdate(update map[string]any) {
 		h.applyRequireManifestSigningKeyIDConfig(rmskRaw)
 	}
 
+	// Server-side TPM attestation switch (#8318 T1). Key absent = no change
+	// (an older API: the switch stays off). Must stay above the policy-probe
+	// early return below.
+	tpmRaw, hasTPM := update["tpm_attestation_enabled"]
+	if !hasTPM {
+		tpmRaw, hasTPM = update["tpmAttestationEnabled"]
+	}
+	if hasTPM {
+		h.applyTPMAttestationConfig(tpmRaw)
+	}
+
 	// Server-side ECH kill switch (#8869). Key absent = no change. Must stay
 	// above the policy-probe early return below.
 	echRaw, hasECH := update["ech_enabled"]
@@ -3852,6 +4151,10 @@ func (h *Heartbeat) applyConfigUpdate(update map[string]any) {
 	if hasWI {
 		h.applyWorkloadInventoryConfig(wiRaw)
 	}
+
+	// Apply wake_on_lan_settings (readiness collection; writes inactive). Same rule:
+	// above the policy-probe early return. An absent block changes nothing.
+	h.applyWakeOnLanFromUpdate(update)
 
 	registryRaw, hasRegistry := update["policy_registry_state_probes"]
 	if !hasRegistry {
@@ -4102,6 +4405,12 @@ func (h *Heartbeat) sendPatchInventory() {
 	// Launched as a bare goroutine; without this a panic takes down the process.
 	defer observability.Recoverer("heartbeat.patchInventory")
 
+	if h.isParked() {
+		// Refused while parked: no scan, no failed-send retry. Re-run on
+		// assignment.
+		log.Debug("patch inventory skipped: device awaiting assignment")
+		return
+	}
 	pendingItems, installedItems, coveredSources, err := h.collectPatchInventory()
 	if err != nil {
 		log.Warn("patch inventory collection warning", "error", err.Error())
@@ -4296,7 +4605,7 @@ func (h *Heartbeat) collectPatchInventory() ([]map[string]any, []map[string]any,
 		}
 
 		if scanErr != nil && installedErr != nil {
-			return pendingItems, installedItems, coveredSources, fmt.Errorf("patch scan failed: %v; installed scan failed: %v", scanErr, installedErr)
+			return pendingItems, installedItems, coveredSources, fmt.Errorf("patch scan failed: %w; installed scan failed: %w", scanErr, installedErr)
 		}
 		if scanErr != nil {
 			return pendingItems, installedItems, coveredSources, scanErr
@@ -4462,6 +4771,24 @@ func (h *Heartbeat) wingetUserScopeStatus() (patching.UserScanStatus, bool) {
 		return patching.UserScanStatus{}, false
 	}
 	return scanner.LastUserScan(), true
+}
+
+// wingetMachineScanFailure is the sanitized reason the last SYSTEM machine-scope
+// winget scan failed, or "" when it succeeded or no winget provider is
+// registered (#12835).
+func (h *Heartbeat) wingetMachineScanFailure() string {
+	if h.patchMgr == nil {
+		return ""
+	}
+	provider, ok := h.patchMgr.GetProvider("winget")
+	if !ok {
+		return ""
+	}
+	reporter, ok := provider.(patching.MachineScanReporter)
+	if !ok {
+		return ""
+	}
+	return reporter.LastMachineScanFailure()
 }
 
 func (h *Heartbeat) installedPatchesToMaps(patches []patching.InstalledPatch) []map[string]any {
@@ -4858,7 +5185,9 @@ func (h *Heartbeat) sendBootPerformance(metrics *collectors.BootPerformanceMetri
 		return
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+	if h.noteParkedRefusal(resp) {
+		log.Debug("boot performance refused: device awaiting assignment")
+	} else if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		log.Warn("boot performance upload returned non-success",
 			"status", resp.StatusCode,
@@ -4912,6 +5241,10 @@ func (h *Heartbeat) sendReliabilityMetrics(sentAt time.Time) {
 	}
 	defer resp.Body.Close()
 
+	if h.noteParkedRefusal(resp) {
+		log.Debug("reliability metrics refused: device awaiting assignment")
+		return
+	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		log.Warn("reliability metrics upload returned non-success",
@@ -5133,6 +5466,40 @@ func controlPlaneComponent(st ech.HostStatus) (status health.Status, message str
 	}
 }
 
+// classifiedSendFailure is the heartbeat health component's message for a
+// failed send (#8868): what answered in place of the control plane, when the
+// error is positive evidence of an interceptor, else err.Error() unchanged.
+// st is the dialer's status for the host; its evidence adds the filter's
+// Location host when it is current and of the same class as err.
+func classifiedSendFailure(err error, st ech.HostStatus) string {
+	ev, ok := ech.ErrorEvidence(err, time.Time{})
+	if !ok {
+		return err.Error()
+	}
+	if cur := st.Evidence; !cur.IsZero() && cur.SeenAt.After(st.LastPlainSuccessAt) &&
+		cur.Kind.PlaintextSignature() == ev.Kind.PlaintextSignature() {
+		if ev.Kind == ech.BlockPlaintextUnknown || cur.Kind == ev.Kind {
+			ev = cur
+		}
+	}
+	switch ev.Kind {
+	case ech.BlockCaptivePortal:
+		return "control plane held by a captive portal"
+	case ech.BlockUntrustedCertificate:
+		issuer := ev.CertIssuer
+		if issuer == "" {
+			issuer = "unknown"
+		}
+		return "control plane certificate not trusted (issuer: " + issuer + ")"
+	default:
+		detail := ev.LocationHost
+		if detail == "" {
+			detail = "no detail"
+		}
+		return "control plane blocked by a network security filter (" + detail + ")"
+	}
+}
+
 // serverHost returns raw's hostname (no port), or "" when raw does not parse.
 func serverHost(raw string) string {
 	u, err := neturl.Parse(raw)
@@ -5146,7 +5513,16 @@ func serverHost(raw string) string {
 // control plane and records the control_plane health component, but only when
 // (status, message) changed since the last beat.
 func (h *Heartbeat) observeControlPlane() ech.HostStatus {
-	st := ech.Shared().Status(serverHost(h.serverURL()))
+	primary := serverHost(h.serverURL())
+	st := ech.Shared().Status(primary)
+	// Primary first: the tracker keeps one active episode. An episode for a
+	// host that is neither primary nor backup any more is closed first.
+	backup := serverHost(h.backupServerURL())
+	h.blocks.ForgetOtherHosts(primary, backup)
+	h.blocks.Observe(primary, st)
+	if backup != "" && backup != primary {
+		h.blocks.Observe(backup, ech.Shared().Status(backup))
+	}
 	status, message := controlPlaneComponent(st)
 	h.mu.Lock()
 	changed := status != h.lastControlPlaneStatus || message != h.lastControlPlaneMessage
@@ -5472,6 +5848,11 @@ func (h *Heartbeat) beatSkipReason() string {
 	if h.identityIntakePaused() {
 		return "restarting to apply a server-assigned identity"
 	}
+	// #8318 — the identity on disk is the reattached one; the credentials in
+	// memory are the retired source's.
+	if h.rebindOwnsIdentity() {
+		return "restarting to apply a reattached identity"
+	}
 	return ""
 }
 
@@ -5515,8 +5896,10 @@ func (h *Heartbeat) sendHeartbeat() {
 		updateRelocationFDAHealth(h.healthMon, defaultRelocationFDAProbe())
 	}
 
-	// Before the snapshot so this beat's control_plane component is current.
+	// Before the snapshot so this beat's control_plane and server_connection
+	// components are current.
 	echStatus := h.observeControlPlane()
+	h.observeServerConnection()
 
 	healthSnapshot := h.healthMon.Snapshot(health.SnapshotMetadata{
 		DeviceID:         h.config.DeviceID,
@@ -5540,7 +5923,7 @@ func (h *Heartbeat) sendHeartbeat() {
 		// so it always declares version 1. Unconditional (not gated on any
 		// runtime check): the enforcement is compiled in, not a runtime
 		// toggle.
-		SecurityCapabilities: compiledSecurityCapabilities(),
+		SecurityCapabilities: h.securityCapabilitiesForBeat(),
 		Containment:          h.containmentReport(),
 		ReportedIdentity:     h.reportIdentityForBeat(),
 		// #8382 — why the last identity assertion was refused, once.
@@ -5698,6 +6081,18 @@ func (h *Heartbeat) postHeartbeat(baseURL string, payload *HeartbeatPayload) boo
 // the control plane that actually issued them.
 func (h *Heartbeat) doHeartbeatPost(baseURL string, payload *HeartbeatPayload) (*HeartbeatResponse, bool) {
 	payload.ServerURL = baseURL
+	// A backup probe may reuse a payload. Recheck the installed build on every POST.
+	caps := &payload.SecurityCapabilities
+	caps.AssistPrincipalProtocolVersion = 0
+	caps.AssistRevisionsProtocolVersion = 0
+	if h.principalTokens != nil && h.principalTokens.capable() {
+		caps.AssistPrincipalProtocolVersion = assistPrincipalProtocolCurrent
+		caps.AssistRevisionsProtocolVersion = 1
+	}
+	// Fresh per POST: the backup probe reuses the primary's payload and must
+	// carry the episode the primary's failure just started (#8868).
+	sentBlock := h.blocks.Report()
+	payload.ControlPlaneBlock = sentBlock
 	body, err := json.Marshal(payload)
 	if err != nil {
 		log.Error("failed to marshal heartbeat", "error", err.Error())
@@ -5713,14 +6108,30 @@ func (h *Heartbeat) doHeartbeatPost(baseURL string, payload *HeartbeatPayload) (
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
+	host := serverHost(baseURL)
 	resp, err := httputil.Do(ctx, h.httpClient(), "POST", url, body, headers, h.retryCfg)
 	if err != nil {
 		log.Error("failed to send heartbeat", "server", baseURL, "error", err.Error())
-		h.healthMon.Update("heartbeat", health.Unhealthy, err.Error())
+		// #8868: the dialer's evidence from this failure first (it carries
+		// the filter's Location host), then the error itself (the proxy path
+		// bypasses the dialer). Both feed one episode.
+		st := ech.Shared().Status(host)
+		h.blocks.Observe(host, st)
+		h.blocks.ObserveRequestError(host, err)
+		h.healthMon.Update("heartbeat", health.Unhealthy, classifiedSendFailure(err, st))
 		// #8934: the server answered, it is just overloaded — the loop is
 		// alive, and the watchdog must not restart it for that.
 		if status, ok := serverOverloadAnswer(err); ok {
 			h.noteServerUnavailableLiveness(status)
+		}
+		// #8868: a network filter is answering for the control plane. The
+		// loop is alive and a restart cannot lift the filter (and would drop
+		// the dialer's ECH mode), so hold the watchdog's restart: on this
+		// failure's own signature, or on another error (an ECH attempt timing
+		// out) while the host's plaintext episode is fresh. An untrusted
+		// certificate never holds.
+		if ech.IsFilterSignature(err) || h.blocks.HoldsRestart(host) {
+			h.noteControlPlaneBlockedLiveness()
 		}
 		return nil, false
 	}
@@ -5733,14 +6144,27 @@ func (h *Heartbeat) doHeartbeatPost(baseURL string, payload *HeartbeatPayload) (
 			h.authMon.RecordAuthFailure()
 		}
 		h.noteAuthRejectedLiveness()
+		// #8318 — with a staged reattach set on disk, a confirm may have
+		// committed and retired these credentials: replay it and probe.
+		h.noteSourceCredentialsRejected()
 		return nil, false
 	}
 
 	if resp.StatusCode == http.StatusForbidden {
-		// Decommissioned / quarantined / tenant-inactive. Not counted by the
-		// auth monitor (unchanged), but it is still "running, rejected by the
-		// server", which a watchdog restart cannot fix (#2796).
+		// Decommissioned / quarantined / tenant-inactive. It is "running,
+		// rejected by the server", which a watchdog restart cannot fix (#2796).
 		h.noteAuthRejectedLiveness()
+		// #12714: a removed device whose uninstall drain is over gets this
+		// refusal on every request, for good, unless it is restored. Count it
+		// like a 401 so the shared auth monitor backs the agent off (to one
+		// request per 30 minutes) instead of letting it call at full cadence
+		// forever; a restore heals on the next backoff-gated retry. Other 403s
+		// stay uncounted, as before.
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, decommissionedRefusalMaxBody))
+		if isDecommissionedRefusal(body) && h.authMon != nil {
+			log.Warn("heartbeat refused: device has been decommissioned", "server", baseURL)
+			h.authMon.RecordAuthFailure()
+		}
 	}
 
 	if resp.StatusCode != http.StatusOK {
@@ -5753,6 +6177,16 @@ func (h *Heartbeat) doHeartbeatPost(baseURL string, payload *HeartbeatPayload) (
 	if h.authMon != nil {
 		h.authMon.RecordSuccess()
 	}
+	// #8868: a 200 is acceptance. Without ECH it proves the host is reachable
+	// directly (clears its episode); a cleared episode this beat carried is
+	// now delivered and can go.
+	h.blocks.ObserveReached(host, ech.Shared().Status(host).ECHActive)
+	h.blocks.MarkDelivered(sentBlock)
+	h.clearControlPlaneBlockedLatch()
+	// #8318 — this process's credentials are proven current: a staged
+	// reattach set the server ended can go, and a reattached identity that
+	// has now authenticated no longer needs its staged set.
+	h.noteCredentialsCurrent()
 
 	// Update state file with latest heartbeat timestamp so the watchdog
 	// can detect stale heartbeats.
@@ -5949,12 +6383,22 @@ func (h *Heartbeat) acknowledgeRollbackObservation(id string) {
 }
 
 func (h *Heartbeat) processHeartbeatResponse(response *HeartbeatResponse) {
+	// #8318 D-1a: a parked beat enters the parked state before anything this
+	// response triggers can call a refused route; a full beat leaves it after
+	// the response is applied, so the resumed sends see its configuration.
+	if response.Parked {
+		h.observeParkedBeat(true)
+	} else {
+		defer h.observeParkedBeat(false)
+	}
 	h.reconcileContainment(response.Containment)
 	// First: a scope change purges the old MSP's prompt list entries and
 	// replaces the identity before anything else in this response can create
 	// or replay a prompt (spec §3.6).
 	h.applyPromptIdentity(response)
 	h.applyPromptHostSettings(response)
+	h.applyAssistIdentity(response)
+	h.principalTokens.applyAssistRevisions(response.AssistRevisions)
 	h.ackNetworkContext(response.NetworkContextReceipt)
 	// Bare-metal recovery W04a: only clear the marker once the server has
 	// actually acked it — a failed/lost beat must resend it next time.
@@ -6070,6 +6514,17 @@ func (h *Heartbeat) processHeartbeatResponse(response *HeartbeatResponse) {
 	identityRestarting := h.applyIdentityAssertion(identityAssertion)
 
 	rollbackActive := rollbackInResponse || h.rollbackInProgress()
+
+	// #8318 — the signed reattach directive, after the pin above for the same
+	// reason as the identity assertion. Not while a restart for an identity
+	// or a rollback is pending: the directive comes on every beat. While a
+	// reattach is in flight no NEW token rotation starts (see
+	// rebindInProgress); the server re-signals it later.
+	directiveAccepted := h.handleRebindDirective(response.Rebind, identityRestarting || rollbackActive)
+	// A verified directive starts the flow on its own goroutine, so the staged
+	// set may not be on disk yet: hold rotation for this beat too. One this
+	// agent will not act on (unverifiable, ended, support mode) holds nothing.
+	rebindHold := h.rebindInProgress() || directiveAccepted
 	// Process any commands via worker pool
 	for _, cmd := range response.Commands {
 		if !h.accepting.Load() {
@@ -6121,8 +6576,8 @@ func (h *Heartbeat) processHeartbeatResponse(response *HeartbeatResponse) {
 	}
 
 	// Handle proactive bearer-token rotation before the token becomes stale.
-	if identityRestarting {
-		// Re-signaled after the restart.
+	if identityRestarting || rebindHold {
+		// Re-signaled after the restart, or once the reattach is resolved.
 	} else if response.RotateToken {
 		go h.handleTokenRotation()
 	} else if !response.ConfirmTokenRotation && h.maybeStartOwedHelperTokenRotation(time.Now()) {
@@ -6420,6 +6875,10 @@ func (h *Heartbeat) maybeSelfInitiateCertRenewal() {
 	if !mtls.IsExpired(certExpires) && !mtls.ExpiresWithin(certExpires, selfInitiatedRenewalLeadTime) {
 		return
 	}
+	// #8318 D-1a: hourly, not every tick, while parked (parked_mode.go).
+	if !mtls.IsExpired(certExpires) && !h.parkedSelfRenewAllowed(time.Now()) {
+		return
+	}
 
 	if !h.certRenewing.CompareAndSwap(false, true) {
 		return
@@ -6634,18 +7093,25 @@ func (h *Heartbeat) promoteLegacyCertImmediately(m *api.MtlsCertData) {
 
 	token := h.secureToken.Reveal()
 	h.mu.Lock()
+	prevCertPEM, prevKeyPEM, prevExpires := h.config.MtlsCertPEM, h.config.MtlsKeyPEM, h.config.MtlsCertExpires
 	h.config.MtlsCertPEM = m.Certificate
 	h.config.MtlsKeyPEM = m.PrivateKey
 	h.config.MtlsCertExpires = m.ExpiresAt
 	h.config.AuthToken = token
-	err = config.SaveTo(h.config, config.ActiveConfigFile())
+	err = h.saveConfigLocked()
 	h.config.AuthToken = ""
-	if err != nil {
+	if errors.Is(err, errRebindOwnsIdentity) {
+		h.config.MtlsCertPEM, h.config.MtlsKeyPEM, h.config.MtlsCertExpires = prevCertPEM, prevKeyPEM, prevExpires
+	} else if err != nil {
 		// Clear expires so the next heartbeat re-triggers renewal.
 		h.config.MtlsCertExpires = ""
 	}
 	h.mu.Unlock()
 
+	if errors.Is(err, errRebindOwnsIdentity) {
+		logSkippedStaleSave("a renewed mTLS certificate (legacy server)")
+		return
+	}
 	if err != nil {
 		log.Error("failed to save renewed mTLS cert -- renewal will be re-attempted", "error", err.Error())
 		return
@@ -6681,7 +7147,7 @@ func (h *Heartbeat) stagePendingMTLSCert(renewResp *api.RenewCertV2Response) {
 	h.config.PendingMTLSCertificateID = renewResp.CertificateID
 	h.config.PendingMTLSExpiresAt = activationExpiresAt
 	h.config.AuthToken = token
-	saveErr := config.SaveTo(h.config, config.ActiveConfigFile())
+	saveErr := h.saveConfigLocked()
 	h.config.AuthToken = ""
 	if saveErr != nil {
 		h.config.PendingMTLSCertificate = ""
@@ -6691,6 +7157,10 @@ func (h *Heartbeat) stagePendingMTLSCert(renewResp *api.RenewCertV2Response) {
 	}
 	h.mu.Unlock()
 
+	if errors.Is(saveErr, errRebindOwnsIdentity) {
+		logSkippedStaleSave("a pending mTLS certificate")
+		return
+	}
 	if saveErr != nil {
 		log.Error("mTLS renewal aborted — pending certificate could not be durably persisted; continuing on the existing certificate",
 			"error", saveErr.Error())
@@ -6896,7 +7366,7 @@ func (h *Heartbeat) promotePendingMTLSCert(certPEM, keyPEM string) {
 	h.config.PendingMTLSCertificateID = ""
 	h.config.PendingMTLSExpiresAt = time.Time{}
 	h.config.AuthToken = token
-	saveErr := config.SaveTo(h.config, config.ActiveConfigFile())
+	saveErr := h.saveConfigLocked()
 	h.config.AuthToken = ""
 	if saveErr != nil {
 		h.config.MtlsCertPEM = prevCertPEM
@@ -6909,6 +7379,10 @@ func (h *Heartbeat) promotePendingMTLSCert(certPEM, keyPEM string) {
 	}
 	h.mu.Unlock()
 
+	if errors.Is(saveErr, errRebindOwnsIdentity) {
+		logSkippedStaleSave("a confirmed mTLS certificate")
+		return
+	}
 	if saveErr != nil {
 		// The server has ALREADY confirmed/promoted this certificate — only
 		// our local disk write failed. Both in-memory and on-disk state have
@@ -6952,7 +7426,7 @@ func (h *Heartbeat) clearPendingMTLSCert() {
 	h.config.PendingMTLSCertificateID = ""
 	h.config.PendingMTLSExpiresAt = time.Time{}
 	h.config.AuthToken = token
-	err := config.SaveTo(h.config, config.ActiveConfigFile())
+	err := h.saveConfigLocked()
 	h.config.AuthToken = ""
 	if err != nil {
 		h.config.PendingMTLSCertificate = prevPendingCert
@@ -6962,6 +7436,10 @@ func (h *Heartbeat) clearPendingMTLSCert() {
 	}
 	h.mu.Unlock()
 
+	if errors.Is(err, errRebindOwnsIdentity) {
+		logSkippedStaleSave("a discarded pending mTLS certificate")
+		return
+	}
 	if err != nil {
 		log.Error("failed to clear expired pending mTLS certificate from disk; will retry on the next tick", "error", err.Error())
 		h.pendingMTLSCertOnDisk.Store(true)
@@ -7409,6 +7887,12 @@ func (h *Heartbeat) handleHelperSessionAuthenticated(session *sessionbroker.Sess
 	// Assist helper. Independent of the token push below.
 	h.replayEndpointMessages(session)
 	h.replayChat(session)
+	h.announceRestoredRestart()
+	// Per-person credential (#13240 W04): its own eligibility and console
+	// rules live in principal_tokens.go and OwnerKeyForSession.
+	if h.principalTokens != nil {
+		h.principalTokens.sessionAuthenticated(session)
+	}
 	if session == nil || !shouldPushHelperToken(session.AllowedScopes) {
 		return
 	}
@@ -7454,6 +7938,13 @@ func (h *Heartbeat) processCommand(cmd Command) {
 	result := h.runTrackedCommand(cmd)
 
 	if result.Status == "duplicate" {
+		return
+	}
+	// #11154: another process reports this result. The journal entry is left
+	// in place on purpose (no End): if that process fails and this agent comes
+	// back, the restart reports the command failed.
+	if result.Status == tools.StatusResultHandedOff {
+		log.Info("command result handed to another process; not submitting it", logging.KeyCommandID, cmd.ID)
 		return
 	}
 
@@ -7598,7 +8089,11 @@ func (h *Heartbeat) HandleCommand(wsCmd websocket.Command) websocket.CommandResu
 	}
 
 	result, executed := h.executeCommandViaPoolReportingDelivery(cmd)
-	if executed && result.Status != "duplicate" {
+	// #11154: another process reports a handed-off result. No hand-off is
+	// armed, so the journal entry survives, and nothing is submitted here; the
+	// websocket client drops the marker it is returned.
+	handedOff := result.Status == tools.StatusResultHandedOff
+	if executed && result.Status != "duplicate" && !handedOff {
 		// This delivery ran the command, so its hand-off (the websocket
 		// client's OnResultHandedOff, right after this returns) is the one
 		// that clears the journal entry (#8296).
@@ -7607,7 +8102,7 @@ func (h *Heartbeat) HandleCommand(wsCmd websocket.Command) websocket.CommandResu
 
 	wsResult := toWSCommandResult(cmd.ID, result)
 
-	if result.Status != "duplicate" && !isEphemeralCommand(cmd.Type) && !isWSDirectOnlyCommand(cmd.Type) {
+	if result.Status != "duplicate" && !handedOff && !isEphemeralCommand(cmd.Type) && !isWSDirectOnlyCommand(cmd.Type) {
 		go func() {
 			if err := h.submitCommandResult(cmd.ID, result); err != nil {
 				log.Error("failed to submit command result", logging.KeyCommandID, cmd.ID, "error", err.Error())
@@ -7645,6 +8140,9 @@ func (h *Heartbeat) executeCommandViaPoolReportingDelivery(cmd Command) (result 
 		return h.runTrackedCommand(cmd), true
 	}
 
+	// Before the pool: a verification's wait in its lane comes out of its
+	// budget (#11813).
+	cmd = h.stampVerificationReceipt(cmd)
 	pool := h.commandPoolFor(cmd.Type)
 	if pool == nil {
 		return h.executeCommand(cmd), true
@@ -7671,7 +8169,7 @@ func (h *Heartbeat) executeCommandViaPoolReportingDelivery(cmd Command) (result 
 	// permanently shrinks the pool (issue #2387). Ephemeral commands
 	// (terminal/tunnel/desktop data) should complete in milliseconds, so they
 	// get a much shorter tier (issue #2400) — still log-only.
-	warnAfter := h.commandWarnAfter(cmd.Type)
+	warnAfter := h.commandWarnAfterFor(cmd)
 	started := time.Now()
 	watchdog := time.NewTimer(warnAfter)
 	defer watchdog.Stop()
@@ -7713,9 +8211,10 @@ const defaultCommandInFlightWarnAfter = 2 * time.Hour
 
 // defaultEphemeralCommandInFlightWarnAfter is the short watchdog tier for
 // ephemeral commands (isEphemeralCommand: terminal_data, tunnel_data, desktop
-// input, ...). Those handlers hand off to an interactive session and should
-// return in milliseconds, so one stuck for a minute is a wedged interactive
-// path — worth flagging long before the 2h tier would (issue #2400). Log-only,
+// input, http_request, ...). Those handlers hand off to an interactive session
+// and return in milliseconds, or make one bounded round trip (http_request,
+// capped by httpProxyTimeout), so one stuck for a minute is a wedged path —
+// worth flagging long before the 2h tier would (issue #2400). Log-only,
 // exactly like the default tier: it never fails or kills the command.
 const defaultEphemeralCommandInFlightWarnAfter = 60 * time.Second
 
@@ -7736,6 +8235,23 @@ func (h *Heartbeat) commandWarnAfter(cmdType string) time.Duration {
 	return defaultCommandInFlightWarnAfter
 }
 
+// commandWarnAfterFor is commandWarnAfter for a whole command. A
+// backup_verify / backup_test_restore waits on the helper for its own
+// forward timeout, which scales with the snapshot up to
+// backupipc.VerifyMaxCommandTimeout, so it only counts as wedged once that
+// wait is over (never earlier than the default tier). A test override still
+// takes precedence.
+func (h *Heartbeat) commandWarnAfterFor(cmd Command) time.Duration {
+	warnAfter := h.commandWarnAfter(cmd.Type)
+	if h.commandInFlightWarnAfter > 0 || !isBackupVerificationCommand(cmd.Type) {
+		return warnAfter
+	}
+	if forward := backupVerificationForwardTimeout(cmd.Payload); forward > warnAfter {
+		return forward
+	}
+	return warnAfter
+}
+
 // inFlightCommand is one pool-dispatched command currently executing, as
 // tracked for the heartbeat wedge gauges (issue #2400).
 type inFlightCommand struct {
@@ -7751,7 +8267,7 @@ type inFlightCommand struct {
 // and tracking starts when a worker picks the command up, not when it is
 // queued behind a backlog.
 func (h *Heartbeat) runTrackedCommand(cmd Command) tools.CommandResult {
-	key := h.trackInFlight(time.Now(), h.commandWarnAfter(cmd.Type))
+	key := h.trackInFlight(time.Now(), h.commandWarnAfterFor(cmd))
 	defer h.untrackInFlight(key)
 	return h.executeCommand(cmd)
 }
@@ -7840,12 +8356,24 @@ func isWSDirectOnlyCommand(cmdType string) bool {
 	return cmdType == tools.CmdBackupRun
 }
 
+// isEphemeralCommand reports whether a command is a per-request frame bound to
+// a session or tunnel, whose result travels only on the WebSocket:
+// HandleCommand sends no REST result for it, it gets the short watchdog tier,
+// and it is never journaled.
+//
+// http_request (#11464) is one Network Proxy request, one per asset a proxied
+// device web UI loads. The server's in-memory awaiter (agentCommandAwait)
+// takes its result from the WebSocket reply; there is no device_commands row
+// (id http-req-<tunnelId>-<uuid>) and the REST result route answers it as a
+// no-op, so POSTing it only spent the agent's general rate budget and got its
+// heartbeats refused during an asset-heavy page load.
 func isEphemeralCommand(cmdType string) bool {
 	switch cmdType {
 	case tools.CmdTerminalStart, tools.CmdTerminalData, tools.CmdTerminalResize, tools.CmdTerminalStop,
 		tools.CmdStartDesktop, tools.CmdStopDesktop,
 		tools.CmdDesktopStreamStart, tools.CmdDesktopStreamStop, tools.CmdDesktopInput, tools.CmdDesktopConfig,
-		tools.CmdTunnelOpen, tools.CmdTunnelData, tools.CmdTunnelClose:
+		tools.CmdTunnelOpen, tools.CmdTunnelData, tools.CmdTunnelClose,
+		tools.CmdHttpRequest:
 		return true
 	}
 	return false
@@ -8773,6 +9301,9 @@ func (h *Heartbeat) reconcileUserHelper(binaryPath string) {
 	}
 	log.Info("user-helper reconciliation: installed missing helper binary",
 		"path", helperPath, "version", h.agentVersion)
+	// The task that starts it may have gone with it (#12580): check now
+	// rather than at the next scheduled check.
+	h.kickUserHelperTaskCheck()
 }
 
 // userHelperReconcilePersistentThreshold is the consecutive-failure count at
@@ -9159,7 +9690,10 @@ func compiledSecurityCapabilities() SecurityCapabilities {
 		IdentitySyncProtocolVersion:           identitySyncProtocolVersion,
 		WorkloadInventoryProtocolVersion:      workloads.ProtocolVersion,
 		RetainStateProtocolVersion:            retainStateProtocolVersion,
+		RebindProtocolVersion:                 rebindProtocolVersion,
 		PromptIdentityProtocolVersion:         promptidentity.ProtocolVersion,
+		PromptIdentitySupportVersion:          promptidentity.SupportVersion,
+		PromptIdentityTrayIconVersion:         promptidentity.TrayIconVersion,
 		PamUserNotifyProtocolVersion:          pamUserNotifyProtocolVersion(),
 	}
 	containmentCapabilities(&caps)

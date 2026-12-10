@@ -282,6 +282,25 @@ describe('parseImportedTicket — the whole ticket is checked before anything is
   });
 
   // #8313 W1 (spec 2026-10-19 §5.3 item 1): a comment's files.
+  it('accepts a createContact requester (W4b), with or without a name, and refuses one without an email or a key', () => {
+    const request = { name: 'Maya', email: 'maya@customer.example', sourceUserKey: '812' };
+    expect(parseImportedTicket(ticket({ requester: { createContact: request } }), at(400)).requester).toEqual({ createContact: request });
+    expect(parseImportedTicket(ticket({ requester: { createContact: { email: request.email, sourceUserKey: '812' } } }), at(400)).requester)
+      .toEqual({ createContact: { email: request.email, sourceUserKey: '812' } });
+    const bad = [
+      { createContact: { name: 'Maya', sourceUserKey: '812' } },
+      { createContact: { email: 'not an address', sourceUserKey: '812' } },
+      { createContact: { email: request.email } },
+      { createContact: { email: request.email, sourceUserKey: ' ' } },
+      { createContact: { email: request.email, sourceUserKey: 'a\u0000b' } },
+      { createContact: { ...request, roles: ['portal'] } },
+      { createContact: request, contactId: ORG },
+    ];
+    for (const requester of bad) {
+      expect(() => parseImportedTicket(ticket({ requester } as never), at(400)), JSON.stringify(requester)).toThrow();
+    }
+  });
+
   describe('attachments', () => {
     const withFiles = (files: unknown[]) => ticket({
       comments: [{ sourceId: 'a1', createdAt: at(5), isPublic: true, author: { kind: 'staff', name: 'Tess' }, content: 'Hi', attachments: files as never }],
@@ -355,7 +374,10 @@ describe('MERGE_SURVIVOR_FIELDS — what a native merge writes on its survivor (
     // header field a resume re-applies (headerChanges) in MERGE_SURVIVOR_FIELDS.
     expect(updates).toHaveLength(1);
     const keys = updates[0]![1]!.split(',').map((part) => part.split(':')[0]!.trim()).filter(Boolean).sort();
-    expect(keys).toEqual(['deviceId', 'tags', 'updatedAt']);
+    expect(keys).toEqual(['...survivorDevice', 'tags', 'updatedAt']);
+    // W03 (#4176): the survivor takes the source's device only when it has
+    // none, stamped 'merge'; otherwise it keeps its own device and stamps.
+    expect(source).toMatch(/const survivorDevice = !dst\.deviceId && src\.deviceId\s*\?\s*\{ deviceId: src\.deviceId, deviceLinkSource: 'merge' as const \}\s*:\s*\{\};/);
     expect(MERGE_SURVIVOR_FIELDS).toEqual(['tags']);
   });
 });

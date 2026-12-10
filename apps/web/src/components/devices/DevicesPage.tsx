@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
+import { admissionReasonsSummary } from '../scripts/admissionReason';
 import { useEventStream } from '../../hooks/useEventStream';
 import { useAdvancedFilterIds } from '../../hooks/useAdvancedFilterIds';
 import { List, Grid, Plus, AlertCircle, ChevronDown, RefreshCw, Upload } from 'lucide-react';
@@ -14,7 +15,6 @@ import DeviceCard from './DeviceCard';
 import { toDeviceListRow } from './deviceRowTransform';
 import DecommissionedHiddenHint from './DecommissionedHiddenHint';
 import ScriptPickerModal, { type Script, type ScriptRunAsSelection } from './ScriptPickerModal';
-import DeviceSettingsModal from './DeviceSettingsModal';
 import SendMessageDialog from '../endpointMessages/SendMessageDialog';
 import RemoveDeviceDialog from './RemoveDeviceDialog';
 import { BulkPurgeDialog } from './BulkPurgeDialog';
@@ -23,6 +23,7 @@ import ManualAssetModal from './ManualAssetModal';
 import AddNetworkAssetModal from './AddNetworkAssetModal';
 import RmmCustomFieldImport from './RmmCustomFieldImport';
 import LinkVmHostModal from './LinkVmHostModal';
+import { addToLinkGroupInit, deviceLabel, MAX_LINK_GROUP_ADD_PER_REQUEST, planLinkSelection, type LinkGroupKind, type LinkSelectionPlan } from './linkGroupSelection';
 import { DeviceFilterBar } from '../filters/DeviceFilterBar';
 import { DeviceFilterToolbar } from './DeviceFilterToolbar';
 import { type ListFilters, DEFAULT_LIST_FILTERS } from './deviceListFilters';
@@ -41,7 +42,7 @@ import { runAction, ActionError } from '../../lib/runAction';
 import { fetchAllDevices, fetchAllNetworkDevices, fetchAllManualAssets } from '../../lib/devicesFetch';
 import { fetchAllSites } from '@/lib/fetchAllSites';
 import { useOrgStore } from '../../stores/orgStore';
-import { useOrgScope } from '@/hooks/useOrgScope';
+import { orgScopeKey as orgScopeKeyOf, useOrgScope } from '@/hooks/useOrgScope';
 import { OrgLoadFailedState } from '../shared/OrgLoadFailedState';
 import { sendDeviceCommand, sendBulkCommand, executeScript, exitMaintenanceMode, decommissionDevice, bulkDecommissionDevices, requestWakeCommand, requestBulkWakeCommand, type WakeResponse, type BulkWakeSummary, summarizeBulkWakeFailures, summarizeBulkCommandFailures, watchWakeOutcome, wakeFriendlyErrorMessage, linkDevicesMultiboot, linkDevicesVmHost, bulkRestoreDevices, startBulkPurge, fetchPurgeRun, PURGE_POLL_INTERVAL_MS } from '../../services/deviceActions';
 import type { BulkMaintenanceResponse } from '../../services/deviceActions';
@@ -304,13 +305,8 @@ export default function DevicesPage() {
   // zero orgs — is terminal and harmless: there is nothing to scope to, so it
   // fetches and settles instead of spinning.
   const orgContextFailed = orgScope.status === 'error';
-  // Prefixed so an org id can never collide with a status/fleet sentinel.
-  const orgScopeKey =
-    orgScope.status !== 'resolved'
-      ? `status:${orgScope.status}`
-      : orgScope.scope === 'all'
-        ? 'scope:all'
-        : `org:${orgScope.orgId}`;
+  // The same key keys the toolbar's Groups menu (useMenuGroups).
+  const orgScopeKey = orgScopeKeyOf(orgScope);
 
   const [devices, setDevices] = useState<Device[]>([]);
   const [orgs, setOrgs] = useState<Org[]>([]);
@@ -409,16 +405,15 @@ export default function DevicesPage() {
   // Bumped whenever a poll chain is superseded (a new run, or unmount), so a
   // tick already in flight cannot land its result over a newer run's.
   const purgePollTokenRef = useRef(0);
-  const [settingsDevice, setSettingsDevice] = useState<Device | null>(null);
   const [warrantyRequested, setWarrantyRequested] = useState(() => readColumnVisibility().has('warranty'));
-  // Read by fetchDevices through a ref so toggling the column never changes
-  // fetchDevices' identity (which would re-run the mount effect as a
-  // foreground reload and unmount the list). `rowsHaveWarrantyRef` records
-  // whether the rows on screen were loaded with warranty, so only an off→on
-  // toggle over warranty-less rows triggers a (background) refresh.
-  const warrantyRequestedRef = useRef(warrantyRequested);
-  warrantyRequestedRef.current = warrantyRequested;
-  const rowsHaveWarrantyRef = useRef(false);
+  const [diskUsageVisible, setDiskUsageVisible] = useState(() => readColumnVisibility().has('diskUsage'));
+  const diskUsageRequested = diskUsageVisible && viewMode === 'list';
+  // Read the latest column requirements without changing fetchDevices' identity
+  // and triggering a foreground reload that would unmount the list.
+  const requestedDetails = useRef({ includeWarranty: warrantyRequested, includeDisks: diskUsageRequested });
+  requestedDetails.current = { includeWarranty: warrantyRequested, includeDisks: diskUsageRequested };
+  const [rowsHaveWarranty, setRowsHaveWarranty] = useState(false);
+  const [rowsHaveDisks, setRowsHaveDisks] = useState(false);
   // v2 chip bar seeds its filter from the URL hash so a filtered view is
   // shareable; the legacy DeviceFilterBar owns its own state and ignores it.
   const [advancedFilter, setAdvancedFilter] = useHashState<FilterConditionGroup | null>(null, (h) => decodeFilterFromHash(h) ?? undefined);
@@ -706,11 +701,12 @@ export default function DevicesPage() {
       // `signal` is wired by the mount useEffect's AbortController so a
       // navigate-away mid-walk stops the next page request and prevents
       // setState on an unmounted component (#778 review).
-      const includeWarranty = warrantyRequestedRef.current;
+      const { includeWarranty, includeDisks } = requestedDetails.current;
       const [devicesResult, networkResult, manualResult, orgsResponse, sitesResult, groupsResponse] = await Promise.all([
         fetchAllDevices({
           includeDecommissioned: true,
           includeWarranty,
+          includeDisks,
           signal,
           // Surface the silent-cap case (#778 review). Without this, hitting
           // the safety ceiling would render an incomplete device list and
@@ -908,7 +904,8 @@ export default function DevicesPage() {
       setDeviceGroups(groupsList);
       setGroupMembershipMap(memberMap);
       setDevices(devicesWithNames);
-      rowsHaveWarrantyRef.current = includeWarranty;
+      setRowsHaveWarranty(includeWarranty);
+      setRowsHaveDisks(includeDisks);
       setOrgs(orgsList);
       setSites(sitesList);
 
@@ -1011,17 +1008,14 @@ export default function DevicesPage() {
     return () => controller.abort();
   }, [fetchDevices, orgScopeResolving, orgContextFailed, orgScopeKey]);
 
-  // Column turned on over rows loaded without warranty → refresh in the
-  // background so the list (selection, page, column state) stays mounted.
-  // Turning it off, or back on over rows that already carry warranty, is a
-  // no-op. Waiting on `loading` covers a toggle during the first walk: that
-  // walk read the old flag, so this fires once it lands. An error card is left
-  // alone — the user's Retry reads the ref and asks for warranty itself.
+  // A newly visible optional column needs a background reload if the displayed
+  // rows lack its details. Waiting for the first walk keeps the initial load
+  // in charge, and the error card's Retry uses the latest column requirements.
   useEffect(() => {
-    if (!warrantyRequested || rowsHaveWarrantyRef.current || loading || error) return;
-    if (orgScopeResolving || orgContextFailed) return;
+    if (loading || error || orgScopeResolving || orgContextFailed) return;
+    if ((!warrantyRequested || rowsHaveWarranty) && (!diskUsageRequested || rowsHaveDisks)) return;
     void fetchDevices(undefined, { background: true });
-  }, [warrantyRequested, loading, error, fetchDevices, orgScopeResolving, orgContextFailed]);
+  }, [warrantyRequested, diskUsageRequested, rowsHaveWarranty, rowsHaveDisks, loading, error, fetchDevices, orgScopeResolving, orgContextFailed]);
 
   // Real-time device status updates
   const handleDeviceEvent = useCallback((event: { type: string; payload: Record<string, unknown> }) => {
@@ -1175,19 +1169,31 @@ export default function DevicesPage() {
       const refused = result.targets.filter(target => target.admission !== 'admitted');
 
       if (admitted.length === 0) {
-        const reasons = [...new Set(refused.map(target => target.reasonCode ?? target.admission))].join(', ');
+        const reasons = admissionReasonsSummary(t, refused);
         showToast({ type: 'error', message: `${t('devicesPage.toasts.scriptQueueFailed')}: ${reasons}` });
         return;
       }
 
       if (refused.length > 0) {
-        const reasons = [...new Set(refused.map(target => target.reasonCode ?? target.admission))].join(', ');
+        const reasons = admissionReasonsSummary(t, refused);
         showToast({
           type: 'warning',
-          message: `${admitted.length} of ${result.targets.length} script targets queued; ${refused.length} not admitted (${reasons})`,
+          message: t('deviceGroupsPage.bulkScriptPartiallyQueued', {
+            admitted: admitted.length,
+            total: result.targets.length,
+            refused: refused.length,
+            reasons,
+          }),
         });
       } else if (devices.length === 1) {
-        showToast({ type: 'success', message: t('devicesPage.toasts.scriptQueuedOne', { script: script.name, hostname: devices[0].hostname }) });
+        // #11553: an offline device only picks the script up on reconnect; say so.
+        const queuedParams = { script: script.name, hostname: devices[0].hostname };
+        showToast({
+          type: 'success',
+          message: admitted[0]?.delivery === 'queued_offline'
+            ? t('devicesPage.toasts.scriptQueuedOneOffline', queuedParams)
+            : t('devicesPage.toasts.scriptQueuedOne', queuedParams),
+        });
       } else {
         showToast({ type: 'success', message: t('devicesPage.toasts.scriptQueuedMany', { script: script.name, count: admitted.length }) });
       }
@@ -1407,9 +1413,10 @@ export default function DevicesPage() {
           openScriptPicker([device]);
           break;
 
-        case 'settings':
-          setSettingsDevice(device);
-          break;
+        case 'edit-details':
+          // A device's record is edited on its Details tab, the one place for it.
+          void navigateTo(`/devices/${device.id}#details`);
+          return;
 
         case 'move-site':
           // The dialog does the PATCH (expectedSiteId-guarded) and reports back via onSaved.
@@ -1531,6 +1538,59 @@ export default function DevicesPage() {
     } finally {
       setActionInProgress(false);
     }
+  };
+
+  // #13493: a link action over a selection that already touches a link group.
+  // The plan is decided client-side from the rows' linkGroupId/linkGroupRole:
+  // one group + unlinked devices extends that group, anything else is refused
+  // here by device NAME (the API's 409 names only ids).
+  const linkSelectionErrorMessage = (
+    plan: Extract<LinkSelectionPlan, { action: 'error' }>,
+    kind: LinkGroupKind,
+  ): string => {
+    const names = plan.names.join(', ');
+    switch (plan.code) {
+      case 'spans_groups':
+        return t('devicesPage.linkGroup.spansGroups', { names });
+      case 'kind_mismatch':
+        return kind === 'vm_host'
+          ? t('devicesPage.linkGroup.alreadyMultiboot', { names })
+          : t('devicesPage.linkGroup.alreadyVmHost', { names });
+      case 'nothing_to_add':
+        return t('devicesPage.linkGroup.nothingToAdd');
+      case 'too_many':
+        return t('devicesPage.linkGroup.tooMany', { max: MAX_LINK_GROUP_ADD_PER_REQUEST });
+    }
+  };
+
+  // PATCH addDeviceIds onto the existing group. The API makes every added
+  // member of a vm_host group a guest, so the group's host stays the host.
+  // The caller owns actionInProgress.
+  const addSelectionToLinkGroup = async (
+    plan: Extract<LinkSelectionPlan, { action: 'add' }>,
+    kind: LinkGroupKind,
+  ) => {
+    const count = plan.addDeviceIds.length;
+    const host = devices.find(d => d.linkGroupId === plan.groupId && d.linkGroupRole === 'host');
+    const errorFallback = t('devicesPage.linkGroup.addFailed');
+    try {
+      await runAction({
+        request: () => fetchWithAuth(`/devices/link-groups/${plan.groupId}`, addToLinkGroupInit(plan.addDeviceIds)),
+        errorFallback,
+        onUnauthorized: handleSessionExpired,
+        successMessage: kind === 'vm_host'
+          ? t('devicesPage.linkGroup.guestsAdded', { count, host: host ? deviceLabel(host) : t('devicesPage.linkGroup.theHost') })
+          : t('devicesPage.linkGroup.profilesAdded', { count }),
+      });
+    } catch (err) {
+      // runAction already toasted an ActionError (or redirected on 401).
+      if (!(err instanceof ActionError)) {
+        console.error('Adding devices to link group failed:', err);
+        showToast({ type: 'error', message: errorFallback });
+      }
+      return;
+    }
+    await refreshDevices();
   };
 
   /**
@@ -1840,6 +1900,22 @@ export default function DevicesPage() {
         showToast({ type: 'error', message: 'Select at least two devices — one host server and its guest VMs.' });
         return;
       }
+      // #13493: when the selection extends an existing group, its host is
+      // already fixed — add the rest as guests without offering a host choice.
+      const plan = planLinkSelection(selectedDevices, 'vm_host');
+      if (plan.action === 'error') {
+        showToast({ type: 'error', message: linkSelectionErrorMessage(plan, 'vm_host') });
+        return;
+      }
+      if (plan.action === 'add') {
+        setActionInProgress(true);
+        try {
+          await addSelectionToLinkGroup(plan, 'vm_host');
+        } finally {
+          setActionInProgress(false);
+        }
+        return;
+      }
       setVmHostPickerDevices(selectedDevices);
       return;
     }
@@ -1851,6 +1927,17 @@ export default function DevicesPage() {
         case 'link-multiboot': {
           if (deviceIds.length < 2) {
             showToast({ type: 'error', message: t('devicesPage.toasts.selectTwoForMultiboot') });
+            break;
+          }
+          // #13493: extend an existing multiboot group instead of a create
+          // the API would refuse with 409.
+          const plan = planLinkSelection(selectedDevices, 'multiboot');
+          if (plan.action === 'error') {
+            showToast({ type: 'error', message: linkSelectionErrorMessage(plan, 'multiboot') });
+            break;
+          }
+          if (plan.action === 'add') {
+            await addSelectionToLinkGroup(plan, 'multiboot');
             break;
           }
           await linkDevicesMultiboot(deviceIds);
@@ -1996,23 +2083,46 @@ export default function DevicesPage() {
           // and returns per-device outcome. We render one summary toast
           // grouped by failure code so a 50-device bulk doesn't spam 50
           // toasts.
+          // #10838: the server decided which devices may show Wake; a device
+          // with `wakeAvailability.show === false` is never sent, and the toast
+          // says how many were left out for policy.
+          const wakeEligible = selectedDevices.filter(d => d.wakeAvailability?.show !== false);
+          // A device whose policy lookup failed is hidden too, but that is a
+          // transient failure (retry), not a policy decision: count it apart.
+          const lookupFailed = selectedDevices.filter(d => d.wakeAvailability?.state === 'lookup_failed').length;
+          const policySkipped = selectedDevices.length - wakeEligible.length - lookupFailed;
+          if (wakeEligible.length === 0) {
+            const blocked = [
+              policySkipped > 0 ? t('devicesPage.toasts.bulkWakeAllBlockedByPolicy', { count: policySkipped }) : '',
+              lookupFailed > 0 ? t('devicesPage.toasts.bulkWakeAllLookupFailed', { count: lookupFailed }) : '',
+            ].filter(Boolean);
+            showToast({ type: 'warning', message: blocked.join('. ') });
+            break;
+          }
           try {
+            const wakeIds = wakeEligible.map(d => d.id);
             const summary = await runAction<BulkWakeSummary>({
-              request: () => requestBulkWakeCommand(deviceIds),
+              request: () => requestBulkWakeCommand(wakeIds),
               onUnauthorized: handleSessionExpired,
               errorFallback: t('devicesPage.toasts.bulkActionFailed', { action: 'wake' }),
             });
-            const message = t('devicesPage.toasts.bulkWakeResult', {
+            const baseMessage = t('devicesPage.toasts.bulkWakeResult', {
               sent: summary.succeeded.length,
               skipped: summary.failed.length,
             });
+            const policyNote = [
+              policySkipped > 0 ? t('devicesPage.toasts.bulkWakePolicySkipped', { count: policySkipped }) : '',
+              lookupFailed > 0 ? t('devicesPage.toasts.bulkWakeLookupFailedSkipped', { count: lookupFailed }) : '',
+            ].filter(Boolean).join('. ');
+            const message = summary.failed.length
+              ? `${baseMessage}: ${summarizeBulkWakeFailures(summary.failed)}`
+              : baseMessage;
+            const failedType = summary.failed.some(failure => failure.code !== 'TARGET_ONLINE')
+              ? (summary.succeeded.length ? 'warning' : 'error')
+              : 'success';
             showToast({
-              type: summary.failed.some(failure => failure.code !== 'TARGET_ONLINE')
-                ? (summary.succeeded.length ? 'warning' : 'error')
-                : 'success',
-              message: summary.failed.length
-                ? `${message}: ${summarizeBulkWakeFailures(summary.failed)}`
-                : message,
+              type: failedType === 'success' && (policySkipped > 0 || lookupFailed > 0) ? 'warning' : failedType,
+              message: policyNote ? `${message}. ${policyNote}` : message,
             });
           } catch (err) {
             if (err instanceof ActionError) break; // runAction already handled feedback, including 401.
@@ -2511,15 +2621,14 @@ export default function DevicesPage() {
           groups={deviceGroups}
           softwareOptions={softwareOptions}
           onSoftwareSearch={handleSoftwareSearch}
-          // One create path for groups (#9865): the Device Groups page flow
-          // has the org picker and static-member chooser this page lacked.
-          createGroupHref="/devices/groups#create"
+          // Save as group lists the device class as list state a group
+          // cannot hold (#13184 W3b).
+          deviceClass={effectiveDeviceClass}
         />
       ) : (
         <DeviceFilterBar
           value={advancedFilter}
           onChange={setAdvancedFilter}
-          showSavedFilters={true}
           collapsible={true}
         />
       )}
@@ -2627,6 +2736,7 @@ export default function DevicesPage() {
       ) : viewMode === 'list' ? (
         <DeviceList
           onWarrantyRequiredChange={setWarrantyRequested}
+          onDiskUsageColumnVisibilityChange={setDiskUsageVisible}
           devices={classFilteredDevices}
           orgs={orgs}
           sites={sites}
@@ -3055,15 +3165,6 @@ export default function DevicesPage() {
         />
       )}
 
-      {settingsDevice && (
-        <DeviceSettingsModal
-          device={settingsDevice}
-          isOpen={!!settingsDevice}
-          onClose={() => setSettingsDevice(null)}
-          onSaved={refreshDevices}
-          onAction={handleDeviceAction}
-        />
-      )}
       </div>
     </>
   );

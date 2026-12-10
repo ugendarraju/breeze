@@ -6,6 +6,12 @@ import { db } from '../../db';
 import { devices, devicePatches, organizations, patches, thirdPartyPackageCatalog } from '../../db/schema';
 import { requirePermission, requireScope } from '../../middleware/auth';
 import { PERMISSIONS } from '../../services/permissions';
+import { normalizeSiteAllowlist } from '../../services/siteAllowlist';
+import {
+  EFFECTIVE_PATCH_PACKAGE_ID_SQL,
+  EFFECTIVE_PATCH_TITLE_SQL,
+  EFFECTIVE_PATCH_VENDOR_SQL,
+} from '../../services/patchReportedAttributes';
 import { APP_RULE_SOURCES, canonicalAppRuleKey, linuxPackageName } from '@breeze/shared';
 
 // The patch sources an app rule can target (#9370 added 'linux').
@@ -55,36 +61,35 @@ appOptionsRoutes.get(
     // isolation lives on device_patches), so the observed query MUST always
     // be tenant-scoped for non-system callers. Never run it unconstrained
     // except for system scope: otherwise any authenticated user could
-    // enumerate third-party software observed across ALL tenants.
-    const observedConditions: SQL[] = [
-      inArray(patches.source, [...RULE_SOURCES]),
-      sql`${patches.packageId} IS NOT NULL`,
-    ];
+    // enumerate third-party software observed across ALL tenants. It reads the
+    // device rows themselves, so the package id, vendor and name offered are
+    // what the caller's own devices reported, never a value another tenant's
+    // device left on the shared row (services/patchReportedAttributes.ts).
+    const observedConditions: SQL[] = [inArray(patches.source, [...RULE_SOURCES])];
+
+    // Organization RLS does not cover sites: a site-restricted user sees only
+    // packages observed on devices currently in one of their sites (none when
+    // the allowlist is empty). Partner and system scope carry no site limit.
+    const allowedSites = auth.scope === 'organization'
+      ? normalizeSiteAllowlist(auth.allowedSiteIds)
+      : undefined;
+    const observedSiteCondition = allowedSites === undefined
+      ? sql`true`
+      : allowedSites.length === 0 ? sql`false` : inArray(devices.siteId, [...allowedSites]);
 
     if (orgId) {
-      observedConditions.push(sql`EXISTS (
-        SELECT 1 FROM ${devicePatches} dp
-        INNER JOIN ${devices} d ON d.id = dp.device_id
-        WHERE dp.patch_id = ${patches.id} AND d.org_id = ${orgId}
-      )`);
+      observedConditions.push(sql`${devices.orgId} = ${orgId}`, observedSiteCondition);
     } else if (auth.scope === 'organization') {
       if (!auth.orgId) {
         return c.json({ error: 'Organization context required' }, 403);
       }
-      observedConditions.push(sql`EXISTS (
-        SELECT 1 FROM ${devicePatches} dp
-        INNER JOIN ${devices} d ON d.id = dp.device_id
-        WHERE dp.patch_id = ${patches.id} AND d.org_id = ${auth.orgId}
-      )`);
+      observedConditions.push(sql`${devices.orgId} = ${auth.orgId}`, observedSiteCondition);
     } else if (auth.scope === 'partner') {
       if (!auth.partnerId) {
         return c.json({ error: 'Partner context required' }, 403);
       }
-      observedConditions.push(sql`EXISTS (
-        SELECT 1 FROM ${devicePatches} dp
-        INNER JOIN ${devices} d ON d.id = dp.device_id
-        INNER JOIN ${organizations} o ON o.id = d.org_id
-        WHERE dp.patch_id = ${patches.id} AND o.partner_id = ${auth.partnerId}
+      observedConditions.push(sql`${devices.orgId} IN (
+        SELECT ${organizations.id} FROM ${organizations} WHERE ${organizations.partnerId} = ${auth.partnerId}
       )`);
     } else if (auth.scope !== 'system') {
       // Unknown scope — refuse rather than run the observed query unscoped.
@@ -101,15 +106,18 @@ appOptionsRoutes.get(
       })
       .from(thirdPartyPackageCatalog);
 
+    const observedPackageId = EFFECTIVE_PATCH_PACKAGE_ID_SQL;
     const observedRows = await db
       .selectDistinct({
         source: patches.source,
-        packageId: patches.packageId,
-        vendor: patches.vendor,
-        displayName: patches.title,
+        packageId: observedPackageId,
+        vendor: EFFECTIVE_PATCH_VENDOR_SQL,
+        displayName: EFFECTIVE_PATCH_TITLE_SQL,
       })
-      .from(patches)
-      .where(and(...observedConditions));
+      .from(devicePatches)
+      .innerJoin(devices, sql`${devices.id} = ${devicePatches.deviceId}`)
+      .innerJoin(patches, sql`${patches.id} = ${devicePatches.patchId}`)
+      .where(and(sql`${observedPackageId} IS NOT NULL`, ...observedConditions));
 
     const merged = new Map<string, AppOption>();
 

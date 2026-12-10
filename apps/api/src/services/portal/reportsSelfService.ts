@@ -32,6 +32,7 @@ import {
   siteScopeFingerprint,
   type UserReportExecutionAuthority,
 } from '../siteScope';
+import { imageBytesFromDataUrl, withPngDecodeSlot } from '../pngDecodeLimits';
 
 const PORTAL_DEFINITIONS = [
   {
@@ -718,6 +719,20 @@ export async function generatePortalReport(args: {
 }
 
 /**
+ * The customer portal does not show the Hardware Lifecycle report's Storage
+ * section (disk space over time, #13090; owner decision 2026-12-04). Stripped
+ * on every portal read of a lifecycle run (the latest-run page and the PDF),
+ * so portal-generated runs, MSP-generated runs of the portal definition and
+ * old runs without the key are all handled the same way. Every other key is
+ * kept. An MSP who emails the full report still sends the section.
+ */
+function withoutStorage(summary: HardwareLifecycleSummary | null): HardwareLifecycleSummary | null {
+  if (!summary || typeof summary !== 'object' || !('storage' in summary)) return summary;
+  const { storage: _storage, ...rest } = summary;
+  return rest;
+}
+
+/**
  * The one dedicated read the portal's Hardware Lifecycle page needs: the most
  * recent COMPLETED self-service hardware_lifecycle run for the session org.
  *
@@ -784,7 +799,7 @@ export async function latestPortalHardwareLifecycleRun(
 
   return {
     run: { id: row.id, generatedAt },
-    summary: (result?.summary as HardwareLifecycleSummary | undefined) ?? null,
+    summary: withoutStorage((result?.summary as HardwareLifecycleSummary | undefined) ?? null),
     contact: branding.contactEmail
       ? { name: branding.contactName ?? null, email: branding.contactEmail }
       : null,
@@ -824,21 +839,25 @@ export async function renderRunPdf(
   if (!result) throw new Error('Report result is unavailable');
 
   const branding = await getReportBranding(orgId);
-  const generatedAt = new Intl.DateTimeFormat('en-US', {
-    timeZone: timezone,
-    dateStyle: 'medium',
-    timeStyle: 'short',
-  }).format(row.completedAt ?? new Date());
+  // The instant, not a string: the renderer prints it in the partner's date
+  // format with its timezone, like every other report path (#12048).
+  const generatedAt = row.completedAt ?? new Date();
 
-  const document = buildReportPdf(result.rows ?? [], {
-    reportType: row.type,
-    generatedAt,
-    timezone,
-    summary: result.summary as BuildOpts['summary'],
-    previous: result.previous,
-    branding,
+  // The logo is decoded while the PDF is built and written; a large one holds
+  // the process-wide large-decode slot (pngDecodeLimits.ts).
+  return withPngDecodeSlot(imageBytesFromDataUrl(branding?.logoDataUrl), () => {
+    const document = buildReportPdf(result.rows ?? [], {
+      reportType: row.type,
+      generatedAt,
+      timezone,
+      summary: (row.type === 'hardware_lifecycle'
+        ? withoutStorage((result.summary as HardwareLifecycleSummary | undefined) ?? null) ?? undefined
+        : result.summary) as BuildOpts['summary'],
+      previous: result.previous,
+      branding,
+    });
+    return Buffer.from(document.output('arraybuffer'));
   });
-  return Buffer.from(document.output('arraybuffer'));
 }
 
 export async function renderRunCsv(

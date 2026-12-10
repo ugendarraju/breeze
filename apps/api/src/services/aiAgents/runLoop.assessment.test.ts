@@ -99,6 +99,12 @@ const closeAgentRunSession = vi.hoisted(() =>
   vi.fn<(sessionId: string, status: 'completed' | 'failed') => Promise<void>>());
 vi.mock('./executionLedger', () => ({
   createAgentRunSession, startToolExecution, completeToolExecution, reconcileHungExecutions, closeAgentRunSession,
+  recordRunTaskPrompt: vi.fn(async () => undefined), recordRunAssistantTurn: vi.fn(async () => undefined),
+}));
+// #11971: no hop of these runs was claimed before (the real lookup would read the mocked db).
+vi.mock('./agentRunFailover', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./agentRunFailover')>()),
+  hopReservationSessionId: vi.fn(async () => undefined),
 }));
 
 const resolveEffectiveAgentSystem = vi.hoisted(() =>
@@ -253,6 +259,7 @@ function seedRows(run: { profile: 'assessment' | 'triage'; grant: boolean; reaso
 
 function ceiling(): GrantCeiling {
   return {
+    assessmentAutonomy: { pinned: null, live: 'ask' },
     grantId: GRANT_ID, revisionId: REVISION_ID, partnerId: PARTNER_ID, grantorUserId: GRANTOR,
     scopeOrgId: null, partnerWide: true, orgIds: new Set([ORG_ID]), siteIds: null,
     permissionKeys: new Set(['*:*']), toolAllowlist: null, deniedTools: new Set(), orgTerms: new Map(),
@@ -266,6 +273,7 @@ function assessmentCtx(): AssessmentRunContext {
     threadSummary: 'Wisp picture', openConcerns: [], changedSince: null,
     digest: { alerts: [], tickets: [], incidents: [], runs: [], intents: [], anomalies: [] },
     watch: null, reason: { kind: 'tick' }, readiness: null, nudgeFeedback: [], firstLook: false, noEarlierAssessment: false,
+    anomaliesReadFailed: false,
   };
 }
 
@@ -385,11 +393,11 @@ describe('assessment run-loop wiring (Wisp W05b)', () => {
   // run actually registers refuses an org subject that is not that org.
   it('names the run org in the prompt and wires record_concern to refuse another org id', async () => {
     seedRows({ profile: 'assessment', grant: true });
-    dbMockState.rowQueues.organizations = [[{ id: ORG_ID, partnerId: PARTNER_ID, name: 'Berthoud Vet Care' }]];
+    dbMockState.rowQueues.organizations = [[{ id: ORG_ID, partnerId: PARTNER_ID, name: 'Example Org' }]];
     await executeAgentRun(RUN_ID);
     const prompt = String(lastQuery?.prompt);
     expect(prompt).toContain(`Organization id: ${ORG_ID}.`);
-    expect(prompt).toContain('Berthoud Vet Care');
+    expect(prompt).toContain('Example Org');
 
     const record = hooks.extraTools?.find((t) => t.name === 'record_concern');
     expect(record).toBeDefined();
@@ -452,6 +460,16 @@ describe('assessment run-loop wiring (Wisp W05b)', () => {
     const outcome = final.patch.outcome as { assessment: { concernsRaised: unknown[]; specialistRequests: unknown[] } };
     expect(outcome.assessment.concernsRaised).toHaveLength(2);
     expect(outcome.assessment.specialistRequests).toHaveLength(1);
+  });
+
+  // #11513: the finalizer's code reaches the row, where the no-changes
+  // anchor (assessment.ts lastCleanAssessmentFinish) reads it.
+  it('a failed anomaly read finishes the run completed with error_code assessment_anomalies_unread', async () => {
+    seedRows({ profile: 'assessment', grant: true });
+    loadAssessmentContext.mockResolvedValue({ ...assessmentCtx(), anomaliesReadFailed: true });
+    await executeAgentRun(RUN_ID);
+    expect(finalTransition()?.to).toBe('completed');
+    expect(finalTransition()?.patch.errorCode).toBe('assessment_anomalies_unread');
   });
 
   it('W07: dispatchSpecialistRequests runs after finalizeAssessment and before the run is finished', async () => {

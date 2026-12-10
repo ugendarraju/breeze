@@ -8,7 +8,6 @@
 import { and, eq, inArray, isNull, max, ne, sql, count } from 'drizzle-orm';
 import { assertInTransaction, db } from '../db';
 import {
-  backupSnapshotFiles,
   backupSnapshotOrigins,
   backupSnapshots,
   backupStorageSessions,
@@ -24,9 +23,40 @@ import {
   snapshotPredatesDeviceIncarnationSql,
 } from './backupRestoreIntegrity';
 import { evaluateStorageSessionBudget } from './backupStorageSessionBudget';
+import { disableJitForIndexReads, snapshotIndexEntries } from './backupSnapshotIndexEntries';
 import { loadOriginKeyRootRows, type KeyRootPair } from './backupOriginKeyRoots';
 import { isSnapshotWriteInFlight } from './backupSnapshotIdReservations';
 import type { BrokeredReadStore, StorageSessionRow, StorageSnapshotRow } from './backupStorageSessions';
+
+type Executor = Pick<typeof db, 'select'>;
+
+/**
+ * Which of `keys` are objects of the snapshot's file index, for a brokered
+ * read (filterIndexedKeys). The index's state is re-read in the same
+ * statement as its entries: entries of an index being rebuilt (status
+ * 'hydrating') or rebuilt from other bytes since the caller checked it never
+ * count. Exported, unexecuted, so a test can EXPLAIN this exact statement
+ * (backupSnapshotIndexPlans.integration.test.ts).
+ */
+export function indexedKeysQuery(
+  snapshotDbId: string,
+  keys: string[],
+  boundManifestSha256: string | null,
+  executor: Executor = db,
+) {
+  const entries = snapshotIndexEntries(snapshotDbId);
+  return executor
+    .select({ backupPath: entries.backupPath })
+    .from(entries)
+    .innerJoin(backupSnapshots, eq(backupSnapshots.id, entries.snapshotDbId))
+    .leftJoin(backupSnapshotAttestations, eq(backupSnapshotAttestations.snapshotDbId, backupSnapshots.id))
+    .where(and(
+      inArray(entries.backupPath, keys),
+      // A content-less row (#11235) names no object, whatever key is asked.
+      ne(entries.backupPath, ''),
+      boundIndexCondition(boundManifestSha256),
+    ));
+}
 
 // Built lazily: some unit suites mock '../db/schema' with a partial table set,
 // and this module is on the command-delivery import path.
@@ -136,10 +166,12 @@ export const drizzleBrokeredReadStore: BrokeredReadStore = {
   async countIndexedFiles(snapshotDbId) {
     // Storage keys only: a content-less row (a directory or symlink entry,
     // backup_path '', #11235) authorizes no object, so it sizes no budget.
+    const entries = snapshotIndexEntries(snapshotDbId);
+    await disableJitForIndexReads(db);
     const [row] = await db
       .select({ n: count() })
-      .from(backupSnapshotFiles)
-      .where(and(eq(backupSnapshotFiles.snapshotDbId, snapshotDbId), ne(backupSnapshotFiles.backupPath, '')));
+      .from(entries)
+      .where(ne(entries.backupPath, ''));
     return Number(row?.n ?? 0);
   },
 
@@ -183,7 +215,7 @@ export const drizzleBrokeredReadStore: BrokeredReadStore = {
 
   async loadCommand(commandId) {
     const [row] = await db
-      .select({ status: deviceCommands.status, deviceId: deviceCommands.deviceId })
+      .select({ status: deviceCommands.status, deviceId: deviceCommands.deviceId, type: deviceCommands.type })
       .from(deviceCommands)
       .where(eq(deviceCommands.id, commandId))
       .limit(1);
@@ -199,21 +231,8 @@ export const drizzleBrokeredReadStore: BrokeredReadStore = {
 
   async filterIndexedKeys(snapshotDbId, keys, boundManifestSha256) {
     if (keys.length === 0) return new Set();
-    // The index's state is re-read in the same statement as its rows: rows of
-    // an index being rebuilt (status 'hydrating') or rebuilt from other bytes
-    // since the caller checked it never count.
-    const rows = await db
-      .select({ backupPath: backupSnapshotFiles.backupPath })
-      .from(backupSnapshotFiles)
-      .innerJoin(backupSnapshots, eq(backupSnapshots.id, backupSnapshotFiles.snapshotDbId))
-      .leftJoin(backupSnapshotAttestations, eq(backupSnapshotAttestations.snapshotDbId, backupSnapshots.id))
-      .where(and(
-        eq(backupSnapshotFiles.snapshotDbId, snapshotDbId),
-        inArray(backupSnapshotFiles.backupPath, keys),
-        // A content-less row (#11235) names no object, whatever key is asked.
-        ne(backupSnapshotFiles.backupPath, ''),
-        boundIndexCondition(boundManifestSha256),
-      ));
+    await disableJitForIndexReads(db);
+    const rows = await indexedKeysQuery(snapshotDbId, keys, boundManifestSha256);
     return new Set(rows.map((r) => r.backupPath));
   },
 

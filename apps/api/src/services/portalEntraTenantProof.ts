@@ -21,9 +21,10 @@ import { ANONYMOUS_ACTOR_ID } from './auditEvents';
 import { markRequestAuditWritten } from './auditRequestTracking';
 import { getEmailService } from './email';
 import { listActivePartnerAdmins } from './partnerAdminRecipients';
+import { getPortalPasswordFallbackImpact, portalPasswordFallbackAuditEvent } from './portalPasswordFallback';
 import { captureException } from './sentry';
 import { PROTECTED_ORG_ERROR } from './unassignedPool/orgType';
-import { isHoldingOrg } from './unassignedPool/protectedOrg';
+import { managedOrgRefusal } from './unassignedPool/protectedOrg';
 
 /**
  * Entra tenant proof (portal registration W4 #11381; spec §5.4, plan D1/D7).
@@ -286,7 +287,7 @@ export async function recordEntraTenantProof(input: RecordEntraProofInput, now: 
   if (!tenantId) throw new Error('recordEntraTenantProof: invalid Entra tenant id');
 
   const displaced = await withSystemDbAccessContext(async () => {
-    if (await isHoldingOrg(input.orgId)) throw protectedOrg();
+    if (await managedOrgRefusal(input.orgId)) throw protectedOrg();
     try {
       return await withDbTransaction(() => recordInTransaction(input, tenantId, now));
     } catch (err) {
@@ -376,16 +377,30 @@ async function recordInTransaction(
                        and "pui"."entra_tenant_id" = ${tenantId})`,
       ))
       .returning({ id: portalUsers.id });
-    await db.insert(auditLogs).values({
-      orgId: other.orgId,
-      ...actor,
-      action: AUDIT_DISPLACED,
-      resourceType: 'client_ai_tenant_mapping',
-      resourceId: other.id,
-      resourceName: tenantId,
-      details: { tenantId, displacedByOrgId: input.orgId, wasProven },
-      result: 'success',
-    });
+    // #11582: a PROVEN tenant was Microsoft sign-in for that org; if it was on
+    // there, its portal now falls back to password (D2). Both rows go in one
+    // statement inside the proof transaction, so a refused proof below rolls
+    // the fallback row back with the displacement.
+    const fallback = wasProven ? await getPortalPasswordFallbackImpact(other.orgId) : null;
+    await db.insert(auditLogs).values([
+      {
+        orgId: other.orgId,
+        ...actor,
+        action: AUDIT_DISPLACED,
+        resourceType: 'client_ai_tenant_mapping',
+        resourceId: other.id,
+        resourceName: tenantId,
+        details: { tenantId, displacedByOrgId: input.orgId, wasProven },
+        result: 'success' as const,
+      },
+      ...(fallback
+        ? [{
+            ...portalPasswordFallbackAuditEvent(other.orgId, tenantId, 'tenant_displaced', fallback),
+            ...actor,
+            result: 'success' as const,
+          }]
+        : []),
+    ]);
     displaced = {
       orgId: other.orgId,
       partnerId: other.partnerId,
@@ -422,7 +437,9 @@ async function recordInTransaction(
   if (!mapping) {
     throw new PortalEntraProofError('PORTAL_ENTRA_ORG_HAS_OTHER_TENANT', 409, ORG_HAS_OTHER_TENANT_MESSAGE);
   }
-  // Only past the last throw: a rolled-back displacement row must not suppress the fallback audit.
+  // Only past the last throw: a rolled-back displacement row must not suppress the
+  // request's generic fallback audit (auditRequestTracking), which is unrelated to
+  // the portal password fallback row above.
   if (displaced) markRequestAuditWritten();
 
   await db.insert(auditLogs).values({
@@ -480,7 +497,7 @@ export async function proveEntraTenantFromM365Connection(
   assertNoHeldContext('proveEntraTenantFromM365Connection');
   if (!UUID_RE.test(orgId)) throw new Error('proveEntraTenantFromM365Connection: invalid org id');
   const connection = await withSystemDbAccessContext(async () => {
-    if (await isHoldingOrg(orgId)) throw protectedOrg();
+    if (await managedOrgRefusal(orgId)) throw protectedOrg();
     return findVerifiedConnection(orgId);
   }, 'portalEntraTenantProof.connection');
   if (!connection) {
@@ -498,15 +515,20 @@ export async function proveEntraTenantFromM365Connection(
 
 /**
  * Removes the org's tenant mapping, proof and all (OD3: this also removes the
- * AI for Office mapping, which shares the row). The route audits `.removed`.
+ * AI for Office mapping, which shares the row). The route audits `.removed`,
+ * and the password fallback when `wasProven` (#11582).
  * Reads/writes under the held context when there is one, else system.
  */
-export async function removePortalEntraTenant(orgId: string): Promise<{ removed: boolean; tenantId: string | null }> {
-  if (!UUID_RE.test(orgId)) return { removed: false, tenantId: null };
+export async function removePortalEntraTenant(
+  orgId: string,
+): Promise<{ removed: boolean; tenantId: string | null; wasProven: boolean }> {
+  if (!UUID_RE.test(orgId)) return { removed: false, tenantId: null, wasProven: false };
   const [row] = await inHeldOrSystemContext('portalEntraTenantProof.remove', () =>
     db
       .delete(clientAiTenantMappings)
       .where(eq(clientAiTenantMappings.orgId, orgId))
-      .returning({ tenantId: clientAiTenantMappings.entraTenantId }));
-  return row ? { removed: true, tenantId: row.tenantId } : { removed: false, tenantId: null };
+      .returning({ tenantId: clientAiTenantMappings.entraTenantId, provenAt: clientAiTenantMappings.provenAt }));
+  return row
+    ? { removed: true, tenantId: row.tenantId, wasProven: row.provenAt !== null }
+    : { removed: false, tenantId: null, wasProven: false };
 }

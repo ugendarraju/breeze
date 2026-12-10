@@ -7,6 +7,7 @@ import { clientAiTenantMappings } from '../db/schema/clientAi';
 import { organizations, partners } from '../db/schema/orgs';
 import { getOrgPolicy, isClientUserPermitted } from './clientAiPolicy';
 import { linkLoginToContact, type LoginContactOutcome } from './contacts/loginLink';
+import { LOGIN_SELF_PROVISIONED_ADDRESS } from './contacts/types';
 import { resolveLinkableEntraAddress } from './clientAiEntraAddress';
 import { isPgUniqueViolation, pgErrorConstraint } from '@breeze/shared/pgErrors';
 import { captureException } from './sentry';
@@ -87,7 +88,7 @@ export type ExchangeBranding = { displayName: string | null; logoUrl: string | n
 
 type Denied = {
   denied: {
-    status: 403 | 404;
+    status: 401 | 403 | 404;
     error: string;
     orgId: string | null;
     details: Record<string, unknown>;
@@ -103,7 +104,7 @@ type Resolved = {
 export type ClientExchangeOutcome =
   | {
       kind: 'denied';
-      status: 403 | 404;
+      status: 401 | 403 | 404;
       body: { error: string; reason?: string };
       audit: {
         orgId: string | null;
@@ -162,14 +163,46 @@ const USER_COLUMNS = {
  * found: the JIT insert below then hits the login's own unique index and the
  * exchange fails closed as `provisioning_failed` (never a second login).
  */
-async function selectLoginByEntraIdentity(claims: ClientAiEntraClaims) {
+async function selectLoginByEntraIdentity(
+  claims: ClientAiEntraClaims,
+): Promise<{ user: ExchangeUser; identityDisabled: boolean } | undefined> {
   const [row] = await db
-    .select(USER_COLUMNS)
+    .select({ ...USER_COLUMNS, identityDisabledAt: portalUserIdentities.disabledAt })
     .from(portalUsers)
     .innerJoin(portalUserIdentities, eq(portalUserIdentities.portalUserId, portalUsers.id))
     .where(entraIdentityMatch({ tid: claims.tid, oid: claims.oid }))
     .limit(1);
-  return row;
+  if (!row) return undefined;
+  const { identityDisabledAt, ...user } = row;
+  return { user, identityDisabled: Boolean(identityDisabledAt) };
+}
+
+/**
+ * W8 (#11385, plan D3, Review Focus 5): the identity this token resolves to is
+ * disabled (a directory, SCIM or MSP blocker). Answered exactly like an invalid
+ * token (401 `invalid_token`), so the caller learns nothing about the account;
+ * the audit row names the reason. Never a session, never a JIT login (the
+ * disabled row keeps the `(issuer, subject)` reserved).
+ *
+ * Why the lookup's own read is authoritative here: {@link selectLoginByEntraIdentity}
+ * reads the identity's `disabled_at` and the login's `auth_epoch` in ONE
+ * statement, so they come from one snapshot. `disablePortalIdentity` writes
+ * both in one transaction, so the exchange either sees the disable (refused)
+ * or the epoch from before it (the minted session dies on its next request).
+ * A row lock on that join would be WORSE: READ COMMITTED re-fetches only the
+ * locked row after a wait, pairing a new epoch with the old identity state.
+ * The later `ensureEntraIdentity` re-check (under the account row lock taken
+ * by the `last_login_at` update) refuses a disable that landed in between.
+ */
+function identityDisabledDenial(orgId: string, userId: string, claims: ClientAiEntraClaims): Denied {
+  return {
+    denied: {
+      status: 401,
+      error: 'invalid_token',
+      orgId,
+      details: { reason: 'identity_disabled', tid: claims.tid, oid: claims.oid, portalUserId: userId, ...NOT_ATTEMPTED },
+    },
+  };
 }
 
 /**
@@ -269,7 +302,11 @@ async function resolveSessionContactLink(
         name: claims.name,
         // No acting Breeze user exists: the login provisions ITSELF from a
         // verified token, so `contacts.created_by` is genuinely null.
-        actor: { userId: null },
+        // The address is the verified token's own email, not one an org editor
+        // chose, so it is treated as a self-provisioned address by the series
+        // recipient checks (there is no staff caller to hold to them).
+        actor: { userId: null, seriesRecipientGrowth: LOGIN_SELF_PROVISIONED_ADDRESS },
+        createdVia: 'portal',
         // An Entra login IS portal access, so it claims the role the invite does
         // (unlike the add-in's ticket requester, which grants nothing).
         roles: ['portal'],
@@ -347,11 +384,14 @@ export async function resolveAndMintClientSession(
 
     const now = new Date();
     let provisioned = false;
-    let user = await selectLoginByEntraIdentity(claims);
+    const found = await selectLoginByEntraIdentity(claims);
+    let user = found?.user;
 
     // Before ANY write: the backfill below would otherwise land in a stale org.
     const mismatched = orgMismatchDenial(user, mapping.orgId, claims);
     if (mismatched) return mismatched;
+    // W8: a disabled identity, before any write (no last_login_at, no touch).
+    if (found?.identityDisabled) return identityDisabledDenial(mapping.orgId, found.user.id, claims);
 
     if (!user) {
       // portal_users.email is NOT NULL; some Entra token shapes carry no usable
@@ -369,11 +409,11 @@ export async function resolveAndMintClientSession(
         //
         // The external identity (portal_user_identities) is written in the
         // SAME savepoint: a 23505 from either insert rolls back both, so there
-        // is never a login without its identity or vice versa. The legacy
-        // entra_* columns are still written too (plan D4 writer fence): a
-        // rolling-deploy release-A instance reads them, and the login's own
-        // unique index on them is what refuses a second login for a (tid, oid)
-        // whose identity row has gone missing.
+        // is never a login without its identity or vice versa. The identity's
+        // (issuer, subject) key is the only thing that refuses a second login
+        // for this (tid, oid): the legacy portal_users.entra_* columns are no
+        // longer written (portal registration W10, identities release C), and
+        // the W10 final backfill gave every legacy pair its identity row.
         const inserted = await db.transaction(async (tx) => {
           const rows = await tx
             .insert(portalUsers)
@@ -382,8 +422,6 @@ export async function resolveAndMintClientSession(
               email,
               name: claims.name,
               passwordHash: null,
-              entraOid: claims.oid,
-              entraTenantId: claims.tid,
               authMethod: 'entra',
               // active + browser_access none: an add-in login never grants the
               // browser portal (spec §6 invariant 9).
@@ -411,14 +449,16 @@ export async function resolveAndMintClientSession(
         // identity.
         if (!isPgUniqueViolation(err)) throw err;
         const constraintName = pgErrorConstraint(err);
-        user = await selectLoginByEntraIdentity(claims);
+        const winner = await selectLoginByEntraIdentity(claims);
+        user = winner?.user;
         if (!user) {
-          // Not a race (a race leaves the winner findable): drift. Either the
-          // login's own unique index refused a second login for a (tid, oid)
-          // whose identity row is missing, or the identity insert collided
-          // with an identity the lookup could not see. The savepoint rolled
-          // back both inserts and the exchange fails closed as
-          // provisioning_failed below; report it so the denial is explainable.
+          // Not a race (a race leaves the winner findable): drift. The identity
+          // insert collided on its (issuer, subject) key with an identity the
+          // lookup could not see. The legacy portal_users.entra_* columns are
+          // no longer written, so their unique index cannot be the cause. The
+          // savepoint rolled back both inserts and the exchange fails closed
+          // as provisioning_failed below; report it so the denial is
+          // explainable.
           console.error('[client-ai] portal identity drift: JIT refused and no login holds this Entra identity', {
             orgId: mapping.orgId,
             constraint: constraintName,
@@ -428,6 +468,9 @@ export async function resolveAndMintClientSession(
         // The winner's row is found by (tenant, oid) alone, so re-assert the org.
         const stale = orgMismatchDenial(user, mapping.orgId, claims);
         if (stale) return stale;
+        // W8: the collision was with a DISABLED identity (it keeps the
+        // (issuer, subject) reserved): refused, never minted.
+        if (winner?.identityDisabled) return identityDisabledDenial(mapping.orgId, winner.user.id, claims);
       }
     }
 
@@ -461,7 +504,7 @@ export async function resolveAndMintClientSession(
       // of this bookkeeping write must not cost the user their sign-in: it
       // runs in a savepoint (withDbTransaction) with the catch outside, so it
       // cannot poison the exchange transaction.
-      let identity: 'inserted' | 'present' | 'conflict' | 'failed';
+      let identity: 'inserted' | 'present' | 'conflict' | 'disabled' | 'failed';
       try {
         identity = await withDbTransaction(() => ensureEntraIdentity(db, {
           orgId: user!.orgId,
@@ -479,6 +522,9 @@ export async function resolveAndMintClientSession(
         });
         captureException(err, { eventCode: 'client_ai_identity_write_failed' } as never);
       }
+      // W8: disabled since the lookup (read under the account row lock this
+      // exchange took with the last_login_at update). Refused, never minted.
+      if (identity === 'disabled') return identityDisabledDenial(mapping.orgId, user.id, claims);
       if (identity === 'conflict') {
         console.error('[client-ai] portal identity drift: Entra subject does not resolve to this login', {
           portalUserId: user.id,

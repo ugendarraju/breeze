@@ -408,6 +408,8 @@ echo "  OK  ${placeholder} exists and is empty"
 
 step "Assert the generated .env"
 grep -q "^BREEZE_VERSION=${VERSION}\$" "${WORK_DIR}/.env" || fail "BREEZE_VERSION was not pinned to ${VERSION}"
+grep -Eq '^REDIS_METRICS_PASSWORD=[0-9a-f]{64}$' "${WORK_DIR}/.env" \
+  || fail "the installer did not generate REDIS_METRICS_PASSWORD (read-only Redis metrics user)"
 # api/web/portal resolve against the smoke's throwaway local registry (they
 # were only ever built here, never published to GHCR); binaries is real and
 # stays on ghcr.io. Either way the digest itself must still be a real
@@ -440,6 +442,18 @@ health_status="$(http -o /dev/null -w '%{http_code}' "${BASE}/health")"
 web_status="$(http -o /dev/null -w '%{http_code}' "${BASE}/login")"
 [[ "${web_status}" == "200" ]] || fail "GET ${BASE}/login returned ${web_status}"
 echo "  OK  /health and /login are 200 over HTTPS"
+
+step "Assert the verified release manifest pair is at the binaries volume root (#11870)"
+# The binaries image cannot carry the pair (the signed manifest names that
+# image's own digest), so guided setup copies the pair it verified into the
+# volume. BINARY_SOURCE=local reads it from the parent of AGENT_BINARY_DIR.
+for pair_file in release-artifact-manifest.json release-artifact-manifest.json.ed25519; do
+  docker exec breeze-api cat "/data/binaries/${pair_file}" | cmp -s - "${RELEASE_FIXTURE_DIR}/${pair_file}" \
+    || fail "/data/binaries/${pair_file} in breeze-api is missing or differs from the verified ${pair_file}"
+  cmp -s "${WORK_DIR}/release-manifest/${pair_file}" "${RELEASE_FIXTURE_DIR}/${pair_file}" \
+    || fail "${WORK_DIR}/release-manifest/${pair_file} is missing or differs from the verified ${pair_file}"
+done
+echo "  OK  the verified pair is kept in ${WORK_DIR}/release-manifest and mounted at /data/binaries"
 
 step "Bootstrap admin login at the configured origin (${BASE})"
 jar_direct="$(mktemp)"

@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { zValidator } from '../../lib/validation';
+import { z } from 'zod';
 import { eq } from 'drizzle-orm';
 import { db, withDbTransaction } from '../../db';
 import { readWithPartnerAxisVisibility } from '../../db/partnerAxisRead';
@@ -11,21 +12,34 @@ import { PERMISSIONS } from '../../services/permissions';
 import { CLIENT_AI_ENTRA_CLIENT_ID } from '../../config/env';
 import { resolveScopedOrgId } from '../c2c/helpers';
 import { getOrgPolicy } from '../../services/clientAiPolicy';
+import {
+  AI_TRANSCRIPT_RETENTION_ENFORCE,
+  clientStubPredicate,
+  countTranscriptPreview,
+  transcriptCutoffIso,
+} from '../../services/aiTranscriptRetentionPredicates';
+import { transcriptPreviewDaysSchema } from '../../services/aiDataPolicy';
 import { isPgUniqueViolation } from '../../utils/pgErrors';
 import { lockPortalEntraOrgMappings } from '../../services/portalEntraTenantProof';
+import { auditPortalPasswordFallback } from '../../services/portalPasswordFallback';
+import { canMutateOrgWideGovernance, SITE_CEILING_WRITE_DENIED_MESSAGE } from '../../services/siteCeilingAccess';
 import { putPolicySchema, putTenantMappingSchema } from './schemas';
+import { onlyRetryablePatternCheckIssues } from '@breeze/shared/validators';
 import { clientAiAdminOrgRoutes } from './adminOrgs';
 import { clientAiAdminSessionRoutes } from './adminSessions';
 import { clientAiAdminUsageRoutes } from './adminUsage';
 import { clientAiAdminTemplateRoutes } from './adminTemplates';
 
-import { isHoldingOrg } from '../../services/unassignedPool/protectedOrg';
-import { PROTECTED_ORG_ERROR } from '../../services/unassignedPool/orgType';
+import { managedOrgRefusal } from '../../services/unassignedPool/protectedOrg';
 /**
  * MSP-facing admin surface for Breeze AI for Office (spec §9, consumed by the
  * Plan-4 dashboard): tenant mapping + per-org policy. Mirrors routes/m365.ts:
  * group authMiddleware, feature 404 gate, ORGS_READ/ORGS_WRITE permissions,
- * MFA on the isolation-critical mapping mutations, writeRouteAudit on writes.
+ * MFA on every mapping and policy mutation, writeRouteAudit on writes.
+ *
+ * The tenant mapping and the policy apply to the whole organization, so their
+ * writes also require a caller with no site or exact-device restriction
+ * (`canMutateOrgWideGovernance`).
  *
  * Org access: resolveScopedOrgId(auth, :orgId) returns null when the caller
  * cannot access the org → respond 404 (never reveal cross-tenant existence).
@@ -112,15 +126,21 @@ clientAiAdminRoutes.put(
   zValidator('json', putTenantMappingSchema),
   async (c) => {
     const auth = c.get('auth');
+    if (!canMutateOrgWideGovernance(auth)) {
+      return c.json({ error: SITE_CEILING_WRITE_DENIED_MESSAGE }, 403);
+    }
     const orgId = resolveScopedOrgId(auth, c.req.param('orgId'));
     if (!orgId) return c.json({ error: 'Organization not found' }, 404);
-    // canAccessOrg is true for system scope: the holding org is never a target.
-    if (await isHoldingOrg(orgId)) return c.json(PROTECTED_ORG_ERROR, 409);
-
+    // Neither Breeze-managed org is a target: canAccessOrg is true for the
+    // holding org under system scope, and the Quick Support org is in every
+    // partner member's accessible set.
+    const managedOrg = await managedOrgRefusal(orgId);
+    if (managedOrg) return c.json(managedOrg, 409);
     const { entraTenantId } = c.req.valid('json');
     const now = new Date();
 
     let row: typeof clientAiTenantMappings.$inferSelect | undefined;
+    let before: { entraTenantId: string; provenAt: Date | null } | undefined;
     try {
       // Savepoint so the caught unique violation cannot poison the request
       // transaction and turn the 409 into a 500 at commit (#11203).
@@ -132,6 +152,13 @@ clientAiAdminRoutes.put(
         // would make keep-survivor drop the loser's proven mapping. Released
         // with the savepoint if the upsert fails, else held to request commit.
         await lockPortalEntraOrgMappings([orgId]);
+        // Under the org lock: whether this upsert repoints a PROVEN mapping,
+        // whose proof the repoint trigger then clears (#11582).
+        [before] = await db
+          .select({ entraTenantId: clientAiTenantMappings.entraTenantId, provenAt: clientAiTenantMappings.provenAt })
+          .from(clientAiTenantMappings)
+          .where(eq(clientAiTenantMappings.orgId, orgId))
+          .limit(1);
         return db
           .insert(clientAiTenantMappings)
           .values({
@@ -166,6 +193,11 @@ clientAiAdminRoutes.put(
       resourceName: row.entraTenantId,
       details: { entraTenantId: row.entraTenantId },
     });
+    // The proof was on the old tenant and the trigger cleared it: portal
+    // Microsoft sign-in falls back to password for this org (W4 D2, #11582).
+    if (before?.provenAt && !row.provenAt) {
+      await auditPortalPasswordFallback(c, { orgId, tenantId: before.entraTenantId, cause: 'ai_for_office_mapping_changed' });
+    }
 
     return c.json({ mapping: toMappingResponse(row) });
   }
@@ -177,6 +209,9 @@ clientAiAdminRoutes.delete(
   requireMfa(),
   async (c) => {
     const auth = c.get('auth');
+    if (!canMutateOrgWideGovernance(auth)) {
+      return c.json({ error: SITE_CEILING_WRITE_DENIED_MESSAGE }, 403);
+    }
     const orgId = resolveScopedOrgId(auth, c.req.param('orgId'));
     if (!orgId) return c.json({ error: 'Organization not found' }, 404);
 
@@ -193,6 +228,10 @@ clientAiAdminRoutes.delete(
         resourceId: row.id,
         resourceName: row.entraTenantId,
       });
+      // The row carried the portal tenant proof (D1): Microsoft sign-in falls back (#11582).
+      if (row.provenAt) {
+        await auditPortalPasswordFallback(c, { orgId, tenantId: row.entraTenantId, cause: 'ai_for_office_mapping_removed' });
+      }
     }
 
     return c.json({ mapping: null });
@@ -210,14 +249,52 @@ clientAiAdminRoutes.get('/orgs/:orgId/policy', requireOrgsRead, async (c) => {
   return c.json({ policy });
 });
 
-clientAiAdminRoutes.put(
-  '/orgs/:orgId/policy',
-  requireOrgsWrite,
-  zValidator('json', putPolicySchema),
+/**
+ * Preview of the client-AI transcript window (#4342 W4): how many of the
+ * org's client (AI for Office) sessions are past window N today, counted with
+ * the retention job's own predicate. Same auth and org resolution as the
+ * policy GET above (ORGS_READ; inaccessible org → 404). Request path only:
+ * the count runs under the caller's RLS, never a system escape.
+ */
+clientAiAdminRoutes.get(
+  '/orgs/:orgId/policy/transcript-retention-preview',
+  requireOrgsRead,
+  zValidator('query', z.object({ days: transcriptPreviewDaysSchema })),
   async (c) => {
     const auth = c.get('auth');
     const orgId = resolveScopedOrgId(auth, c.req.param('orgId'));
     if (!orgId) return c.json({ error: 'Organization not found' }, 404);
+    const { days } = c.req.valid('query');
+    const now = new Date();
+    const { eligible, capped } = await countTranscriptPreview(
+      clientStubPredicate(orgId, transcriptCutoffIso(days, now), now),
+    );
+    return c.json({ eligible, capped, enforced: AI_TRANSCRIPT_RETENTION_ENFORCE });
+  }
+);
+
+clientAiAdminRoutes.put(
+  '/orgs/:orgId/policy',
+  requireOrgsWrite,
+  requireMfa(),
+  zValidator('json', putPolicySchema, (result, c) => {
+    // DLP custom-rule checks share a per-turn time budget across requests.
+    // A refusal only because it was spent says nothing about the patterns:
+    // answer "try again", not a validation error.
+    if (!result.success && onlyRetryablePatternCheckIssues(result.error.issues)) {
+      c.header('Retry-After', '1');
+      return c.json({ error: 'Pattern checks are busy. Try again in a moment.', code: 'pattern_check_busy' }, 503);
+    }
+  }),
+  async (c) => {
+    const auth = c.get('auth');
+    if (!canMutateOrgWideGovernance(auth)) {
+      return c.json({ error: SITE_CEILING_WRITE_DENIED_MESSAGE }, 403);
+    }
+    const orgId = resolveScopedOrgId(auth, c.req.param('orgId'));
+    if (!orgId) return c.json({ error: 'Organization not found' }, 404);
+    const managedOrg = await managedOrgRefusal(orgId);
+    if (managedOrg) return c.json(managedOrg, 409);
 
     const body = c.req.valid('json');
     const now = new Date();

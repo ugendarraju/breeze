@@ -8,11 +8,12 @@ import { fetchWithAuth } from '../../stores/auth';
 import { Dialog } from '../shared/Dialog';
 import { showToast } from '../shared/Toast';
 import { OEM_VENDOR_NAMES } from './vendorUpdatesApi';
-import '../../lib/i18n';
+import { i18n } from '../../lib/i18n';
 
 type RebootChoice = 'when_finished' | 'leave_to_me';
 
-type RunResponse = { commandId: string; categories: OemCategory[]; skippedCategories: OemCategory[] };
+/** `observe` is set when the API sent the read-only observation instead (vendor canary, #11065). */
+type RunResponse = { commandId: string; observe?: boolean; categories: OemCategory[]; skippedCategories: OemCategory[] };
 
 export interface RunVendorUpdatesDialogProps {
   open: boolean;
@@ -51,6 +52,11 @@ function refusalMessage(code: string, t: TFunction<'devices'>, minAgentVersion: 
       return t('runVendorUpdatesDialog.refusal.decommissioned');
     case 'cancelled_at_claim':
       return t('runVendorUpdatesDialog.refusal.cancelledAtClaim');
+    // The route sends the shared wire code; the same words as every other
+    // refusal of a command for a tenant that is not active.
+    case 'tenant_inactive':
+    case 'TENANT_INACTIVE':
+      return i18n.t('errors:TENANT_INACTIVE');
     default:
       return undefined;
   }
@@ -97,9 +103,11 @@ export default function RunVendorUpdatesDialog({ open, device, lane, onClose, on
       });
       showToast({
         type: 'success',
-        message: result.skippedCategories?.length
-          ? t('runVendorUpdatesDialog.queuedSkipped', { hostname: device.hostname })
-          : t('runVendorUpdatesDialog.queued', { hostname: device.hostname }),
+        message: result.observe
+          ? t('runVendorUpdatesDialog.observeQueued', { hostname: device.hostname })
+          : result.skippedCategories?.length
+            ? t('runVendorUpdatesDialog.queuedSkipped', { hostname: device.hostname })
+            : t('runVendorUpdatesDialog.queued', { hostname: device.hostname }),
       });
       onCompleted(result);
       onClose();

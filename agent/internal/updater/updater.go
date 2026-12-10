@@ -19,12 +19,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/breeze-rmm/agent/internal/agentfile"
 	"github.com/breeze-rmm/agent/internal/config"
 	"github.com/breeze-rmm/agent/internal/hostpolicy"
 	"github.com/breeze-rmm/agent/internal/logging"
 	"github.com/breeze-rmm/agent/internal/netpolicy"
 	"github.com/breeze-rmm/agent/internal/procspawn"
 	"github.com/breeze-rmm/agent/internal/secmem"
+	"github.com/breeze-rmm/agent/pkg/httpguard"
 )
 
 var log = logging.L("updater")
@@ -1592,10 +1594,10 @@ func (u *Updater) downloadBinary(version string) (string, updateManifest, []byte
 
 	// Step 2: Download the actual binary from the manifest URL. info.URL may
 	// be cross-origin from the configured control plane (a signed manifest
-	// legitimately points at a public CDN); downloadFromURL no longer
-	// enforces an origin match itself — destination safety (scheme, dial-time
-	// address, redirect chain, credential stripping) is u.client's job alone,
-	// via the netpolicy.Policy built in updaterPolicy.
+	// legitimately points at a public CDN); downloadFromURL sends the agent
+	// credential only to a control-plane origin, and the rest of destination
+	// safety (scheme, dial-time address, redirect chain, credential stripping)
+	// is u.client's job, via the netpolicy.Policy built in updaterPolicy.
 	tempPath, err := u.downloadFromURL(info.URL)
 	if err != nil {
 		return "", updateManifest{}, nil, err
@@ -1636,34 +1638,51 @@ func (u *Updater) verifyChecksum(path, expectedChecksum string) error {
 	return nil
 }
 
-// backupCurrentBinary creates a backup of the current binary
+// backupCurrentBinary creates a backup of the current binary. The copy is
+// written to a new file created exclusively under a random name beside the
+// backup (it never opens an existing name, so never a link), its mode is set
+// through that handle, and it is then renamed over the backup path; a rename
+// replaces whatever name is there, a link included, without following it.
 func (u *Updater) backupCurrentBinary() error {
-	// Remove old backup if exists
-	removeCleanup(u.config.BackupPath)
-
-	// Copy current binary to backup
 	src, err := os.Open(u.config.BinaryPath)
 	if err != nil {
 		return err
 	}
 	defer src.Close()
-
-	dst, err := os.Create(u.config.BackupPath)
+	info, err := src.Stat()
 	if err != nil {
 		return err
 	}
-	defer dst.Close()
 
+	dst, err := os.CreateTemp(filepath.Dir(u.config.BackupPath), ".breeze-agent-backup-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := dst.Name()
+	ok := false
+	defer func() {
+		_ = dst.Close()
+		if !ok {
+			removeCleanup(tmp)
+		}
+	}()
 	if _, err := io.Copy(dst, src); err != nil {
 		return err
 	}
-
-	// Copy permissions
-	info, err := os.Stat(u.config.BinaryPath)
-	if err != nil {
+	if err := dst.Chmod(info.Mode()); err != nil {
 		return err
 	}
-	return os.Chmod(u.config.BackupPath, info.Mode())
+	if err := dst.Sync(); err != nil {
+		return err
+	}
+	if err := dst.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, u.config.BackupPath); err != nil {
+		return err
+	}
+	ok = true
+	return nil
 }
 
 // verifyStagedBinarySignature checks that a binary staged for installation
@@ -1905,12 +1924,24 @@ func (u *Updater) UpdateFromURL(rawURL, expectedChecksum string, opts UpdateOpti
 	return nil
 }
 
+// sendsCredentialTo reports whether rawURL has the origin (scheme, host and
+// port) of the configured primary or backup control plane. Only those
+// requests carry the agent credential.
+func (u *Updater) sendsCredentialTo(rawURL string) bool {
+	if httpguard.SameOrigin(rawURL, u.serverURL()) {
+		return true
+	}
+	return u.config != nil && httpguard.SameOrigin(rawURL, u.config.BackupServerURL)
+}
+
 // downloadFromURL downloads a binary directly from the given URL to a temp
 // file. rawURL may be cross-origin from the configured control plane — the
 // signed-manifest flow legitimately follows a control-plane URL to a public
-// CDN — so this method does NOT compare origins itself. All destination
-// safety (scheme, dial-time address, redirect chain, credential stripping on
-// origin change) is enforced by the netpolicy client. During containment,
+// CDN, and a helper dev push supplies its own URL. The agent credential is
+// attached only when rawURL is a control-plane origin (sendsCredentialTo);
+// the download route does not require it. The rest of destination safety
+// (scheme, dial-time address, redirect chain, credential stripping on origin
+// change) is enforced by the netpolicy client. During containment,
 // artifactRequest additionally restricts every hop to control-plane hosts.
 func (u *Updater) downloadFromURL(rawURL string) (string, error) {
 	if err := u.checkClient(); err != nil {
@@ -1924,7 +1955,9 @@ func (u *Updater) downloadFromURL(rawURL string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("invalid download URL: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+u.config.AuthToken.Reveal())
+	if u.sendsCredentialTo(rawURL) {
+		req.Header.Set("Authorization", "Bearer "+u.config.AuthToken.Reveal())
+	}
 
 	resp, err := u.artifactRequest(req)
 	if err != nil {
@@ -1996,26 +2029,27 @@ func removeCleanup(path string) {
 	}
 }
 
-// Rollback restores the backup binary
+// Rollback restores the backup binary. The backup is restored only when it
+// is the agent's own regular file with one name (agentfile.Open: not a link,
+// owned by the account the agent runs as), and it is copied through the
+// handle that was checked.
 func (u *Updater) Rollback() error {
 	log.Info("rolling back to previous version")
 
-	if _, err := os.Stat(u.config.BackupPath); os.IsNotExist(err) {
+	src, _, err := agentfile.Open(u.config.BackupPath)
+	if os.IsNotExist(err) {
 		return fmt.Errorf("no backup found at %s", u.config.BackupPath)
 	}
+	if err != nil {
+		return fmt.Errorf("backup at %s not restored: %w", u.config.BackupPath, err)
+	}
+	defer func() { _ = src.Close() }()
 
 	// On Unix, unlink the current binary before writing the backup.
 	// Same reason as replaceBinary: avoid ETXTBSY on a running executable.
 	if runtime.GOOS != "windows" {
 		os.Remove(u.config.BinaryPath)
 	}
-
-	// Copy backup to current location
-	src, err := os.Open(u.config.BackupPath)
-	if err != nil {
-		return err
-	}
-	defer src.Close()
 
 	dst, err := os.Create(u.config.BinaryPath)
 	if err != nil {

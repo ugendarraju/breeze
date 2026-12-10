@@ -25,6 +25,7 @@ import {
   AI_AGENT_RUN_SETTLED_STATUSES,
   CHECK_IN_EVIDENCE_OUTPUT_MAX,
   evaluateCheckInTrigger,
+  loadTriggerSubject,
   subjectOrgId,
   triggerSubjectScope,
   type TriggerSubject,
@@ -40,6 +41,7 @@ const NOW = new Date('2026-11-08T12:00:00.000Z');
 const FINISHED = new Date('2026-11-08T11:58:00.000Z');
 
 const ceiling = (over: Partial<GrantCeiling> = {}): GrantCeiling => ({
+  assessmentAutonomy: { pinned: null, live: 'ask' },
   grantId: '00000000-0000-4000-8000-000000000a01',
   revisionId: '00000000-0000-4000-8000-000000000a02',
   partnerId: PARTNER,
@@ -195,6 +197,24 @@ describe('evaluateCheckInTrigger — run_settled', () => {
     }
   });
 
+  // #11965: a run parked on approval is not settled while any step it proposed
+  // is still open (waiting for a person, approved but not yet run, or running).
+  it('pending while awaiting_approval with open steps; met once none is open', async () => {
+    h.rows = [run({ status: 'awaiting_approval', finishedAt: FINISHED, openSteps: 2 })];
+    expect(await evaluateCheckInTrigger(row('run_settled'), ceiling(), NOW)).toEqual({ state: 'pending', stateLine: 'the run is still going' });
+    h.rows = [run({ status: 'awaiting_approval', finishedAt: FINISHED, openSteps: '1' })];
+    expect(await evaluateCheckInTrigger(row('run_settled'), ceiling(), NOW)).toEqual({ state: 'pending', stateLine: 'the run is still going' });
+    h.rows = [run({ status: 'awaiting_approval', finishedAt: FINISHED, openSteps: 0 })];
+    expect(await evaluateCheckInTrigger(row('run_settled'), ceiling(), NOW)).toEqual({
+      state: 'met', evidence: { kind: 'run_settled', status: 'awaiting_approval', at: FINISHED.toISOString() },
+    });
+  });
+
+  it('an open-step count never holds back a run in any other settled status', async () => {
+    h.rows = [run({ status: 'completed', openSteps: 3 })];
+    expect(await evaluateCheckInTrigger(row('run_settled'), ceiling(), NOW)).toMatchObject({ state: 'met' });
+  });
+
   it('pending while queued or running', async () => {
     for (const status of ['queued', 'running']) {
       h.rows = [run({ status, finishedAt: null })];
@@ -226,9 +246,33 @@ describe('subjectOrgId', () => {
   });
 });
 
+describe('loadTriggerSubject — the name the fired post shows (#11675)', () => {
+  it('a device is its display name, else its hostname', async () => {
+    h.rows = [{ orgId: ORG, partnerId: PARTNER, siteId: SITE, status: 'online', lastSeenAt: null, displayName: '  ', hostname: 'HL-PARTNER-MBP' }];
+    expect((await loadTriggerSubject('device_online', SUBJECT))!.name).toBe('HL-PARTNER-MBP');
+    h.rows = [{ orgId: ORG, partnerId: PARTNER, siteId: SITE, status: 'online', lastSeenAt: null, displayName: 'Partner MacBook', hostname: 'HL-PARTNER-MBP' }];
+    expect((await loadTriggerSubject('device_online', SUBJECT))!.name).toBe('Partner MacBook');
+  });
+
+  it('a script is "<script> on <device>"; a command "<type> on <device>"; a run "the run on <device>"; never the bare device', async () => {
+    h.rows = [{ orgId: ORG, partnerId: PARTNER, siteId: SITE, status: 'completed', completedAt: null, exitCode: 0, stdout: null, stderr: null, scriptName: 'Clear temp', displayName: null, hostname: 'FS01' }];
+    expect((await loadTriggerSubject('script_finished', SUBJECT))!.name).toBe('Clear temp on FS01');
+    h.rows = [{ orgId: ORG, partnerId: PARTNER, siteId: SITE, status: 'completed', completedAt: null, exitCode: 0, stdout: null, stderr: null, scriptName: null, displayName: null, hostname: 'FS01' }];
+    expect((await loadTriggerSubject('script_finished', SUBJECT))!.name).toBe('the script on FS01');
+    h.rows = [{ orgId: ORG, partnerId: PARTNER, siteId: SITE, status: 'completed', completedAt: null, exitCode: 0, stdout: null, stderr: null, scriptName: null, displayName: null, hostname: null }];
+    expect((await loadTriggerSubject('script_finished', SUBJECT))!.name).toBeNull();
+    h.rows = [{ orgId: ORG, partnerId: PARTNER, siteId: SITE, status: 'completed', completedAt: null, result: null, type: 'reboot', displayName: null, hostname: 'FS01' }];
+    expect((await loadTriggerSubject('command_finished', SUBJECT))!.name).toBe('reboot on FS01');
+    h.rows = [{ orgId: ORG, partnerId: PARTNER, siteId: SITE, status: 'completed', finishedAt: null, displayName: null, hostname: 'FS01' }];
+    expect((await loadTriggerSubject('run_settled', SUBJECT))!.name).toBe('the run on FS01');
+    h.rows = [{ orgId: ORG, partnerId: PARTNER, siteId: null, status: 'completed', finishedAt: null, displayName: null, hostname: null }];
+    expect((await loadTriggerSubject('run_settled', SUBJECT))!.name).toBeNull();
+  });
+});
+
 describe('triggerSubjectScope', () => {
   const subject = (over: Partial<TriggerSubject> = {}): TriggerSubject => ({
-    kind: 'script_finished', orgId: ORG, partnerId: PARTNER, siteId: SITE, status: 'running', at: null, exitCode: null, output: null, lastSeenAt: null, ...over,
+    kind: 'script_finished', orgId: ORG, partnerId: PARTNER, siteId: SITE, status: 'running', at: null, exitCode: null, output: null, lastSeenAt: null, name: null, ...over,
   });
 
   // The fire-time re-check used to be org and site only, so a grant revised to

@@ -12,6 +12,7 @@ import {
   resolveWindowsUpdatePackageId,
   windowsUpdateUnresolvedMessage,
 } from '../../services/softwareUpdateTarget';
+import { isTenantInactiveRefusal, tenantInactiveRefusalResponse } from '../../services/tenantWorkEligibility';
 
 export const softwareActionsRoutes = new Hono();
 
@@ -75,6 +76,7 @@ softwareActionsRoutes.post(
     });
 
     if (!queued.command) {
+      if (isTenantInactiveRefusal(queued)) return tenantInactiveRefusalResponse(c);
       return c.json({ error: queued.error || 'Failed to queue software_update command' }, 503);
     }
 
@@ -135,6 +137,7 @@ softwareActionsRoutes.post(
     });
 
     if (!queued.command) {
+      if (isTenantInactiveRefusal(queued)) return tenantInactiveRefusalResponse(c);
       return c.json({ error: queued.error || 'Failed to queue software_uninstall command' }, 503);
     }
 

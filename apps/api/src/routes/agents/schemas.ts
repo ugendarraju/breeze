@@ -5,6 +5,9 @@ import { promptHostTelemetrySchema } from '@breeze/shared/promptHost';
 import { redactSecretsFromOutput } from '../../services/secretRedaction';
 import { MAX_AGENT_WARRANTY_ENTITLEMENTS } from '../../services/warrantyDataSources';
 import { PG_UUID_REGEX } from '../../utils/uuid';
+import { normalizeSystemUuid } from '../../services/reinstallCandidates/systemUuid';
+import { BACKUP_SNAPSHOT_ID_MAX_LENGTH } from '../../db/schema/backupConstants';
+import { DEVICE_POLICY_STATE_ROW_LIMIT } from './policyStateLimits';
 
 // ============================================
 // Enrollment
@@ -44,37 +47,70 @@ const productSkuField = z.string().transform((value) => {
   return trimmed && trimmed.length <= 100 ? trimmed : undefined;
 }).optional();
 
+/**
+ * `systemUuid` on enroll and on the hardware report (#8318 §7.2). Tolerant: a
+ * value of any shape never fails the request. Absent stays `undefined` (the
+ * stored value is left alone); present is normalized with the agent's rules,
+ * and a rejected value (malformed, a placeholder, not a string) becomes
+ * `null`, which is stored as NULL.
+ */
+export const systemUuidField = z
+  .unknown()
+  .optional()
+  .transform((value): string | null | undefined =>
+    value === undefined ? undefined : normalizeSystemUuid(typeof value === 'string' ? value : null));
+
+/**
+ * An optional informational string stored in a varchar(max) column: a longer
+ * value is dropped (stored as absent) rather than failing the whole request on
+ * a Postgres length error, the productSku rule above. Measured in characters
+ * (code points), as the column counts them, not UTF-16 units.
+ */
+const fitsColumn = (max: number) =>
+  z
+    .string()
+    .transform((value) => (value.length <= max || Array.from(value).length <= max ? value : undefined))
+    .optional();
+
+// Enrollment is unauthenticated until the key is checked, so every free-text
+// field is bounded by what its column holds (devices.hostname varchar(255),
+// os_version 100, architecture 20, agent_version 50; device_hardware and
+// device_network as noted). The key and secret are only hashed; 256 is four
+// times the length of a generated one.
 export const enrollSchema = z.object({
-  enrollmentKey: z.string().min(1),
-  enrollmentSecret: z.string().min(1).optional(),
-  hostname: z.string().min(1),
+  enrollmentKey: z.string().min(1).max(256),
+  enrollmentSecret: z.string().min(1).max(256).optional(),
+  hostname: z.string().min(1).max(255),
   osType: z.enum(['windows', 'macos', 'linux']),
-  osVersion: z.string().min(1),
-  architecture: z.string().min(1),
-  agentVersion: z.string().min(1),
+  osVersion: z.string().min(1).max(100),
+  architecture: z.string().min(1).max(20),
+  agentVersion: z.string().min(1).max(50),
   deviceRole: z.enum(DEVICE_ROLES).optional(),
   isVirtual: z.boolean().optional(),
   virtualizationPlatform: z.enum(VIRTUALIZATION_PLATFORMS).optional(),
   hardwareInfo: z.object({
-    cpuModel: z.string().optional(),
+    cpuModel: fitsColumn(255),
     cpuCores: z.number().int().optional(),
     cpuThreads: z.number().int().optional(),
     ramTotalMb: z.number().int().optional(),
     diskTotalGb: z.number().int().optional(),
-    serialNumber: z.string().optional(),
+    serialNumber: fitsColumn(100),
     productSku: productSkuField,
-    manufacturer: z.string().optional(),
-    model: z.string().optional(),
-    motherboardManufacturer: z.string().optional(),
-    motherboardProduct: z.string().optional(),
-    motherboardVersion: z.string().optional(),
-    biosVersion: z.string().optional(),
-    gpuModel: z.string().optional()
+    manufacturer: fitsColumn(255),
+    model: fitsColumn(255),
+    motherboardManufacturer: fitsColumn(255),
+    motherboardProduct: fitsColumn(255),
+    motherboardVersion: fitsColumn(255),
+    biosVersion: fitsColumn(100),
+    gpuModel: fitsColumn(255),
+    systemUuid: systemUuidField,
   }).optional(),
   networkInfo: z.array(z.object({
-    name: z.string(),
-    mac: z.string().optional(),
-    ip: z.string().optional(),
+    // device_network.interface_name is text; 1024 caps the request without
+    // refusing a long adapter alias.
+    name: z.string().max(1024),
+    mac: fitsColumn(64),
+    ip: fitsColumn(45),
     isPrimary: z.boolean().optional()
   })).max(100).optional(),
   // #8318 wave 1b — the capabilities a new install declares at enrollment.
@@ -193,6 +229,9 @@ export const heartbeatSchema = z.object({
   // Version/shape failures are report-local and must not reject the heartbeat.
   networkContextV1: z.unknown().optional(),
   networkContextReset: z.unknown().optional(),
+  // Learned networks (#12369, contract C1). Parsed report-locally by services/learnedNetworks/ingest;
+  // absent = no change, so a beat without it never clears anything.
+  networkAttachmentsV1: z.unknown().optional(),
   // #8608 — log-shipping health. z.unknown() so a malformed object can never
   // reject the beat; services/logShippingHealth.parseLogShipping strict-parses
   // it separately (a bad value is `invalid`, never coerced to a healthy zero).
@@ -202,6 +241,11 @@ export const heartbeatSchema = z.object({
   // services/watchdogInstallHealth.parseWatchdogInstall strict-parses it
   // separately (a bad value is `invalid`: no state change, never coerced).
   watchdogInstall: z.unknown().optional(),
+  // #8868 — control-plane block episode. OPTIONAL (old agents omit it) and
+  // z.unknown() so a malformed object can never reject the beat;
+  // services/controlPlaneBlockHealth.parseControlPlaneBlock strict-parses it
+  // separately (a bad value is `invalid`: no change, never clears).
+  controlPlaneBlock: z.unknown().optional(),
   metrics: z.object({
     cpuPercent: z.number(),
     ramPercent: z.number(),
@@ -219,8 +263,11 @@ export const heartbeatSchema = z.object({
     networkOutBytes: uint64Counter.optional().catch(undefined),
     bandwidthInBps: z.number().int().min(0).optional().catch(undefined),
     bandwidthOutBps: z.number().int().min(0).optional().catch(undefined),
+    // Stored as-is in device_metrics.interface_stats once per beat, so the
+    // name carries a bound; an over-long one drops the array (tolerant
+    // contract above), never the beat.
     interfaceStats: z.array(z.object({
-      name: z.string().min(1),
+      name: z.string().min(1).max(256),
       inBytesPerSec: z.number().int().min(0),
       outBytesPerSec: z.number().int().min(0),
       inBytes: uint64Counter,
@@ -283,7 +330,15 @@ export const heartbeatSchema = z.object({
   // helper. Same contract.
   backupIntegrityProtocolVersion: z.number().int().nullable().optional().catch(undefined),
   backupWriteProtocolVersion: z.number().int().nullable().optional().catch(undefined),
-  rollbackComponentVersions: z.record(
+  // Hyper-V checkpoint backup capability of the same helper (#13125 W05a).
+  // Its own field, not a write protocol bump: an older server strips it (this
+  // schema drops unknown keys) and keeps reading write protocol 2. Same
+  // number / absent contract; an explicit null differs: it clears the stored
+  // value instead of keeping it (hypervCheckpointProtocolColumnWrite).
+  backupHypervCheckpointProtocolVersion: z.number().int().nullable().optional().catch(undefined),
+  // partialRecord: zod 4's z.record with enum keys requires every key, and the
+  // agent leaves out components that are not installed.
+  rollbackComponentVersions: z.partialRecord(
     z.enum(['agent', 'helper', 'user-helper', 'watchdog', 'backup']),
     z.string().min(1).max(20),
   ).optional().catch(undefined),
@@ -403,7 +458,9 @@ export const heartbeatSchema = z.object({
     commandsOverdue: z.number().int().min(0).optional().catch(undefined),
   }).optional().catch(undefined),
   role: z.enum(['agent', 'watchdog']).optional(),
-  watchdogState: z.string().optional().catch(undefined),
+  // The watchdog sends one of a few short state names (CONNECTING ... FAILOVER);
+  // the value is stored in the restart log row and its dedupe signature.
+  watchdogState: z.string().max(64).optional().catch(undefined),
   // Watchdog-only: 24h restart accounting for the main agent (#799 Layer B).
   // Optional informational fields, so they tolerate a bad/oversized value
   // (drop it) rather than 400-ing the whole heartbeat.
@@ -436,6 +493,7 @@ export const heartbeatSchema = z.object({
     networkIsolationMechanism: z.enum(ISOLATION_MECHANISMS).optional().catch(undefined),
     networkIsolationUnsupportedReason: truncated(1000).optional().catch(undefined),
     networkIsolationReady: z.boolean().optional().catch(undefined),
+    networkIsolationDeadMan: z.boolean().optional().catch(undefined),
 
     outboundNetworkPolicyVersion: z.number().int().optional().catch(undefined),
     // #3409 PR4 — encrypted secret-env delivery. Same informational contract:
@@ -478,8 +536,16 @@ export const heartbeatSchema = z.object({
     // #10190 W03 — the agent caches the response's `promptIdentity` block (the
     // MSP name, colour and logo metadata drawn on every device prompt) and
     // fetches the logo from GET /:id/prompt-identity/logo. Parse-only, never
-    // persisted; anything but exactly 1 gets no block.
-    promptIdentityProtocolVersion: z.number().int().optional().catch(undefined),
+    // persisted. Support contact is negotiated independently.
+    promptIdentityProtocolVersion: z.number().int().positive().optional().catch(undefined),
+    promptIdentitySupportVersion: z.number().int().positive().optional().catch(undefined),
+    promptIdentityTrayIconVersion: z.number().int().positive().optional().catch(undefined),
+    // #13240 — the agent can deliver a per-person Assist credential to a
+    // capable Assist build. Same tolerant contract; anything but exactly 1 is 0.
+    assistPrincipalProtocolVersion: z.number().int().optional().catch(undefined),
+    // #13240 W08: the agent forwards assistRevisions to the owning Assist sessions.
+    // Parse-only, never persisted. Exactly 1 requests the revision block.
+    assistRevisionsProtocolVersion: z.number().int().optional().catch(undefined),
     // #8318 wave 1b — the bounded rebind (reinstall reattach, §6.2). Recorded
     // non-sticky on every main and parked beat; 1 makes the device eligible to
     // be the source of a reattach and to receive the signed `rebind`
@@ -681,6 +747,10 @@ export const AGENT_COMMAND_ERROR_CODES = [
   'isolation_stale_generation',
   'isolation_invalid_spec',
   'isolation_busy',
+  // A verification failed on the agent without being started: it waited on
+  // the verification lane past a useful run's budget (#11813). Persisted as
+  // the verification's reasonCode (routes/backup/verificationScheduled.ts).
+  'verification_queue_expired',
 ] as const;
 
 export type AgentCommandErrorCode = (typeof AGENT_COMMAND_ERROR_CODES)[number];
@@ -692,9 +762,11 @@ export function isAgentCommandErrorCode(value: unknown): value is AgentCommandEr
 }
 
 /**
- * The ten statuses an agent can report for a System Restore checkpoint
- * attempt (#4609, W06 #4757). Mirrors `Status` in
- * agent/internal/systemrestore/types.go. 'requested' is deliberately absent:
+ * The eleven statuses an agent can report for a System Restore checkpoint
+ * attempt (#4609, W06 #4757; 'interrupted' #9163). Mirrors `Status` in
+ * agent/internal/systemrestore/types.go, except 'interrupted': the API accepts
+ * it ahead of the agent half of #9163, which adds `StatusInterrupted` (the
+ * API must be deployed first). 'requested' is deliberately absent:
  * it is server-only, written at command-creation time, and an agent claiming
  * it is malformed. Pinned against the shared union and the ledger statuses in
  * restorePointResultSchema.test.ts.
@@ -710,6 +782,7 @@ export const RESTORE_POINT_OUTCOME_STATUSES = [
   'insufficient_privileges',
   'verification_failed',
   'failed',
+  'interrupted',
 ] as const satisfies ReadonlyArray<RestorePointOutcome['status']>;
 
 const RESTORE_POINT_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -794,6 +867,15 @@ export function parseRestorePointOutcome(raw: unknown): RestorePointOutcome | nu
   const classified = classifyRestorePointOutcome(raw);
   return classified.ok ? classified.outcome : null;
 }
+
+/**
+ * Longest command id an agent may send back. Ids the API issues are a short
+ * prefix plus a UUID; the longest agent-made id is `vault-auto-sync-` plus a
+ * snapshot id of up to BACKUP_SNAPSHOT_ID_MAX_LENGTH characters. The id becomes
+ * part of log lines, database lookups and cache keys, so a frame carrying a
+ * longer one is refused at the schema (and on the HTTP result route's path).
+ */
+export const MAX_AGENT_COMMAND_ID_LENGTH = Math.max(256, 'vault-auto-sync-'.length + BACKUP_SNAPSHOT_ID_MAX_LENGTH);
 
 export const commandResultSchema = z.object({
   status: z.enum(['completed', 'failed', 'timeout']),
@@ -1059,6 +1141,11 @@ export const updateHardwareSchema = z.object({
   motherboardVersion: z.string().optional(),
   biosVersion: z.string().optional(),
   gpuModel: z.string().optional(),
+  systemUuid: systemUuidField,
+  // #8318 T1 (§12.1): false when the machine has no TPM or TBS is unavailable.
+  // Tolerant like systemUuid: anything but a boolean is dropped, never a 400.
+  // The EK baseline itself is never part of this report (attestation route only).
+  tpmAvailable: z.unknown().optional().transform((v) => (typeof v === 'boolean' ? v : undefined)),
   // #5351: kept RAW here and validated separately with
   // agentMemoryInventorySchema by the route, so an invalid memory block is
   // logged and ignored instead of 400-ing the whole hardware report.
@@ -1124,7 +1211,8 @@ export const updateDisksSchema = z.object({
     usedGb: z.number(),
     freeGb: z.number(),
     usedPercent: z.number(),
-    health: z.string().optional()
+    health: z.string().optional(),
+    isOsVolume: z.boolean().optional()
   })).max(100)
 });
 
@@ -1147,6 +1235,11 @@ export const updateNetworkSchema = z.object({
 // State
 // ============================================
 
+// One request carries at most DEVICE_POLICY_STATE_ROW_LIMIT entries. Strings
+// have no limit here on purpose: services/devicePolicyState.ts bounds each
+// entry (an over-long value is stored truncated and marked, an over-long path
+// or name drops that entry only), so one long value never refuses the whole
+// report. The request body limit bounds the total.
 export const updateRegistryStateSchema = z.object({
   entries: z.array(z.object({
     registryPath: z.string().min(1),
@@ -1154,7 +1247,7 @@ export const updateRegistryStateSchema = z.object({
     valueData: z.union([z.string(), z.number(), z.boolean(), z.null()]).optional(),
     valueType: z.string().optional(),
     collectedAt: z.string().optional()
-  })).max(5000),
+  })).max(DEVICE_POLICY_STATE_ROW_LIMIT),
   replace: z.boolean().optional().default(true)
 });
 
@@ -1164,7 +1257,7 @@ export const updateConfigStateSchema = z.object({
     configKey: z.string().min(1),
     configValue: z.union([z.string(), z.number(), z.boolean(), z.null()]).optional(),
     collectedAt: z.string().optional()
-  })).max(5000),
+  })).max(DEVICE_POLICY_STATE_ROW_LIMIT),
   replace: z.boolean().optional().default(true)
 });
 

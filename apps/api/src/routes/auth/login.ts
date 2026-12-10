@@ -8,11 +8,12 @@ import {
   verifyToken,
   verifyPassword,
   rateLimiter,
+  refundRateLimitEntries,
   loginLimiter,
   getRefreshRateLimit,
   getRefreshRateWindowSeconds,
   getRedis,
-  isRefreshTokenJtiRevoked,
+  lookupRefreshTokenJti,
   revokeAllUserTokens,
   revokeRefreshTokenJti,
   markRefreshTokenJtiRotated,
@@ -21,9 +22,9 @@ import {
   isFamilyRevoked,
   touchFamilyLastUsed,
   isTokenIssuedBeforePasswordChange,
-  recordAccountFailure,
+  reserveAccountAttempt,
+  releaseAccountAttempt,
   clearAccountFailures,
-  isAccountLocked,
   getAccountLockoutWindowSeconds,
   getUserEpochs,
   getRefreshFamily,
@@ -43,10 +44,10 @@ import {
   type UserSessionIdentity,
 } from '../../services';
 import { advanceUserEpochs } from '../../services/authLifecycle';
-import { mfaSrcFor } from '../../services/mfaAssuranceSource';
+import { resolveNoFactorSessionMfa } from '../../services/mfaAssuranceSource';
 import { performOrdinaryTerminalLogout } from '../../services/terminalLogout';
 import { getEmailService } from '../../services/email';
-import { createHash } from 'crypto';
+import { issuePasswordResetGrant } from '../../services/passwordResetGrant';
 import { authMiddleware } from '../../middleware/auth';
 import { createAuditLogAsync } from '../../services/auditService';
 import { recordFailedLogin } from '../../services/anomalyMetrics';
@@ -66,7 +67,9 @@ import {
   isTokenRevokedForUser,
   revokeCurrentRefreshTokenJti,
   resolveCurrentUserTokenContext,
+  resolveSessionTokenContextForRefresh,
   NoTenantMembershipError,
+  SessionTenantAxisError,
   auditUserLoginFailure,
   auditLogin,
   userRequiresSetup,
@@ -152,23 +155,22 @@ function refreshIssuanceAdmissionError(c: Context, error: unknown): Response | n
   return authIssuanceAdmissionError(c, error);
 }
 
-// Task 10 helper: bump the per-account failure counter, and if THIS
-// attempt is the one that crossed the lockout threshold, fire a security
-// notification email + audit event exactly once. Pulled into a helper so
-// the login handler stays readable; called fire-and-forget so the user
-// still gets their 401 promptly.
-// Exported for the #4067 SSO link-confirm ceremony, which is a password
-// oracle of the same class as /login and must share the same lockout
-// escalation (audit + notify email + reset envelope), not just the counter.
-export async function recordAccountFailureAndMaybeNotify(
+// Task 10 helper: the account has just been locked (a wrong password on the
+// attempt that reached the limit, see reserveAccountAttempt's reachesLimit):
+// fire the security notification email + audit event. Exactly one attempt
+// reaches the limit each time the counter climbs to it, so this fires once per
+// lock. Called fire-and-forget so
+// the user still gets their 401 promptly.
+// Exported for the #4067 SSO link-confirm ceremony and the signup-link
+// password confirmation, which are password oracles of the same class as
+// /login and share the same lockout escalation (audit + notify email + reset
+// envelope), not just the counter.
+export async function notifyAccountLocked(
   c: Context,
   user: { id: string; email: string; name?: string | null },
-  normalizedEmail: string
+  consecutiveFailures: number
 ): Promise<void> {
   try {
-    const result = await recordAccountFailure(getRedis(), normalizedEmail);
-    if (!result.newlyLocked) return;
-
     // Audit the lockout itself (separate from the normal `user.login.failed`
     // audit row that the caller already emits). Lets ops correlate the
     // lockout event with the surrounding failure pattern.
@@ -180,7 +182,7 @@ export async function recordAccountFailureAndMaybeNotify(
       result: 'denied',
       details: {
         method: 'password',
-        consecutiveFailures: result.count,
+        consecutiveFailures,
         action: 'auth.login.account_locked',
         lockoutWindowSeconds: getAccountLockoutWindowSeconds()
       }
@@ -194,21 +196,22 @@ export async function recordAccountFailureAndMaybeNotify(
     // SR2-08: same generation+email envelope as /forgot-password. Pre-auth
     // path (no ambient DB context) — wrap the epoch advance in the system
     // context, same reasoning as /forgot-password.
-    const resetToken = nanoid(48);
-    const tokenHash = createHash('sha256').update(resetToken).digest('hex');
+    // The grant is sealed by the API (services/passwordResetGrant.ts), the
+    // same writer the forgot-password worker uses. Without Redis the link
+    // carries a token that names no grant, exactly as before.
+    let resetToken = nanoid(48);
     const redis = getRedis();
     if (redis) {
       const gen = await withSystemDbAccessContext(() =>
         db.transaction(async (tx) => advanceUserEpochs(tx, user.id, { passwordReset: true }))
       );
-      const envelope = {
+      resetToken = await issuePasswordResetGrant(redis, {
         userId: user.id,
         passwordResetEpoch: gen.passwordResetEpoch,
         // The lockout path only has the user's live email (not a
         // request-supplied address) — this is always the current one.
         email: user.email.toLowerCase(),
-      };
-      await redis.setex(`reset:${tokenHash}`, 3600, JSON.stringify(envelope));
+      });
     }
     const appBaseUrl = (process.env.DASHBOARD_URL || process.env.PUBLIC_APP_URL || 'http://localhost:4321').replace(/\/$/, '');
     const resetUrl = `${appBaseUrl}/reset-password?token=${encodeURIComponent(resetToken)}`;
@@ -229,7 +232,7 @@ export async function recordAccountFailureAndMaybeNotify(
       console.warn('[auth] Email service not configured; account-locked email was not sent');
     }
   } catch (err) {
-    console.error('[auth] recordAccountFailureAndMaybeNotify failed:', err);
+    console.error('[auth] notifyAccountLocked failed:', err);
   }
 }
 
@@ -335,33 +338,35 @@ loginRoutes.post('/login', cfAccessLoginMiddleware, zValidator('json', loginSche
     return c.json(genericAuthError(), 401);
   }
 
-  // Task 10: per-account lockout check. Runs AFTER the user lookup so
-  // a locked vs unlocked email isn't observable via timing — the timing
-  // already says "this email exists" since we run a real argon2 verify
-  // below on the user-found branch, so an additional Redis GET here
-  // doesn't leak any new information. Important: DENYING the login even
-  // when the password is correct is the whole point — a locked account
-  // means "we don't trust this session right now", not "your password
-  // is wrong". The response shape is the generic 401 (SR2-23), but the
-  // denial stands. The lockout window expires automatically; the user can
-  // also unblock themselves by completing a password reset.
+  // Task 10: per-account lockout. Runs AFTER the user lookup so a locked vs
+  // unlocked email isn't observable via timing — the timing already says
+  // "this email exists" since we run a real argon2 verify below on the
+  // user-found branch. DENYING the login even when the password is correct is
+  // the whole point — a locked account means "we don't trust this session
+  // right now", not "your password is wrong". The response shape is the
+  // generic 401, but the denial stands. The lockout window expires
+  // automatically; the user can also unblock themselves by completing a
+  // password reset.
   //
-  // SR2-23: this is a FLAG, not an early return. The old code short-circuited
-  // here, which meant a locked account skipped the argon2 verify below and
-  // answered measurably sooner than a live account whenever argon2 outruns the
-  // wall-clock floor — moving the enumeration oracle from the body into the
-  // latency. Both denial paths now do identical work: one Redis GET, one argon2
-  // verify, one floored 401.
-  const accountLocked = e2eMode
-    ? false
-    : await isAccountLocked(getRedis(), normalizedEmail);
+  // The attempt is RESERVED before the password is checked (one atomic Redis
+  // step), so concurrent guesses each take their own slot and at most
+  // LOGIN_ACCOUNT_LOCKOUT_MAX password results are honoured per window. A
+  // reservation past the limit is the locked case. Redis down or failing
+  // denies (fail-closed), as the lockout check always has; the route already
+  // answers 503 when there is no Redis client at all.
+  //
+  // The reservation is a FLAG, not an early return: the argon2 verify
+  // below runs on every branch so a locked account is not measurably faster.
+  const reservation = e2eMode
+    ? { allowed: true, count: 0, reachesLimit: false }
+    : await reserveAccountAttempt(getRedis(), normalizedEmail);
 
   // Verify password. Runs unconditionally — see the SR2-23 note above; the
   // result is discarded on the locked branch (a locked account is denied
   // regardless of whether the password was right).
   const validPassword = await verifyPassword(user.passwordHash, password);
 
-  if (accountLocked) {
+  if (!reservation.allowed) {
     void auditUserLoginFailure(c, {
       userId: user.id,
       email: user.email,
@@ -372,33 +377,29 @@ loginRoutes.post('/login', cfAccessLoginMiddleware, zValidator('json', loginSche
     });
     // SR2-23: the public response is the SAME generic 401 an unknown email or
     // a wrong password gets — same status, same body, same headers, floored on
-    // the same clock. The previous `429 { error: 'Account temporarily locked…',
-    // retryAfter }` was a pure account-existence oracle: unknown emails never
-    // lock (we deliberately do not bump their failure counter — see the miss
-    // branch above), so seeing that body proved the address had an account
-    // without ever guessing the password.
+    // the same clock. Unknown emails never lock (we deliberately do not count
+    // their attempts — see the miss branch above), so a distinct body would
+    // prove the address had an account without guessing the password.
     //
     // The owner is still told — out of band, in the lockout email that
-    // recordAccountFailureAndMaybeNotify already sends to the address itself,
-    // which is the only channel that proves ownership. Ops still get the audit
-    // row + the anomaly metric. Only the attacker loses a signal.
+    // notifyAccountLocked sends to the address itself, which is the only
+    // channel that proves ownership. Ops still get the audit row + the
+    // anomaly metric; only the public response carries no signal.
     //
-    // We deliberately do NOT bump the failure counter here: an already-locked
-    // account re-bumping on every attempt would let an attacker hold a victim
-    // locked out indefinitely, turning the control into a DoS amplifier.
+    // Attempts made while locked are counted but never move the window's
+    // expiry (set on the first attempt only), so trying again cannot keep an
+    // account locked. No second notice is sent.
     await floorPromise;
     return c.json(genericAuthError(), 401);
   }
 
   if (!validPassword) {
-    // Task 10: bump the per-account failure counter. If THIS attempt is
-    // the one that crosses the threshold, fire the lockout-notice email
-    // exactly once (newlyLocked flag). The audit log records the
-    // `account_locked` event so ops can correlate lockouts with the
-    // surrounding failed-login pattern. Fire-and-forget — never blocks
-    // the response (we still want the generic 401 to come back fast).
-    if (!e2eMode) {
-      void recordAccountFailureAndMaybeNotify(c, user, normalizedEmail);
+    // Task 10: the attempt is already counted. If it was the one that reached
+    // the limit, the account is now locked: fire the lockout-notice email and
+    // audit row (once per window). Fire-and-forget — never blocks the
+    // response (we still want the generic 401 to come back fast).
+    if (!e2eMode && reservation.reachesLimit) {
+      void notifyAccountLocked(c, user, reservation.count);
     }
     void auditUserLoginFailure(c, {
       userId: user.id,
@@ -409,6 +410,14 @@ loginRoutes.post('/login', cfAccessLoginMiddleware, zValidator('json', loginSche
     });
     await floorPromise;
     return c.json(genericAuthError(), 401);
+  }
+
+  // The password was right: give the reserved attempt back so the counter
+  // keeps measuring failed passwords only (a later denial below for account,
+  // tenant or network state must not count toward the lock). A completed
+  // sign-in still clears the counter further down.
+  if (!e2eMode) {
+    void releaseAccountAttempt(getRedis(), normalizedEmail);
   }
 
   // Check account status. Avoid response-content differentiation here: a
@@ -649,8 +658,14 @@ loginRoutes.post('/login', cfAccessLoginMiddleware, zValidator('json', loginSche
   // middleware exempt paths (/auth/mfa/*, /users/me) still admit the enrollment
   // flow; every other route 428s until they enroll.
   const policy = await getEffectiveMfaPolicy({ scope, userId: user.id, orgId, partnerId });
-  const mfaEnrollmentRequired = ENABLE_2FA && !user.mfaEnabled && policy.required;
-  const mfaSatisfied = !ENABLE_2FA || (!user.mfaEnabled && !policy.required);
+  // Shared with accept-invite and registration auto-login (#11854), so every
+  // no-factor mint records the same state for the same user and policy.
+  const sessionMfa = resolveNoFactorSessionMfa({
+    twoFactorEnabled: ENABLE_2FA,
+    userMfaEnabled: user.mfaEnabled === true,
+    policyRequired: policy.required,
+  });
+  const mfaEnrollmentRequired = sessionMfa.mfaEnrollmentRequired;
 
   // Task 7: mint a fresh refresh-token family for this login. The family id
   // is embedded in the refresh token's `fam` claim and tracked in
@@ -670,10 +685,10 @@ loginRoutes.post('/login', cfAccessLoginMiddleware, zValidator('json', loginSche
     orgId,
     partnerId,
     scope,
-    mfa: mfaSatisfied,
+    mfa: sessionMfa.mfa,
     // The enrolled branch returned early above, so anyone minting here proved
     // no factor: `mfa: true` here is policy-admitted, never factor-earned.
-    mfaSrc: mfaSrcFor(mfaSatisfied, 'policy'),
+    mfaSrc: sessionMfa.mfaSrc,
     // SR-001: bind the token to the mobile install id when the client sends
     // it. Web/SSO clients don't send the header → mdid stays absent → no
     // behaviour change for them.
@@ -831,6 +846,14 @@ loginRoutes.post('/logout', authMiddleware, async (c) => {
   return c.json({ success: true });
 });
 
+class RefreshRateLimitStoreUnavailable extends Error {}
+
+function refreshStoreUnavailable(c: Context) {
+  recordFailedLogin('refresh_store_unavailable');
+  c.header('Retry-After', '1');
+  return c.json({ error: 'Service temporarily unavailable' }, 503);
+}
+
 // Refresh token
 loginRoutes.post('/refresh', async (c) => {
   const refreshToken = resolveRefreshToken(c);
@@ -910,12 +933,11 @@ loginRoutes.post('/refresh', async (c) => {
   // an operator at ten page views per minute AND let one wedged tab starve the
   // same person's other devices (#3696).
   const e2eMode = process.env.E2E_MODE === '1' || process.env.E2E_MODE === 'true';
+  const redis = e2eMode ? null : getRedis();
+  const refreshRateKey = `refresh:fam:${payload.fam}`;
+  let admittedEntries: string[] | undefined;
   if (!e2eMode) {
-    const redis = getRedis();
-    if (!redis) {
-      return c.json({ error: 'Service temporarily unavailable' }, 503);
-    }
-    const refreshRateKey = `refresh:fam:${payload.fam}`;
+    if (!redis) return refreshStoreUnavailable(c);
     const refreshRateCheck = await rateLimiter(
       redis,
       refreshRateKey,
@@ -926,8 +948,15 @@ loginRoutes.post('/refresh', async (c) => {
       // advertise below is unhonourable: it is derived from the OLDEST entry,
       // so a client that waits exactly that long can still be rejected by its
       // own queued-up rejections and be pushed further out each time (#3696).
-      { refundOnReject: true }
-    );
+      {
+        refundOnReject: true,
+        onStoreUnavailable: cause => { throw new RefreshRateLimitStoreUnavailable('Refresh limiter unavailable', { cause }); },
+      }
+    ).catch(error => {
+      if (error instanceof RefreshRateLimitStoreUnavailable) return null;
+      throw error;
+    });
+    if (!refreshRateCheck) return refreshStoreUnavailable(c);
     if (!refreshRateCheck.allowed) {
       // Clamp to >=1: `resetAt` can round to 0 when the oldest entry in the
       // sliding window is about to age out, and a `Retry-After: 0` reads as
@@ -946,6 +975,7 @@ loginRoutes.post('/refresh', async (c) => {
         retryAfter
       }, 429);
     }
+    admittedEntries = refreshRateCheck.entries;
   }
 
   // Task 7: the family id comes from the verified JWT claim (`fam`) — it's
@@ -954,12 +984,15 @@ loginRoutes.post('/refresh', async (c) => {
   // carries a family and the Redis jti→family fallback is no longer needed.
   const familyId: string = payload.fam;
 
-  // Reuse detection also fails closed when the JTI lookup is unavailable.
-  // Outside rotation grace, attempt family revocation, audit the per-store
-  // acknowledgements, and deny this refresh. Do not equate denial of this
-  // request with durable family containment after failed writes.
-  const jtiAlreadyRevoked = await isRefreshTokenJtiRevoked(payload.jti);
-  if (jtiAlreadyRevoked) {
+  const jtiStatus = await lookupRefreshTokenJti(payload.jti);
+  if (jtiStatus === 'unavailable') {
+    if (admittedEntries?.length) {
+      // Start the refund before responding and keep the retry deadline independent of Redis.
+      void refundRateLimitEntries(redis, refreshRateKey, admittedEntries).catch(() => {});
+    }
+    return refreshStoreUnavailable(c);
+  }
+  if (jtiStatus === 'revoked') {
     // Distinguish a benign concurrent/double-fired refresh from a true
     // token-reuse attack. The same cookie replayed within seconds of its own
     // legitimate rotation (multiple tabs sharing the cookie jar, the periodic
@@ -983,9 +1016,7 @@ loginRoutes.post('/refresh', async (c) => {
       resourceId: familyId,
       details: {
         replayedJti: payload.jti,
-        // Preserve the established action/JTI fields for audit consumers, but
-        // the fail-closed JTI lookup also returns true on an unavailable store.
-        detection: 'revoked_or_unavailable',
+        detection: jtiStatus,
         familyRevocation,
         reason: familyRevocation.database === 'confirmed'
           ? 'Refresh token rejected outside rotation grace; durable family revocation confirmed'
@@ -1060,13 +1091,56 @@ loginRoutes.post('/refresh', async (c) => {
     return c.json({ error: 'Invalid refresh token' }, 401);
   }
 
+  // A refresh re-issues the session's own tenant scope: the scope and tenant
+  // come from the signed refresh token, and the membership on that exact axis
+  // is re-validated. It never re-picks an axis the way a fresh sign-in does,
+  // so an organization session stays on its org even when the user also holds
+  // a partner (or another org's) membership.
   let context;
   try {
-    context = await resolveCurrentUserTokenContext(user.id);
+    context = await resolveSessionTokenContextForRefresh(user.id, {
+      scope: payload.scope,
+      orgId: payload.orgId,
+      partnerId: payload.partnerId,
+    });
   } catch (err) {
-    // A membership-less / non-admin user (membership revoked mid-session) must
-    // not be able to refresh into a system-scope token. Fail closed. (sec review #2)
-    if (!(err instanceof TenantInactiveError) && !(err instanceof NoTenantMembershipError)) throw err;
+    if (err instanceof TenantInactiveError) {
+      recordFailedLogin('refresh_tenant_inactive');
+      clearRefreshTokenCookie(c);
+      return c.json({ error: 'Invalid refresh token' }, 401);
+    }
+    // The session's own tenant axis no longer holds: the membership it was
+    // minted on is gone, or a system session's user is no longer a
+    // membership-less platform admin. End the session: falling back to another
+    // membership would hand out a scope this sign-in never established.
+    // (sec review #2 covers the membership-less case.)
+    if (!(err instanceof SessionTenantAxisError) && !(err instanceof NoTenantMembershipError)) throw err;
+    const familyRevocation = await revokeFamily(familyId, 'tenant-axis-lost');
+    if (familyRevocation.database !== 'confirmed') {
+      console.error('[auth] Refresh refused for a lost tenant axis; durable family revocation unconfirmed', {
+        familyId,
+        ...familyRevocation,
+      });
+    }
+    recordFailedLogin('refresh_tenant_axis_lost');
+    createAuditLogAsync({
+      actorType: 'user',
+      actorId: user.id,
+      actorEmail: user.email,
+      action: 'auth.refresh.tenant_axis_lost',
+      resourceType: 'refresh_token_family',
+      resourceId: familyId,
+      details: {
+        mintedScope: typeof payload.scope === 'string' ? payload.scope : null,
+        reason: err instanceof SessionTenantAxisError
+          ? err.message
+          : 'System session user is no longer a platform admin',
+        familyRevocation,
+      },
+      ipAddress: getClientIP(c),
+      userAgent: c.req.header('user-agent'),
+      result: 'denied',
+    });
     clearRefreshTokenCookie(c);
     return c.json({ error: 'Invalid refresh token' }, 401);
   }

@@ -12,6 +12,7 @@ import { recordBackupDispatchFailure } from '../../services/backupMetrics';
 import { resolveBackupProviderConfig, resolveBackupDestinationError, type BackupProviderConfig } from '../../services/backupProviderConfig';
 import { backupReadCredentialPayload } from '../../services/backupCommandCredentials';
 import { queueCommandForExecution } from '../../services/commandQueue';
+import { isTenantInactiveRefusal } from '../../services/tenantWorkEligibility';
 import type { AiOriginRef } from '@breeze/shared';
 import { publishEvent } from '../../services/eventBus';
 import { BACKUP_LOW_READINESS_THRESHOLD } from './constants';
@@ -43,6 +44,7 @@ import {
 } from '../../services/recoveryAuthorizationSubject';
 import { isBackupHelperUpdateRequiredError } from '../../services/backupReadHelperGate';
 import { ATTESTATION_FAILED_VERIFICATION_REASON } from '../../services/backupAttestationFailureSettlement';
+import { computeBackupVerifyBudgetSeconds } from '../../services/backupVerifyBudget';
 
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -60,6 +62,14 @@ export class BackupVerificationDispatchError extends Error {
     super(message);
     this.name = 'BackupVerificationDispatchError';
     this.statusCode = statusCode;
+  }
+}
+
+/** The device's organization or partner is not active: not an enqueue failure. */
+export class BackupVerificationTenantInactiveError extends BackupVerificationDispatchError {
+  constructor(message: string) {
+    super(message, 409);
+    this.name = 'BackupVerificationTenantInactiveError';
   }
 }
 
@@ -271,9 +281,15 @@ export function toVerificationListItem(row: BackupVerification): BackupVerificat
   // consumers only get the simulated-evidence marker plus, for rows that did
   // not pass, a whitespace-normalized, length-capped `reason` string (never
   // other keys). `partial` is included because a downgraded result is just as
-  // unexplained without it (#6561).
+  // unexplained without it (#6561). `timeBudgetSeconds` is server-computed
+  // (never agent-written) and is kept so the readiness calculator, which reads
+  // this list, can bound an in-flight row by its own scaled budget.
   const details: Record<string, unknown> = {};
   if (row.details?.simulated === true) details.simulated = true;
+  const timeBudgetSeconds = row.details?.timeBudgetSeconds;
+  if (typeof timeBudgetSeconds === 'number' && Number.isInteger(timeBudgetSeconds) && timeBudgetSeconds > 0) {
+    details.timeBudgetSeconds = timeBudgetSeconds;
+  }
   if ((row.status === 'failed' || row.status === 'partial') && typeof row.details?.reason === 'string') {
     const reason = row.details.reason.replace(/\s+/g, ' ').trim().slice(0, MAX_LIST_FAILURE_REASON_LENGTH);
     if (reason) details.reason = reason;
@@ -747,12 +763,24 @@ async function runBackupVerificationInternal(
   }
 
   const commandType = input.verificationType === 'integrity' ? 'backup_verify' : 'backup_test_restore';
+  // The run budget scales with what has to be read (services/backupVerifyBudget.ts).
+  // Each count comes from the snapshot, else from the job that wrote it; with
+  // neither, the 2 h base. Sent to the agent and stored on the verification so
+  // every clock (agent forward wait, reaper, read session, timeout job) uses
+  // the same number.
+  const positiveOrNull = (value: number | null | undefined): number | null =>
+    typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+  const timeBudgetSeconds = computeBackupVerifyBudgetSeconds({
+    fileCount: positiveOrNull(snapshot?.fileCount) ?? positiveOrNull(backupJob.fileCount),
+    sizeBytes: positiveOrNull(snapshot?.sizeBytes) ?? positiveOrNull(backupJob.totalSize),
+  });
   const dispatchResult = await deps.queueCommand(
     input.deviceId,
     commandType,
     {
       snapshotId: agentSnapshotId,
       verificationType: input.verificationType,
+      timeBudgetSeconds,
       // A reference only: the destination is resolved when the command is
       // delivered, so it is never written to the command row.
       ...backupReadCredentialPayload(backupJob.configId, input.orgId, providerConfig.provider),
@@ -764,6 +792,9 @@ async function runBackupVerificationInternal(
     }
   );
 
+  if (dispatchResult.error && isTenantInactiveRefusal(dispatchResult)) {
+    throw new BackupVerificationTenantInactiveError(dispatchResult.error);
+  }
   if (dispatchResult.error) {
     // The queue deliberately makes an org mismatch indistinguishable from a
     // missing device. Record the revoked pairing without revealing its new owner.
@@ -834,6 +865,7 @@ async function runBackupVerificationInternal(
       source: input.source,
       requestedBy: input.requestedBy ?? null,
       commandId: dispatchResult.command.id,
+      timeBudgetSeconds,
     }
   }, input.orgId);
 
@@ -845,4 +877,11 @@ async function runBackupVerificationInternal(
 export { recomputeRecoveryReadinessForDevice } from './readinessCalculator';
 export { listRecoveryReadiness, getBackupHealthSummary } from './readinessCalculator';
 export { processBackupVerificationResult, timeoutStaleVerifications } from './verificationScheduled';
-export { ensurePostBackupIntegrityChecks, runWeeklyTestRestore, recalculateReadinessScores } from './verificationScheduled';
+export {
+  dispatchScheduledTestRestore,
+  ensurePostBackupIntegrityChecks,
+  planScheduledTestRestores,
+  recalculateReadinessScores,
+  runScheduledTestRestores,
+} from './verificationScheduled';
+export type { ScheduledTestRestoreTarget } from './verificationScheduled';

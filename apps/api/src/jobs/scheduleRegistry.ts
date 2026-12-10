@@ -84,14 +84,22 @@ export const JOB_SCHEDULES = {
   'device-metrics-retention': '3 0 * * *',
   'process-sample-retention': '23 0 * * *',
   'service-process-check-retention': '43 0 * * *',
+  // Disk space over time (#13090, spec 9, C4): nightly stored per-volume
+  // forecasts, once the UTC day has turned. Scan, then one job per org.
+  'volume-forecast': '33 0 * * *',
   'vulnerability-accept-expiry': '3 1 * * *',
+  // Disk space over time (#13090): per-volume daily history past
+  // DEVICE_VOLUME_USAGE_RETENTION_DAYS. Always enforces.
+  'device-volume-usage-retention': '53 1 * * *',
   'reliability-scoring': '8 2 * * *',
   'backup-readiness-score': '18 2 * * *',
   'oauth-cleanup': '8 3 * * *',
   'metric-rollup-maintenance': '13 3 * * *',
   'audit-policy-collection': '18 3 * * *',
   'audit-retention': '28 3 * * *',
-  'backup-weekly-test-restore': '38 3 * * 0',
+  // #13262: daily per-organization test restore pass (was weekly, one
+  // platform-wide sample). Plans only; dispatches are spread over ~20h.
+  'backup-test-restore-sampler': '38 3 * * *',
   'stripe-account-cache-refresh': '48 3 * * *',
   'enrollment-key-cleanup': '8 4 * * *',
   // Partner API ticket-write idempotency claims (design doc §4.4). Daily
@@ -148,19 +156,27 @@ export const JOB_SCHEDULES = {
   // lane, so :33 keeps the daily = 3 (mod 5) lane.
   'patch-report-retention': '33 10 * * *',
   'vulnerability-kev-epss-sync': '3 11 * * *',
-  // Portal registration W3 (identities release B) — daily drift REPORT between
-  // portal_user_identities and portal_users.entra_* (never repairs, plan D10).
-  // Hour 11 held only :03 in this lane; :23 keeps the daily = 3 (mod 5) lane.
-  'portal-identity-reconcile': '23 11 * * *',
   'vulnerability-sofa-sync': '3 12 * * *',
+  // Portal registration W8 (#11385, plan D10) — daily Google Workspace
+  // directory pass: fans out one google-org job per org with an active Google
+  // connection and an enabled Google identity. Hour 12 held :03 and :08 in
+  // this lane; :23 keeps the daily = 3 (mod 5) lane.
+  'portal-directory-google': '23 12 * * *',
   'vulnerability-correlate': '3 13 * * *',
   'reliability-history-retention': '3 14 * * *',
   'playbook-execution-retention': '23 14 * * *',
   'cve-enrichment': '43 14 * * *',
   'receipt-retention': '3 15 * * *',
+  // High-volume table retention W4 (#4342, #11591) — AI transcripts (stub
+  // technician/client sessions past their windows, hard-delete stubs past the
+  // org's audit window), report-only until AI_TRANSCRIPT_RETENTION_ENFORCE.
+  // Daily tier lane (≡ 3 mod 5), slot pre-allocated by the retention plan.
+  'ai-transcript-retention': '8 15 * * *',
   'winget-index-sync': '3 16 * * *',
   'sso-domain-recheck': '23 16 * * *',
   'exchange-rate-sync': '13 17 * * *',
+  // Learned networks W01b (#12369): daily retention of unassigned networks and device rows. :33 was free in hour 17.
+  'learned-network-retention': '33 17 * * *',
   'ai-unattended-exposure-retention': '8 18 * * *',
   'ai-invocation-retention': '13 18 * * *',
   // #4120: daily fold of expired llm_egress_events rows into daily rollups.
@@ -187,6 +203,10 @@ export const JOB_SCHEDULES = {
   // expired more than 30 days ago (the general purge above skips orgs without
   // a lifecycle policy). Hour 9 in the daily (≡3 mod 5) lane: :23 was free.
   'parked-device-purge': '23 9 * * *',
+  // #8318 wave D-2 — daily warning before a holding-area deploy key expires
+  // (spec 2026-10-12 §10.5). A cheap indexed read of active keys; hour 9 in
+  // the daily (≡3 mod 5) lane beside the parked purge: :43 was free.
+  'deploy-key-expiry-warning': '43 9 * * *',
   // #5329 (M365 tenant sync, spec §3.7) — daily prune of stale M365 snapshot
   // rows (30 days past stale_since) and of Secure Score control_scores past
   // 90 days, both via partial indexes so the sweep never rescans pruned
@@ -203,6 +223,10 @@ export const JOB_SCHEDULES = {
   // days; open/in_progress/unknown are never pruned. Hour 20 held :03 and :27;
   // :08 keeps the daily = 3 (mod 5) lane.
   'edr-detection-retention': '8 20 * * *',
+  // High-volume table retention W2 (#4342, #11589) — script executions,
+  // report-only until SCRIPT_EXECUTION_RETENTION_ENFORCE=true. Daily tier lane
+  // (≡ 3 mod 5), slot pre-allocated by the retention plan.
+  'script-execution-retention': '8 12 * * *',
   // Partner sending domains W03 (spec §6.4). ONE daily job doing two things:
   // the hosted drift report (listDomains vs local rows + outbox) and, on a
   // `static` instance, the re-check that a domain the operator removed from
@@ -235,6 +259,12 @@ export const JOB_SCHEDULES = {
   // Closed wake-attempt history expires daily; the outcome sweep uses a
   // sub-hourly repeat interval and does not need a registry slot.
   'wake-attempt-retention': '23 22 * * *',
+  'helper-principal-token-retention': '28 22 * * *',
+  // High-volume table retention W5 (#4342, #11592) — run and access history,
+  // twelve targets in one worker, each report-only until its own
+  // _RETENTION_ENFORCE=true. Daily tier lane (≡ 3 mod 5), slot pre-allocated
+  // by the retention plan.
+  'history-retention': '8 16 * * *',
   // #9128 — daily prune of terminal webhook_deliveries rows past
   // WEBHOOK_DELIVERY_RETENTION_DAYS (default 90). :13 keeps the daily = 3
   // (mod 5) lane in hour 22.
@@ -248,6 +278,11 @@ export const JOB_SCHEDULES = {
   // rows are never deleted. Hour 23 was free in the daily tier; :03 keeps the
   // daily = 3 (mod 5) lane.
   'flow-run-retention': '3 23 * * *',
+  // #4342 W3 — daily closed-alert retention (alerts past ALERT_RETENTION_DAYS,
+  // default 365, then orphaned correlation groups). Report-only until
+  // ALERT_RETENTION_ENFORCE=true. Pre-allocated slot; :08 keeps the daily = 3
+  // (mod 5) lane in hour 13.
+  'alert-retention': '8 13 * * *',
 
   // ------------------------------------------------------------ sub-daily tier
   // Minutes ≡ 2 (mod 5), plus three legacy slots on :00 / :15 / :35. Minute 0
@@ -309,10 +344,45 @@ export const JOB_SCHEDULES = {
   // each enqueued group head adds up to 15 min of its own jitter. :24 on
   // hours 5,11,17,23 is unused in this lane and outside the ≡0 (mod 5) ticks.
   'partner-group-evaluation-sweep': '24 5,11,17,23 * * *',
+  // Device groups absorb saved filters W1a (#13184 C5): queues an evaluation
+  // of every dynamic group with a time-relative rule, four times an hour, so
+  // those rules lag the clock by at most 15 minutes. Sub-hourly, so it is not
+  // in the coarse collision check; the ≡ 2 (mod 5) lane minutes with the
+  // fewest coarse neighbours.
+  'device-group-time-relative-sweep': '12,27,42,57 * * * *',
+  // Device groups absorb saved filters W2a (#13184 C7): hourly saved filter
+  // conversion run (report by default; SAVED_FILTER_CONVERSION_MODE). :22 is
+  // the free hourly minute in the ≡ 2 (mod 5) lane.
+  'saved-filter-conversion': '22 * * * *',
   // Portal registration W5 (#11382) — hourly re-check of verified customer
   // domains; each row is only re-checked once ~23 h old, so the tick bounds how
   // late a daily re-check runs. :39 is free in every hour.
   'portal-domain-recheck': '39 * * * *',
+  // #11737 — hourly observation retention (agent health + software inventory
+  // observation history), report-only until each target's _RETENTION_ENFORCE.
+  // Hourly because both tables take rows continuously (every heartbeat, every
+  // 15-minute inventory); :41 is free in every hour and outside the ≡0 (mod 5)
+  // ticks.
+  'observation-retention': '41 * * * *',
+  // Portal registration W8 (#11385, plan D10) — hourly recovery sweep of the
+  // portal-directory-deprovision queue: re-enqueue stale `applying` runs, retry
+  // session purges, prune old runs. :51 is free in every hour and outside the
+  // ≡0 (mod 5) ticks.
+  'portal-directory-recover': '51 * * * *',
+  // Learned networks W01b (#12369): hourly last-seen refresh of shared learned-network rows from device
+  // confirmations. :16 was free in every hour and is outside the ≡0 (mod 5) ticks.
+  'learned-network-last-seen': '16 * * * *',
+  // High-volume table retention W1 (#4342, #11588) — device telemetry tables,
+  // report-only until each job's _RETENTION_ENFORCE=true. Daily tier lane
+  // (≡ 3 mod 5), four slots in hour 11 pre-allocated by the retention plan.
+  'device-command-retention': '8 11 * * *',
+  'filesystem-snapshot-retention': '18 11 * * *',
+  'network-monitor-result-retention': '33 11 * * *',
+  'device-session-retention': '48 11 * * *',
+  // #13018 W01b — network printer daily readings retention (800-day window),
+  // report-only until PRINTER_READINGS_RETENTION_ENFORCE=true. Daily tier lane
+  // (≡ 3 mod 5); :53 in hour 11 is free.
+  'network-printer-readings-retention': '53 11 * * *',
 } as const;
 
 export type JobScheduleKey = keyof typeof JOB_SCHEDULES;

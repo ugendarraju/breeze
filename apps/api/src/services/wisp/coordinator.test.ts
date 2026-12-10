@@ -93,6 +93,7 @@ const TICKET = '00000000-0000-4000-8000-0000000000a9';
 
 function ceiling(o: Partial<GrantCeiling> = {}): GrantCeiling {
   return {
+    assessmentAutonomy: { pinned: null, live: 'ask' },
     grantId: GRANT, revisionId: REV, partnerId: PARTNER, grantorUserId: GRANTOR, scopeOrgId: null, partnerWide: true,
     orgIds: new Set([ORG]), siteIds: null, permissionKeys: new Set(['*:*']), toolAllowlist: null,
     deniedTools: new Set(), orgTerms: new Map(), status: 'active', ...o,
@@ -101,7 +102,7 @@ function ceiling(o: Partial<GrantCeiling> = {}): GrantCeiling {
 
 const PARAMS: Record<SpecialistKind, Record<string, unknown>> = {
   sweep: {},
-  analysis: { goal: 'Why are backups failing at Greenwood?' },
+  analysis: { goal: 'Why are backups failing at Greenwood?', scope: 'org' },
   operator_recipe: { workflowKey: 'service_recovery', workflowVersion: 1, objective: 'Restart spooler', recipeInput: {} },
   patch_plan: {},
   remediation_research: { deviceId: DEVICE },
@@ -420,6 +421,30 @@ describe('requestSpecialist gating matrix', () => {
     await expect(requestSpecialist(base())).resolves.toMatchObject({ refused: 'org_out_of_ceiling' });
   });
 
+  // W04 carry-over (W03 review, site reach): a continuation carries files and a
+  // seed from an earlier, possibly org-wide run, and its coverage check compares
+  // datasets and sensitive gates only. That is safe because a grantor whose
+  // site access has narrowed never reaches the analysis launcher at all: gate 4
+  // refuses any site-restricted ceiling, ceiling-wide or through the org's
+  // membership term, before the prerequisite or the launcher runs.
+  it.each([
+    ['ceiling-wide', { siteIds: new Set(['site-1']) }],
+    ['through the org membership term', {
+      orgTerms: new Map([[ORG, { permissionKeys: new Set(['*:*']), siteIds: new Set(['site-1']) }]]),
+    }],
+  ] as const)('a continuation under a site-restricted ceiling (%s) is refused before any prerequisite or launcher, on every path', async (_l, o) => {
+    const params = { ...PARAMS.analysis, continueFromRunId: '00000000-0000-4000-8000-0000000000c9' };
+    for (const path of ['user', 'approval'] as const) {
+      seed();
+      h.resolveGrantCeiling.mockResolvedValue(ceiling(o as Partial<GrantCeiling>));
+      await expect(requestSpecialist(base({ kind: 'analysis', params, requestedByRunId: null }), { requester: requesterOf(path) }))
+        .resolves.toEqual({ refused: 'org_out_of_ceiling', detail: 'site_restricted' });
+    }
+    expect(h.prereq.analysis).not.toHaveBeenCalled();
+    expect(launchCalls()).toBe(0);
+    expect(h.raiseSpecialistIntent).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['a child (depth 1)', { depth: 1 }],
     ['not an assessment', { profile: 'sweep' }],
@@ -443,6 +468,13 @@ describe('requestSpecialist gating matrix', () => {
     await expect(requestSpecialist(base({ kind: 'analysis', params: { goal: '' } }))).resolves.toEqual({ refused: 'invalid_params' });
     seed();
     await expect(requestSpecialist(base({ kind: 'sweep', params: { extra: 1 } }))).resolves.toEqual({ refused: 'invalid_params' });
+    expect(launchCalls()).toBe(0);
+  });
+
+  it('W02: an analysis that names no scope is refused at gate 6, before any launch', async () => {
+    seed();
+    const r = await requestSpecialist(base({ kind: 'analysis', params: { goal: 'why' } }));
+    expect(r).toMatchObject({ refused: 'invalid_params' });
     expect(launchCalls()).toBe(0);
   });
 
@@ -540,5 +572,17 @@ describe('requestSpecialist gating matrix', () => {
     expect(deriveRequestId('r', 0)).toBe(deriveRequestId('r', 0));
     expect(deriveRequestId('r', 0)).not.toBe(deriveRequestId('r', 1));
     expect(deriveRequestId('r', 0)).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  });
+
+  // #12956 W03b: the v5 code moved to utils/uuid.ts. These request ids are
+  // durable (stored and compared on retries), so the outputs are pinned: the
+  // values were read from this function before the move and agree with an
+  // independent RFC 4122 v5 implementation.
+  it.each([
+    ['11111111-1111-4111-8111-111111111111', 0, '4153a16f-87e1-58f0-ade7-c40ec59f3281'],
+    ['11111111-1111-4111-8111-111111111111', 7, '09ed6c13-da18-5b34-90de-38bc1ff33c5c'],
+    ['r', 0, 'e857f533-2846-5615-a57e-641ef9e452d9'],
+  ])('deriveRequestId(%s, %i) keeps its pinned value', (runId, ordinal, expected) => {
+    expect(deriveRequestId(runId, ordinal)).toBe(expected);
   });
 });
