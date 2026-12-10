@@ -59,6 +59,17 @@ describe('device header role icon', () => {
     expect(headerIcon()?.getAttribute('class')).toContain(iconClass);
   });
 
+  it('shows a laptop for a workstation with a battery, a monitor without one', () => {
+    const reportedAt = new Date().toISOString();
+    const { unmount } = render(
+      <DeviceDetails device={{ ...base, deviceRole: 'workstation', batteryStatus: { present: true, reportedAt } }} />
+    );
+    expect(headerIcon()?.getAttribute('class')).toContain('lucide-laptop');
+    unmount();
+    render(<DeviceDetails device={{ ...base, deviceRole: 'workstation', batteryStatus: { present: false, reportedAt } }} />);
+    expect(headerIcon()?.getAttribute('class')).toContain('lucide-monitor');
+  });
+
   it('keeps the monitor icon when the role is unknown or missing', () => {
     const { unmount } = render(<DeviceDetails device={{ ...base, deviceRole: 'unknown' }} />);
     expect(headerIcon()?.getAttribute('class')).toContain('lucide-monitor');

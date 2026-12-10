@@ -70,6 +70,7 @@ import { toPercent } from "@/lib/deviceUtils";
 import {
   getDeviceRoleLabel,
   getDeviceRoleIcon,
+  getDeviceIcon,
   type DeviceRole,
 } from "@/lib/deviceRoles";
 import {
@@ -2030,7 +2031,7 @@ export default function DeviceList({
         // asset (a printer has no agent role), so network rows render a dash —
         // the inverse of the Type column above (#1386, #1322 dash convention).
         const role = device.deviceRole ?? "unknown";
-        const RoleIcon = getDeviceRoleIcon(role);
+        const RoleIcon = getDeviceIcon(role, device.batteryStatus);
         const roleLabel = t(/* i18n-dynamic */ `deviceList.roles.${role}`, {
           defaultValue: getDeviceRoleLabel(role),
         });

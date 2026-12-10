@@ -13,6 +13,7 @@ import {
   Camera,
   HardDrive,
   HelpCircle,
+  Laptop,
   Globe,
   Cloud,
 } from 'lucide-react';
@@ -78,6 +79,18 @@ export function getDeviceRoleIcon(role: string): ComponentType<{ className?: str
   return ROLE_META[role as DeviceRole]?.icon
     ?? NON_BILLABLE_ROLE_META[role as keyof typeof NON_BILLABLE_ROLE_META]?.icon
     ?? HelpCircle;
+}
+
+/**
+ * fork: the icon for one device. A workstation with a battery is a laptop, so
+ * it gets the laptop icon; the role itself (and its label) stays workstation.
+ */
+export function getDeviceIcon(
+  role: string,
+  batteryStatus?: { present?: boolean } | null
+): ComponentType<{ className?: string }> {
+  if (role === 'workstation' && batteryStatus?.present === true) return Laptop;
+  return getDeviceRoleIcon(role);
 }
 
 export function getDeviceRoleSourceLabel(source: string): string {

@@ -7,7 +7,7 @@ import { ENABLE_ENDPOINT_MESSAGING } from "@/lib/featureFlags";
 import DeviceChatPanel from "../endpointMessages/DeviceChatPanel";
 import { fetchWithAuth } from "../../stores/auth";
 import { asList } from "@/lib/asList";
-import { getDeviceRoleIcon } from "@/lib/deviceRoles";
+import { getDeviceIcon } from "@/lib/deviceRoles";
 import {
   Monitor,
   Container,
@@ -462,7 +462,7 @@ export default function DeviceDetails({
   // Header icon follows the role (server, printer...); unknown keeps the monitor.
   const HeaderIcon =
     device.deviceRole && device.deviceRole !== "unknown"
-      ? getDeviceRoleIcon(device.deviceRole)
+      ? getDeviceIcon(device.deviceRole, device.batteryStatus)
       : Monitor;
   const showHostname = Boolean(device.hostname) && device.hostname !== deviceName;
   const statsCurrent = metricsAreCurrent(device.status, metricsSampledAt);
