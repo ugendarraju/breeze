@@ -1008,7 +1008,13 @@ export default function DeviceSoftwareInventory({ deviceId, timezone, osType }: 
                   const name = confirmState.name;
                   const version = confirmState.version;
                   setConfirmState(null);
-                  void queueSoftwareAction(rowId, 'uninstall', name, version);
+                  // fork: the API rescans the device once the uninstall finishes;
+                  // re-read the list after that has had time to arrive.
+                  void queueSoftwareAction(rowId, 'uninstall', name, version).then((queued) => {
+                    if (!queued) return;
+                    setTimeout(() => void fetchSoftware(true), INVENTORY_REFETCH_MS);
+                    setTimeout(() => void fetchSoftware(true), INVENTORY_REFETCH_MS * 2);
+                  });
                 }}
                 className="rounded-md bg-destructive px-3 py-1.5 text-sm font-medium text-destructive-foreground hover:opacity-90"
               >

@@ -23,7 +23,10 @@ export function isFinishedSoftwareUpdate(
   command: { type: string; payload: unknown },
   resultStatus: string | undefined
 ): boolean {
-  if (command.type === CommandTypes.SOFTWARE_UPDATE) return resultStatus === 'completed';
+  // fork: an uninstall that succeeded also changes the software list.
+  if (command.type === CommandTypes.SOFTWARE_UPDATE || command.type === CommandTypes.SOFTWARE_UNINSTALL) {
+    return resultStatus === 'completed';
+  }
   if (command.type === 'script') {
     const payload = (command.payload ?? {}) as Record<string, unknown>;
     // A guarded run reports per package; any finish may have updated something.

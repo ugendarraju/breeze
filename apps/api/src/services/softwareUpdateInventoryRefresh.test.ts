@@ -37,6 +37,8 @@ describe('isFinishedSoftwareUpdate', () => {
     expect(isFinishedSoftwareUpdate({ type: 'script', payload: { scriptId: 'software_update_detect' } }, 'completed')).toBe(false);
     expect(isFinishedSoftwareUpdate({ type: 'script', payload: { scriptId: 'library-script' } }, 'completed')).toBe(false);
     expect(isFinishedSoftwareUpdate({ type: 'reboot', payload: {} }, 'completed')).toBe(false);
+    expect(isFinishedSoftwareUpdate({ type: 'software_uninstall', payload: {} }, 'completed')).toBe(true);
+    expect(isFinishedSoftwareUpdate({ type: 'software_uninstall', payload: {} }, 'failed')).toBe(false);
   });
 });
 

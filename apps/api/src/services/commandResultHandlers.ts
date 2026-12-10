@@ -1339,6 +1339,8 @@ export const commandResultHandlers: Record<string, CommandResultHandler> = {
   script: handleScriptResultThenRefreshAfterUpdate,
   // fork: a finished software update asks the agent for a fresh software list.
   [CommandTypes.SOFTWARE_UPDATE]: handleSoftwareUpdateResult,
+  // fork: so does a finished uninstall (remediation bookkeeping stays inline in the HTTP route).
+  [CommandTypes.SOFTWARE_UNINSTALL]: handleSoftwareUpdateResult,
   script_cancel: handleScriptCancelResult,
   sensitive_data_scan: handleSensitiveDataResult,
   encrypt_file: handleSensitiveDataResult,
