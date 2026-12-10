@@ -23,9 +23,12 @@ export function isFinishedSoftwareUpdate(
   command: { type: string; payload: unknown },
   resultStatus: string | undefined
 ): boolean {
-  // fork: an uninstall that succeeded also changes the software list.
-  if (command.type === CommandTypes.SOFTWARE_UPDATE || command.type === CommandTypes.SOFTWARE_UNINSTALL) {
-    return resultStatus === 'completed';
+  if (command.type === CommandTypes.SOFTWARE_UPDATE) return resultStatus === 'completed';
+  // fork: any finished uninstall rescans. Uninstallers like 7-Zip's hand off to a
+  // background copy and exit at once, so the agent's immediate check can call a
+  // removal that is still running "failed"; the rescan shows what is really there.
+  if (command.type === CommandTypes.SOFTWARE_UNINSTALL) {
+    return resultStatus === 'completed' || resultStatus === 'failed';
   }
   if (command.type === 'script') {
     const payload = (command.payload ?? {}) as Record<string, unknown>;
