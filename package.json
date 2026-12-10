@@ -55,6 +55,8 @@
   },
   "pnpm": {
     "overrides": {
+      "@astrojs/compiler-rs": "0.5.2",
+      "@astrojs/compiler-binding": "0.5.2",
       "adm-zip@<0.6.1": ">=0.6.1",
       "axios@>=1.0.0 <1.20.0": ">=1.20.0",
       "body-parser@>=2.0.0 <2.4.0": "2.4.0",
