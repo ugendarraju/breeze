@@ -1634,6 +1634,7 @@ export const TOOL_PERMISSIONS: Record<string, { resource: string; action: string
   get_running_timer: { resource: 'time_entries', action: 'read' },
   get_timesheet: { resource: 'time_entries', action: 'read' },
   get_ticket_approval_status: { resource: 'tickets', action: 'read' },
+  create_support_ticket: { resource: 'tickets', action: 'write' }, // fork
   query_devices: { resource: 'devices', action: 'read' },
   get_device_details: { resource: 'devices', action: 'read' },
   get_device_hardware_health: { resource: 'devices', action: 'read' },

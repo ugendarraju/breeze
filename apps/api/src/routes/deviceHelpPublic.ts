@@ -20,7 +20,7 @@ import { rateLimiter } from '../services/rate-limit';
 import { getTrustedClientIp, rateLimitIpKey } from '../services/clientIp';
 import { sniffImageMime } from '../services/avatarStorage';
 import { HelpLinkUnavailableError, resolveHelpToken } from '../services/deviceHelp/helpLinkToken';
-import { createHelpTicket, type HelpScreenshot } from '../services/deviceHelp/helpTicket';
+import { createHelpTicket, helpTicketDeviceOverLimit, type HelpScreenshot } from '../services/deviceHelp/helpTicket';
 import { AttachmentStorageError } from '../services/ticketAttachmentStorage';
 import { captureException } from '../services/sentry';
 
@@ -30,7 +30,6 @@ const INVALID_LINK = { error: 'This help link is not valid any more. Please cont
 const RATE_WINDOW_SECONDS = 3600;
 const CHECK_PER_IP = 120;
 const SUBMIT_PER_IP = 20;
-const SUBMIT_PER_DEVICE = 10;
 
 export const helpFormSchema = z.object({
   token: z.string().min(1).max(128),
@@ -131,7 +130,7 @@ deviceHelpPublicRoutes.post('/submit', async (c) => {
     throw err;
   }
   if (!deviceId) return c.json(INVALID_LINK, 404);
-  if (await overLimit(`device-help-submit-device:${deviceId}`, SUBMIT_PER_DEVICE)) return tooMany(c);
+  if (await helpTicketDeviceOverLimit(deviceId)) return tooMany(c);
 
   try {
     const result = await createHelpTicket(deviceId, input, shot);

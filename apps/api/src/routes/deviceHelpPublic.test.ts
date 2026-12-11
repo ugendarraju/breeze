@@ -21,7 +21,10 @@ vi.mock('../services/deviceHelp/helpLinkToken', async (orig) => ({
   ...(await orig<typeof import('../services/deviceHelp/helpLinkToken')>()),
   resolveHelpToken: h.resolveHelpToken,
 }));
-vi.mock('../services/deviceHelp/helpTicket', () => ({ createHelpTicket: h.createHelpTicket }));
+vi.mock('../services/deviceHelp/helpTicket', async (orig) => ({
+  helpTicketDeviceOverLimit: (await orig<typeof import('../services/deviceHelp/helpTicket')>()).helpTicketDeviceOverLimit,
+  createHelpTicket: h.createHelpTicket,
+}));
 
 import { deviceHelpPublicRoutes } from './deviceHelpPublic';
 import { HelpLinkUnavailableError } from '../services/deviceHelp/helpLinkToken';

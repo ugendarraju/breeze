@@ -34,7 +34,7 @@ const ORG_WIDE = [
 ];
 
 describe('helper basic tool set (finding A, Phase 0)', () => {
-  it('basic set contains the 12 read-only device-scoped tools', () => {
+  it('basic set contains the 12 read-only device-scoped tools plus the fork ticket tool', () => {
     expect([...getHelperAllowedTools('basic')].sort()).toEqual(
       [
         'get_device_details',
@@ -49,6 +49,7 @@ describe('helper basic tool set (finding A, Phase 0)', () => {
         'take_screenshot',
         'analyze_screen',
         'search_logs',
+        'create_support_ticket', // fork
       ].sort(),
     );
   });

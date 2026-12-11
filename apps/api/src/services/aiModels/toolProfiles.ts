@@ -85,6 +85,7 @@ const HELPER_MINIMAL_TOOLS = [
   'search_logs',
   'get_active_users',
   'get_user_experience_metrics',
+  'create_support_ticket', // fork
 ] as const;
 
 const HELPER_STANDARD_TOOLS = [

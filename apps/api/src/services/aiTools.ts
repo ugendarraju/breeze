@@ -112,6 +112,7 @@ import { registerAgentMgmtTools } from './aiToolsAgentMgmt';
 import { registerAiAgentGovernanceTools } from './aiToolsAiAgentGovernance';
 import { registerAiOperatorTools } from './aiToolsAiOperator';
 import { registerTicketingTools } from './aiToolsTicketing';
+import { registerSupportTicketTools } from './aiToolsSupportTicket'; // fork
 import { registerAlertCorrelationTools } from './aiToolsAlertCorrelations';
 import { registerAnomalyTools } from './aiToolsAnomalies';
 import { registerReliabilityTriageTools } from './aiToolsReliabilityTriage';
@@ -469,6 +470,7 @@ registerPlaybookTools(aiTools);
 registerAlertTools(aiTools);
 registerDeliveryTools(aiTools);
 registerTicketingTools(aiTools);
+registerSupportTicketTools(aiTools); // fork
 // Full-control W06 (#6776): PSA configuration + ticket operations.
 registerTicketConfigTools(aiTools);
 registerTicketChecklistTemplateTools(aiTools);

@@ -35,6 +35,7 @@ const BASIC_TOOLS = [
   'take_screenshot',
   'analyze_screen',
   'search_logs',
+  'create_support_ticket', // fork: raise a ticket for this computer
 ] as const;
 
 // basic + device-pinned safe actions. The mutating ones are PAM-governed.
@@ -146,6 +147,7 @@ export const HELPER_TOOL_SCOPING: Record<string, 'deviceId' | 'deviceIds'> = {
   take_screenshot: 'deviceId',
   analyze_screen: 'deviceId',
   search_logs: 'deviceIds',
+  create_support_ticket: 'deviceId', // fork
   // Device-pinned safe actions (`standard`, Phase 1 governed).
   get_active_users: 'deviceId',
   get_user_experience_metrics: 'deviceId',

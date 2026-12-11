@@ -21,9 +21,25 @@ import { lockTicketForWrite } from '../ticketRowLock';
 import { assertTicketNotMerged } from '../ticketMerge/errors';
 import { deleteBytes, putBytes, type AttachmentBackend } from '../ticketAttachmentStorage';
 import { sanitizeAttachmentFilename } from '../attachmentFilename';
+import { getRedis } from '../redis';
+import { rateLimiter } from '../rate-limit';
 
 /** Same precedent as the Trust Center access request: no person, no dedicated system source. */
 const HELP_FORM_ACTOR: TicketActor = { kind: 'system', source: 'inbound_email', name: 'Get help form' };
+
+const SUBMIT_PER_DEVICE = 10;
+const SUBMIT_WINDOW_SECONDS = 3600;
+
+/**
+ * One hourly per-device ticket budget, shared by the "Get help" form and the
+ * HelpPoint Assist ticket tool. Fails closed without Redis.
+ */
+export async function helpTicketDeviceOverLimit(deviceId: string): Promise<boolean> {
+  const redis = getRedis();
+  if (!redis) return true;
+  const result = await rateLimiter(redis, `device-help-submit-device:${deviceId}`, SUBMIT_PER_DEVICE, SUBMIT_WINDOW_SECONDS);
+  return !result.allowed;
+}
 
 const LIVE_PARTNER_STATUSES = new Set<string>(['active', 'pending']);
 const LIVE_ORG_STATUSES = new Set<string>(['active', 'trial']);
@@ -142,6 +158,76 @@ export async function createHelpTicket(
   input: HelpRequestInput,
   shot: HelpScreenshot | null,
 ): Promise<HelpTicketResult> {
+  return createDeviceTicket(deviceId, {
+    actor: HELP_FORM_ACTOR,
+    submitterName: input.name,
+    submitterEmail: input.email,
+    subject: (row) => helpTicketSubject(input, row.hostname),
+    description: (row) => helpTicketDescription(input, row),
+  }, shot);
+}
+
+/** What the HelpPoint Assist chat collected from the person before raising a ticket. */
+export interface AssistTicketInput {
+  name: string;
+  phone: string | null;
+  email: string | null;
+  summary: string;
+  details: string;
+}
+
+const ASSIST_ACTOR: TicketActor = { kind: 'system', source: 'inbound_email', name: 'HelpPoint Assist' };
+
+export function assistTicketDescription(
+  input: AssistTicketInput,
+  row: { hostname: string; displayName: string | null; orgName: string },
+): string {
+  const deviceLabel = row.displayName && row.displayName !== row.hostname
+    ? `${row.displayName} (${row.hostname})`
+    : row.hostname;
+  return [
+    input.details,
+    '',
+    '--- Raised by the HelpPoint Assist chat on this computer ---',
+    `Name: ${input.name}`,
+    ...(input.phone ? [`Phone: ${input.phone}`] : []),
+    ...(input.email ? [`Email: ${input.email}`] : []),
+    `Company: ${row.orgName}`,
+    `Computer: ${deviceLabel}`,
+  ].join('\n');
+}
+
+export function assistTicketSubject(input: AssistTicketInput, hostname: string): string {
+  const summary = input.summary.trim() || 'Help request';
+  return `[Assist] ${hostname}: ${summary.length > 120 ? `${summary.slice(0, 117)}...` : summary}`;
+}
+
+/** The ticket the HelpPoint Assist chat raises for the device it runs on. */
+export function createAssistTicket(deviceId: string, input: AssistTicketInput): Promise<HelpTicketResult> {
+  return createDeviceTicket(deviceId, {
+    actor: ASSIST_ACTOR,
+    submitterName: input.name,
+    submitterEmail: input.email,
+    subject: (row) => assistTicketSubject(input, row.hostname),
+    description: (row) => assistTicketDescription(input, row),
+  }, null);
+}
+
+interface DeviceRow { hostname: string; displayName: string | null; orgName: string }
+
+interface DeviceTicketSpec {
+  actor: TicketActor;
+  submitterName: string;
+  submitterEmail: string | null;
+  subject: (row: DeviceRow) => string;
+  description: (row: DeviceRow) => string;
+}
+
+async function createDeviceTicket(
+  deviceId: string,
+  spec: DeviceTicketSpec,
+  shot: HelpScreenshot | null,
+): Promise<HelpTicketResult> {
   const stored = shot ? await storeScreenshot(shot) : null;
   let result: HelpTicketResult;
   try {
@@ -150,6 +236,7 @@ export async function createHelpTicket(
         .select({
           orgId: devices.orgId,
           partnerId: organizations.partnerId,
+          orgName: organizations.name,
           hostname: devices.hostname,
           displayName: devices.displayName,
           status: devices.status,
@@ -176,11 +263,11 @@ export async function createHelpTicket(
           orgId: row.orgId,
           deviceId,
           source: 'api',
-          subject: helpTicketSubject(input, row.hostname),
-          description: helpTicketDescription(input, row),
-          submitterName: input.name,
-          submitterEmail: input.email,
-        }, HELP_FORM_ACTOR);
+          subject: spec.subject(row),
+          description: spec.description(row),
+          submitterName: spec.submitterName,
+          ...(spec.submitterEmail ? { submitterEmail: spec.submitterEmail } : {}),
+        }, spec.actor);
       } catch (err) {
         // Thrown before anything was written (the creation gate runs first).
         if (err instanceof TicketServiceError && err.code === 'service_management_off') {
@@ -190,10 +277,10 @@ export async function createHelpTicket(
       }
 
       // Unless a routing rule already did, hand the ticket to this device's technician.
-      await assignHelpTicket(ticket, row.partnerId, HELP_FORM_ACTOR);
+      await assignHelpTicket(ticket, row.partnerId, spec.actor);
 
       if (stored && shot) {
-        await attachHelpScreenshot({ ticketId: ticket.id, orgId: row.orgId, authorName: input.name, stored, shot });
+        await attachHelpScreenshot({ ticketId: ticket.id, orgId: row.orgId, authorName: spec.submitterName, stored, shot });
       }
       return { ok: true, ticketNumber: ticket.internalNumber ?? null };
     }));

@@ -850,6 +850,7 @@ export const TOOL_TIERS = {
   // in aiGuardrails (input-aware public comment / resolve / requester edit,
   // supervised price and channel writes, AGENT_HUMAN_ONLY_ACTIONS for tags).
   manage_tickets: 1,
+  create_support_ticket: 1, // fork
   manage_quotes: 2,
   manage_billing_catalog: 2,
   manage_tags: 2,
@@ -2914,6 +2915,7 @@ function declareBreezeSdkToolTemplates(): SdkTool[] {
       inputShape('manage_tickets'),
       makeHandler('manage_tickets')
     ),
+    tool('create_support_ticket', registryDescription('create_support_ticket'), inputShape('create_support_ticket'), makeHandler('create_support_ticket')), // fork
     tool(
       'get_running_timer',
       registryDescription('get_running_timer'),

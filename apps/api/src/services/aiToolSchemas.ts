@@ -10,6 +10,7 @@ import { EXPORT_DATASETS } from './aiToolsExportDatasetNames';
 
 import { fleetTimeFiltersSchema } from './timeSync/fleetFilters';
 import { z } from 'zod';
+import { createSupportTicketInputSchema } from './aiToolsSupportTicket'; // fork
 import { partnerSettingsInheritanceInputSchema } from './aiToolSchemasPartnerSettingsInheritance';
 export {
   PARTNER_SETTINGS_INHERITANCE_BUCKETS,
@@ -562,6 +563,7 @@ export { ticketReplyIntentSchema };
 
 // Tool schemas
 export const toolInputSchemas: Record<string, z.ZodType> = {
+  create_support_ticket: createSupportTicketInputSchema, // fork
   // Wisp W07 specialists.
   launch_specialist: launchSpecialistInputSchema,
   wisp_specialist_request: wispSpecialistRequestSchema,
