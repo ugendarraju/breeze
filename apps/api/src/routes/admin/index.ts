@@ -8,6 +8,7 @@ import { exchangeRateAdminRoutes } from './exchangeRates';
 import { llmProviderCatalogAdminRoutes } from './llmProviderCatalog';
 import { aiModelsAdminRoutes } from './aiModels';
 import { aiKillStateAdminRoutes } from './aiKillState';
+import { platformAiKeyAdminRoutes } from './platformAiKey'; // fork
 import { aiPromptVariantAdminRoutes } from './aiPromptVariants';
 import { aiToolUsageAdminRoutes } from './aiToolUsage';
 import { aiBillingAdminRoutes } from './aiBilling';
@@ -58,6 +59,7 @@ adminRoutes.route('/ai-models', aiModelsAdminRoutes);
 // (including the SQL fallback for when no platform admin exists — true of
 // production today): docs/deploy/ai-kill-switch.md.
 adminRoutes.route('/ai-kill-state', aiKillStateAdminRoutes);
+adminRoutes.route('/platform-ai-key', platformAiKeyAdminRoutes); // fork
 // #7717: stuck platform AI credit debits (re-drive under the ORIGINAL key and
 // amount) and dead pending settlements (replay). Cross-tenant billing state,
 // so platform-admin (gate above) + MFA on every mutation inside the router.

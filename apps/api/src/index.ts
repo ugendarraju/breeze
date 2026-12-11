@@ -232,6 +232,7 @@ import { seedBuiltInPlaybooks } from './services/builtInPlaybooks';
 import { ensureSystemLibraryScripts } from './services/systemScriptLibrary';
 import { startBatteryHealthProvisioning } from './services/batteryHealthProvisioning'; // fork
 import { startAssistSettingsAccessProvisioning } from './services/deviceHelp/assistSettingsAccess'; // fork
+import { startPlatformAiKeySync } from './services/platformAiKey'; // fork
 import { runLegacyAlertingRetirement, LEGACY_ALERTING_RETRY_DELAYS_MS } from './services/monitors/conversion/retirementSweep';
 import { ensureBuiltInMonitorsForAllPartners } from './services/monitors/builtInMonitors';
 import { refreshPinnedBuiltinPackages } from './services/builtinDeploymentPackages';
@@ -1901,6 +1902,7 @@ async function bootstrap(): Promise<void> {
   // userId bumps the shared Redis version key, so every replica invalidates at
   // once rather than each aging out independently.
   await clearPermissionCache();
+  await startPlatformAiKeySync(); // fork: platform AI key saved from Admin -> AI Models (before workers start)
   // Wisp W02: re-evaluate a user's delegation grants whenever their permission
   // authority changes (pause on lost access, lift its own pauses on recovery).
   if (wispEnabled()) installWispGrantHooks();

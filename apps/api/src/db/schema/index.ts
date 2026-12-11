@@ -93,6 +93,7 @@ export * from './aiOperatorPlanApprovals';
 export * from './aiOperatorAccountReservations';
 export * from './aiWorkspace';
 export * from './aiKillState';
+export * from './platformAiKey'; // fork
 export * from './monitors';
 export * from './filesystem';
 export * from './sessions';

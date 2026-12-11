@@ -188,6 +188,8 @@ export const encryptedColumnRegistry: EncryptedColumnSpec[] = [
   // unchanged (the #6379 moved-column precedent). Row-bound: a blob pasted into
   // another partner's connection does not decrypt. Never rename the tag.
   { table: 'partner_ai_connections', column: 'api_key_encrypted', kind: 'text', aadBinding: 'row', aadTag: 'partner_llm_configs.api_key_encrypted', description: 'Per-partner AI connection key (#7600) — legacy AAD tag (id-preserving copy), bound to the row id' },
+  // fork: platform (server-wide) Anthropic key set from Admin -> AI Models (services/platformAiKey.ts). Single row.
+  { table: 'platform_ai_key', column: 'api_key_encrypted', kind: 'text', readersPassBinding: true, description: 'Platform Anthropic API key (fork)' },
   { table: 'huntress_integrations', column: 'api_key_encrypted', kind: 'text', readersPassBinding: false, description: 'Huntress API key' },
   { table: 'huntress_integrations', column: 'webhook_secret_encrypted', kind: 'text', readersPassBinding: true, description: 'Huntress webhook secret' },
   { table: 'pax8_integrations', column: 'client_id_encrypted', kind: 'text', readersPassBinding: true, description: 'Pax8 OAuth client id' },

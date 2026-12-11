@@ -887,6 +887,24 @@
         "loading": "Loading prompt variants…",
         "empty": "No prompt variants are registered.",
         "error": "Couldn't load the prompt variant report."
+      },
+      "platformKey": {
+        "title": "Platform AI key",
+        "description": "The Anthropic API key every partner uses unless they add their own under Settings → AI. It is stored encrypted and never shown again.",
+        "statusStored": "A key ending in {{last4}} is saved.",
+        "statusNone": "No key is saved, so AI features are off for partners without their own key.",
+        "statusEnv": "This server sets its key in its configuration file. Change it there.",
+        "label": "Anthropic API key",
+        "placeholder": "sk-ant-...",
+        "save": "Save key",
+        "replace": "Replace key",
+        "remove": "Remove key",
+        "saved": "Platform AI key saved. AI features can use it now.",
+        "removed": "Platform AI key removed.",
+        "saveFailed": "Could not save the key.",
+        "removeFailed": "Could not remove the key.",
+        "confirmRemove": "Remove the platform AI key? Partners without their own key lose AI features.",
+        "mfaRequired": "Turn on two-step sign-in (MFA) for your account first, then try again."
       }
     }
   },

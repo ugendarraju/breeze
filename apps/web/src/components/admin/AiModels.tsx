@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import PlatformAiKeyCard from './PlatformAiKeyCard'; // fork
 import { useTranslation } from 'react-i18next';
 import { Loader2, Pencil, RefreshCw, Sparkles, Star } from 'lucide-react';
 import {
@@ -312,6 +313,7 @@ export default function AiModels() {
           {t('admin.aiModels.refresh')}
         </button>
       </div>
+      <PlatformAiKeyCard />
 
       {error && (
         <div data-testid="ai-models-error" role="alert" className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700">

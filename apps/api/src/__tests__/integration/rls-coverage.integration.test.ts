@@ -75,6 +75,7 @@ const EXEMPT_TABLES: ReadonlySet<string> = new Set<string>([
   'partner_billing_fraud_flags',
   'ai_kill_state',
   'trust_signing_keys',
+  'platform_ai_key', // fork: platform Anthropic key (system-only policy, see INTENTIONAL_UNSCOPED)
 ]);
 
 // System-scoped tables: forced RLS with either no permissive policies at all,
@@ -94,6 +95,7 @@ const EXEMPT_TABLES: ReadonlySet<string> = new Set<string>([
 const INTENTIONAL_UNSCOPED: ReadonlySet<string> = new Set<string>([
   'billing_device_snapshots', // Billing-owned daily capacity evidence. Forced owner-only RLS; no core tenant role can read/write, even with a forged partner context.
   'billing_capacity_changes', // Billing-owned notice/payment operation ledger. Forced owner-only RLS, revoked from breeze_app; only authenticated billing service exposes the owning partner's summary.
+  'platform_ai_key', // fork: the platform (server-wide) Anthropic API key set from Admin -> AI Models. One row, no tenant column, forced RLS with a single system-only policy; read and written only through services/platformAiKey.ts in system context. Key encrypted (secretCrypto). No org_id/device_id, so no cascade, merge or export registration. Decision: CUSTOMIZATIONS.md (fork platform AI key).
   'device_commands', // Agent WS path: system-scoped command queue, no tenant isolation needed.
   'container_image_upstream_cache', // Workload image currency W05 (#8194, spec §9.3): global cache of what PUBLIC registries serve per registry/repository:tag — no tenant column by design (fleet-wide dedup, D13). Forced RLS, single system-only policy, NO permissive SELECT (keys are derived from what tenants run). Written only by the imageCurrencyWorker for anonymous lookups that succeeded; private/failed results land only on the tenant's own device_workloads rows. No org_id/device_id, so no cascade, merge or export registration applies.
   'pam_epoch_transfer_config', // PAM ownership epochs W6 (#8208): one-row deployment switch the device-move guard trusts over the forgeable breeze.* GUCs. No tenant column. Forced RLS, single system-only policy, AND no breeze_app privilege at all (migration + ensureAppRole.ts REVOKE ALL) — a breeze_app session can claim system scope, so the grant, not RLS, is the barrier. Read only through SECURITY DEFINER breeze_pam_epoch_transfer_enabled(); written only by the table owner. No org_id/device_id, so no cascade, merge or export registration.
