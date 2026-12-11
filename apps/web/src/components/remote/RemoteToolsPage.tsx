@@ -75,6 +75,8 @@ type DeviceApiResponse = {
   // #10922 — the Connect button's tool menu.
   remoteAccessProviders?: RemoteToolOption[];
   remoteAccessDefaultProviderId?: string | null;
+  // fork: for the Process Manager's whole-machine CPU figures.
+  hardware?: { cpuThreads?: number | null; cpuCores?: number | null } | null;
 };
 
 type ApiProcess = {
@@ -423,6 +425,7 @@ export default function RemoteToolsPage({
   const [activeTab, setActiveTabState] = useHashTab<ToolTab>(VALID_TABS, initialTab);
   const [resolvedDeviceName, setResolvedDeviceName] = useState(deviceName);
   const [resolvedDeviceOs, setResolvedDeviceOs] = useState<DeviceOs>(normalizeDeviceOs(deviceOs));
+  const [logicalCpus, setLogicalCpus] = useState<number | null>(null);
   const [isHeadless, setIsHeadless] = useState(false);
   const [desktopAccess, setDesktopAccess] = useState<DesktopAccessState | null>(null);
   const [remoteAccessPolicy, setRemoteAccessPolicy] = useState<RemoteAccessPolicy | null>(null);
@@ -537,6 +540,7 @@ export default function RemoteToolsPage({
       if (!mountedRef.current) return;
       setResolvedDeviceName(data.displayName || data.hostname || deviceName);
       setResolvedDeviceOs(normalizeDeviceOs(data.osType));
+      setLogicalCpus(data.hardware?.cpuThreads ?? data.hardware?.cpuCores ?? null);
       setIsHeadless(data.isHeadless === true);
       setDesktopAccess(data.desktopAccess ?? null);
       setRemoteAccessPolicy(data.remoteAccessPolicy ?? null);
@@ -1112,6 +1116,7 @@ export default function RemoteToolsPage({
             onRefresh={fetchProcesses}
             onKillProcess={handleKillProcess}
             onGetProcess={handleGetProcess}
+            logicalCpus={logicalCpus}
           />
         )}
         {activeTab === 'services' && agentRestarting && (

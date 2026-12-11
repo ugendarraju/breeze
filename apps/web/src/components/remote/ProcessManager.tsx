@@ -50,6 +50,12 @@ export type ProcessManagerProps = {
   onRefresh?: () => void;
   onKillProcess?: (pid: number) => Promise<void>;
   onGetProcess?: (pid: number) => Promise<Process>;
+  /**
+   * fork: the device's logical processor count. The agent reports each
+   * process's CPU with 100% = one core (top convention); with this set the
+   * page shows a share of the whole machine, as Windows Task Manager does.
+   */
+  logicalCpus?: number | null;
 };
 
 type SortField = 'pid' | 'name' | 'user' | 'cpuPercent' | 'memoryMb' | 'status';
@@ -98,7 +104,8 @@ export default function ProcessManager({
   loadError,
   onRefresh,
   onKillProcess,
-  onGetProcess
+  onGetProcess,
+  logicalCpus
 }: ProcessManagerProps) {
   const { t } = useTranslation('remote');
   const [internalProcesses, setInternalProcesses] = useState<Process[]>([]);
@@ -116,7 +123,14 @@ export default function ProcessManager({
   const [killError, setKillError] = useState<string | null>(null);
 
   // Use external data if provided, otherwise use internal state
-  const processes = externalProcesses ?? internalProcesses;
+  const reportedProcesses = externalProcesses ?? internalProcesses;
+  // fork: per-core readings -> share of the whole machine.
+  const processes = useMemo(() => {
+    const cpus = logicalCpus && logicalCpus > 1 ? logicalCpus : 1;
+    return cpus === 1
+      ? reportedProcesses
+      : reportedProcesses.map((p) => ({ ...p, cpuPercent: p.cpuPercent / cpus }));
+  }, [reportedProcesses, logicalCpus]);
   const loading = externalLoading ?? internalLoading;
 
   // Filter and sort processes
