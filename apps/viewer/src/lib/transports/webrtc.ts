@@ -165,6 +165,11 @@ export async function connectWebRTC(
 
             if (!v) {
               overlay.style.display = 'none';
+              // fork: Windows clears CURSOR_SHOWING (e.g. after touch input), so
+              // v=0 arrives while the video's CSS cursor is 'none'. Show the
+              // local cursor with the last remote shape so there is always one.
+              const shape = deps.remoteCursorShapeRef.current;
+              videoEl.style.cursor = shape && shape !== 'none' ? shape : 'default';
               return;
             }
 
@@ -198,6 +203,7 @@ export async function connectWebRTC(
             const localY = (remoteY / videoH) * displayH + offsetY + (rect.top - containerRect.top);
 
             overlay.style.display = 'block';
+            videoEl.style.cursor = 'none'; // fork: overlay is back, hide the local cursor again
             overlay.style.transform = `translate(${localX}px, ${localY}px)`;
           } catch (err) {
             console.debug('Cursor message handling failed:', err);

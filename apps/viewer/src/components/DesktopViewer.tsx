@@ -601,11 +601,14 @@ export default function DesktopViewer({ params, onDisconnect, onError }: Props) 
       cursorOverlayRef.current.style.display = 'none';
     }
     // When switching between cursor modes, update the video element's CSS cursor.
-    // In overlay mode the local cursor is hidden; otherwise show the remote shape.
+    // Show the remote shape; in overlay mode webrtc.ts hides it once the overlay is drawn.
     const videoEl = videoRef.current;
     if (videoEl) {
       if (showRemoteCursor) {
-        videoEl.style.cursor = 'none';
+        // fork: the overlay stays hidden until the agent sends a changed sample,
+        // so keep a visible local cursor; webrtc.ts hides it when the overlay shows.
+        const shape = remoteCursorShapeRef.current;
+        videoEl.style.cursor = shape && shape !== 'none' ? shape : 'default';
       } else {
         videoEl.style.cursor = remoteCursorShapeRef.current || 'default';
       }
@@ -1749,14 +1752,17 @@ export default function DesktopViewer({ params, onDisconnect, onError }: Props) 
 	    // monitor list / sessions / desktop_state silently stop updating.
 	  }, [transport, webrtcEpoch]);
 
-  // Keep agent cursor streaming in sync with the local Remote Cursor toggle.
+  // fork: always ask the agent to stream the cursor over WebRTC. It leaves the
+  // cursor out of the video frames, so without the stream there is no remote
+  // pointer and no shape for the local cursor. The Remote Cursor toggle only
+  // picks overlay vs. local cursor (webrtc.ts reads showRemoteCursorRef).
   useEffect(() => {
     if (transport !== 'webrtc') return;
     const ch = webrtcRef.current?.controlChannel;
     if (!ch) return;
     const syncCursorStream = () => {
       if (ch.readyState !== 'open') return;
-      ch.send(JSON.stringify({ type: 'set_cursor_stream', value: showRemoteCursor ? 1 : 0 }));
+      ch.send(JSON.stringify({ type: 'set_cursor_stream', value: 1 }));
     };
     syncCursorStream();
     ch.addEventListener('open', syncCursorStream);
@@ -1764,7 +1770,7 @@ export default function DesktopViewer({ params, onDisconnect, onError }: Props) 
       ch.removeEventListener('open', syncCursorStream);
     };
     // webrtcEpoch: re-sync on the NEW channel after an auto-reconnect.
-  }, [showRemoteCursor, transport, webrtcEpoch]);
+  }, [transport, webrtcEpoch]);
 
   // ── Desktop-access polling (VNC + macOS only) ──────────────────────
   // While connected via VNC, poll every 2s to check if WebRTC has become
@@ -3162,7 +3168,7 @@ export default function DesktopViewer({ params, onDisconnect, onError }: Props) 
             playsInline
             muted
             className={`${mediaClassName(viewScaling)} outline-hidden ${mediaFocusRing(focusRing, videoFrameReady)} ${transport !== 'webrtc' ? 'hidden' : ''}`}
-            style={{ cursor: cursorStreamActive && showRemoteCursor ? 'none' : 'default' }}
+            style={{ cursor: cursorStreamActive ? undefined : 'default' /* fork: webrtc.ts owns the cursor while streaming */ }}
             onLoadedMetadata={(e) => setVideoFrameReady(videoHasFrame(e.currentTarget))}
             onResize={(e) => setVideoFrameReady(videoHasFrame(e.currentTarget))}
             onEmptied={() => setVideoFrameReady(false)}

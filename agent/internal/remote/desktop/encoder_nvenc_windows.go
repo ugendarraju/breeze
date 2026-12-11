@@ -51,6 +51,11 @@ func newNVENCEncoder(cfg EncoderConfig) (encoderBackend, error) {
 	if err := loadNVENCDLL(); err != nil {
 		return nil, err
 	}
+	// fork: refuse when the capture adapter is another vendor's GPU (hybrid
+	// laptops), so tryHardware moves on instead of failing at the first encode.
+	if err := requireCaptureAdapterVendor("nvenc", pciVendorNVIDIA); err != nil {
+		return nil, err
+	}
 	return &nvencEncoder{cfg: cfg}, nil
 }
 

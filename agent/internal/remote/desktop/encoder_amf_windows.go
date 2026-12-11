@@ -55,6 +55,11 @@ func newAMFEncoder(cfg EncoderConfig) (encoderBackend, error) {
 	if err := loadAMFDLL(); err != nil {
 		return nil, err
 	}
+	// fork: refuse when the capture adapter is another vendor's GPU (hybrid
+	// laptops), so tryHardware moves on instead of failing at the first encode.
+	if err := requireCaptureAdapterVendor("amf", pciVendorAMD); err != nil {
+		return nil, err
+	}
 	return &amfEncoder{cfg: cfg}, nil
 }
 

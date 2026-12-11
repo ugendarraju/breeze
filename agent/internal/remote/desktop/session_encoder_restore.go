@@ -354,6 +354,8 @@ func (s *Session) applyHardwareWarmup(res hardwareWarmupResult) {
 		s.adaptive.SetEncoder(newEnc)
 		s.adaptive.SetMaxBitrate(resolutionBitrateCeiling(w, h))
 	}
+	// fork: put back the rate and FPS ceiling swapToSoftwareEncoder lowered.
+	s.restorePreSwapFPS()
 
 	s.hwRestore.onWarmupSucceeded()
 	if err := newEnc.ForceKeyframe(); err != nil {
@@ -367,4 +369,22 @@ func (s *Session) applyHardwareWarmup(res hardwareWarmupResult) {
 		"warmupFrames", res.frames,
 		"warmupElapsed", res.elapsed.Round(time.Millisecond),
 		"dimensions", dims)
+}
+
+// fork: restorePreSwapFPS puts back the session rate and adaptive FPS ceiling
+// that swapToSoftwareEncoder saved before lowering them, after a hardware
+// encoder is restored. It sets s.fps rather than calling SetFPS: the capture
+// loop applies a changed s.fps to the encoder on its next pass. Nothing saved
+// (no swap, or a set_fps since) leaves both alone.
+func (s *Session) restorePreSwapFPS() {
+	s.mu.Lock()
+	fps, maxFPS := s.preSwapFPS, s.preSwapMaxFPS
+	s.preSwapFPS, s.preSwapMaxFPS = 0, 0
+	if fps > 0 {
+		s.fps = fps
+	}
+	s.mu.Unlock()
+	if maxFPS > 0 {
+		s.adaptive.SetMaxFPS(maxFPS)
+	}
 }

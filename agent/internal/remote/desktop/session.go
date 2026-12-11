@@ -156,6 +156,13 @@ type Session struct {
 	// transient stall doesn't pin a CPU core software-encoding 5K for the whole
 	// session. Driven from the ticker capture loop. See session_encoder_restore.go.
 	hwRestore hardwareRestorePolicy
+	// fork: preSwapFPS / preSwapMaxFPS hold the session rate and adaptive FPS
+	// ceiling from before swapToSoftwareEncoder lowered them, so a hardware
+	// restore puts back what was in effect (including a viewer's set_fps)
+	// instead of maxFrameRate. 0 = nothing saved. Guarded by mu; a set_fps
+	// while on software clears them (the viewer's newer choice wins).
+	preSwapFPS    int
+	preSwapMaxFPS int
 	// hwWarmupCh is non-nil while a hardware restore candidate is warming up
 	// off the live path (#10880). The warm-up goroutine hands its result back
 	// on it; only the capture loop receives, via maybeRestoreHardwareEncoder.

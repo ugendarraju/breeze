@@ -231,3 +231,77 @@ describe('openReliableInputChannel — input-r (W03, #8239)', () => {
     expect(openReliableInputChannel(throwing)).toBeNull();
   });
 });
+
+// fork: the agent leaves the cursor out of the frames, so the overlay mode must
+// never leave the user with no cursor when Windows reports it hidden (v=0).
+describe('connectWebRTC — cursor channel in overlay mode', () => {
+  class CursorPeer {
+    static last: CursorPeer | null = null;
+    iceGatheringState = 'complete';
+    localDescription = { sdp: 'v=0 fake-sdp', type: 'offer' };
+    ontrack: unknown = null;
+    onicegatheringstatechange: unknown = null;
+    onconnectionstatechange: unknown = null;
+    ondatachannel: ((ev: { channel: unknown }) => void) | null = null;
+    constructor() { CursorPeer.last = this; }
+    addTransceiver() {}
+    createDataChannel() { return { bufferedAmountLowThreshold: 0, close() {} }; }
+    async createOffer() { return this.localDescription; }
+    async setLocalDescription() {}
+    async setRemoteDescription() {}
+    close() {}
+  }
+
+  async function openCursorChannel(shape = 'text') {
+    vi.stubGlobal('RTCPeerConnection', CursorPeer);
+    vi.stubGlobal('RTCSessionDescription', class { constructor(public init: unknown) {} });
+    const json = (body: unknown) => ({
+      ok: true, status: 200, headers: new Headers(), json: async () => body, text: async () => JSON.stringify(body),
+    });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/ice-servers')) return json({ iceServers: [] });
+      if (url.includes('/viewer/offer')) return json({ ok: true });
+      return json({ status: 'connecting', webrtcAnswer: 'v=0 answer-sdp' });
+    }));
+    const deps = makeDeps();
+    const video = deps.videoElement as HTMLVideoElement;
+    Object.defineProperty(video, 'videoWidth', { value: 1920 });
+    Object.defineProperty(video, 'videoHeight', { value: 1080 });
+    video.style.cursor = 'none'; // what DesktopViewer sets in overlay mode
+    const parent = document.createElement('div');
+    const overlay = document.createElement('div');
+    overlay.style.display = 'block';
+    parent.appendChild(overlay);
+    deps.cursorOverlayRef = { current: overlay };
+    deps.showRemoteCursorRef = { current: true };
+    await expect(connectWebRTC(auth, deps)).resolves.not.toBeNull();
+    const channel: { label: string; onmessage?: (msg: { data: string }) => void } = { label: 'cursor' };
+    CursorPeer.last!.ondatachannel!({ channel });
+    const send = (msg: object) => channel.onmessage!({ data: JSON.stringify(msg) });
+    send({ x: 10, y: 10, v: 1, s: shape });
+    return { video, overlay, send };
+  }
+
+  it('v=0 hides the overlay and shows the local cursor with the remote shape', async () => {
+    const { video, overlay, send } = await openCursorChannel('text');
+    expect(video.style.cursor).toBe('none');
+    send({ x: 10, y: 10, v: 0 });
+    expect(overlay.style.display).toBe('none');
+    expect(video.style.cursor).toBe('text');
+  });
+
+  it('v=0 falls back to the default cursor when the last shape is none', async () => {
+    const { video, send } = await openCursorChannel('none');
+    send({ x: 10, y: 10, v: 0 });
+    expect(video.style.cursor).toBe('default');
+  });
+
+  it('v=1 after v=0 restores the overlay and hides the local cursor again', async () => {
+    const { video, overlay, send } = await openCursorChannel('pointer');
+    send({ x: 10, y: 10, v: 0 });
+    send({ x: 20, y: 20, v: 1 });
+    expect(overlay.style.display).toBe('block');
+    expect(video.style.cursor).toBe('none');
+  });
+});

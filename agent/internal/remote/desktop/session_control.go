@@ -500,6 +500,9 @@ func (s *Session) handleControlMessage(data []byte) {
 			}
 			s.mu.Lock()
 			s.fps = msg.Value
+			// fork: the viewer's choice replaces whatever a hardware restore
+			// would put back after a software swap.
+			s.preSwapFPS, s.preSwapMaxFPS = 0, 0
 			s.mu.Unlock()
 			if enc := s.encoder.Load(); enc != nil {
 				if err := enc.SetFPS(msg.Value); err != nil {

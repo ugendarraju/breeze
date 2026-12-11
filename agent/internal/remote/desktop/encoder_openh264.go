@@ -27,6 +27,12 @@ type openH264Encoder struct {
 	forceIDR    bool
 	frameIdx    uint64
 	inited      bool
+
+	// fork: idle catch-up for frames rate control skipped (skipCatchUp).
+	// retainedI420 is the newest captured frame while it is owed.
+	skip         skipCatchUp
+	retainedI420 []byte
+	skipLogged   bool
 }
 
 var (
@@ -268,8 +274,31 @@ func (e *openH264Encoder) Encode(frame []byte) ([]byte, error) {
 		i420 = rgbaToI420(frame, e.width, e.height, stride)
 	}
 	e.record(time.Since(convertStart))
-	defer putI420Buffer(i420)
 
+	out, err := e.encodeI420Locked(i420)
+	if err != nil {
+		putI420Buffer(i420)
+		e.dropRetainedLocked()
+		return nil, err
+	}
+	// fork: a frame rate control skipped is kept for CatchUpIdle, so a static
+	// screen still converges to it; otherwise the buffer goes back to the pool.
+	e.skip.noteFrame(out != nil)
+	if out == nil {
+		if e.retainedI420 != nil {
+			putI420Buffer(e.retainedI420)
+		}
+		e.retainedI420 = i420
+	} else {
+		putI420Buffer(i420)
+		e.dropRetainedLocked()
+	}
+	return out, nil
+}
+
+// encodeI420Locked encodes one I420 frame and returns its NALs, or nil when
+// rate control skipped it. Caller holds e.mu.
+func (e *openH264Encoder) encodeI420Locked(i420 []byte) ([]byte, error) {
 	// Force IDR if requested
 	if e.forceIDR {
 		e.enc.ForceIntraFrame(true)
@@ -340,6 +369,44 @@ func (e *openH264Encoder) Encode(frame []byte) ([]byte, error) {
 	return out, nil
 }
 
+// CatchUpIdle implements optionalIdleCatchUp (fork). On a capture iteration
+// with no new frame it re-encodes the newest captured frame while rate control
+// has skipped it, within the skipCatchUp budget. Each attempt advances the
+// frame timestamp, so rate control drains and a later attempt gets through.
+func (e *openH264Encoder) CatchUpIdle() ([]byte, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.inited || e.enc == nil || e.retainedI420 == nil {
+		return nil, nil
+	}
+	if len(e.retainedI420) != e.width*e.height*3/2 || !e.skip.startRefeed() {
+		// Resized without a re-init, or nothing owed / budget spent.
+		e.dropRetainedLocked()
+		return nil, nil
+	}
+	if !e.skipLogged {
+		e.skipLogged = true
+		slog.Info("OpenH264 skipped the newest frame on a static screen; re-encoding it so the viewer catches up",
+			"frameIdx", e.frameIdx, "bitrate", e.cfg.Bitrate, "fps", e.cfg.FPS)
+	}
+	out, err := e.encodeI420Locked(e.retainedI420)
+	e.skip.noteRefeed(err == nil && out != nil)
+	if err != nil || out != nil {
+		e.dropRetainedLocked()
+	}
+	return out, err
+}
+
+// dropRetainedLocked releases the retained frame and forgets the catch-up
+// state. Caller holds e.mu.
+func (e *openH264Encoder) dropRetainedLocked() {
+	if e.retainedI420 != nil {
+		putI420Buffer(e.retainedI420)
+		e.retainedI420 = nil
+	}
+	e.skip.clear()
+}
+
 func (e *openH264Encoder) ForceKeyframe() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -391,6 +458,7 @@ func (e *openH264Encoder) SetDimensions(width, height int) error {
 	if e.width == width && e.height == height {
 		return nil
 	}
+	e.dropRetainedLocked() // fork: the retained frame no longer fits
 	// OpenH264 doesn't support dynamic resolution — must reinitialize
 	if e.enc != nil {
 		e.pinner.Unpin()
@@ -427,6 +495,7 @@ func (e *openH264Encoder) SetPixelFormat(pf PixelFormat) {
 func (e *openH264Encoder) Close() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.dropRetainedLocked() // fork
 	if e.enc != nil {
 		e.pinner.Unpin()
 		e.enc.Uninitialize()

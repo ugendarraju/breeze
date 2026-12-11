@@ -144,6 +144,17 @@ func (a *AdaptiveBitrate) SetMaxFPS(max int) {
 	a.maxFPS = max
 }
 
+// fork: MaxFPS returns the current FPS ceiling (0 for a nil controller), so a
+// software-encoder swap can put back the ceiling it lowered.
+func (a *AdaptiveBitrate) MaxFPS() int {
+	if a == nil {
+		return 0
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.maxFPS
+}
+
 // SetMaxBitrate updates the ceiling the adaptive controller will ramp up to.
 // Called when the viewer adjusts the bitrate slider.
 func (a *AdaptiveBitrate) SetMaxBitrate(max int) {

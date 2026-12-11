@@ -86,6 +86,11 @@ type mftEncoder struct {
 	dxgiResetToken uint32
 	gpuEnabled     bool
 	gpuFailed      bool // permanently disabled after init failure
+	// fork: mftOtherGPU is set when the activated hardware MFT belongs to a
+	// GPU other than the capture adapter (hybrid laptop with no MFT of the
+	// capture GPU). Its input stays on the CPU-buffer path: it cannot take
+	// the capture device's textures. Set per enumAndActivate.
+	mftOtherGPU    bool
 	zeroCopyLogged bool // true after first successful zero-copy output is logged
 	// useDXGISamples: feed the MFT DXGI-surface (GPU texture) input samples
 	// instead of CPU memory buffers — skips the NV12 readback + memcpy per
@@ -270,7 +275,7 @@ func (m *mftEncoder) initialize(width, height, stride int) error {
 	// actually work (verified after init — torn down if the MFT turns out to
 	// be synchronous). gpuFailed persists across re-inits so a downgraded
 	// session doesn't retry a broken GPU pipeline.
-	if isHW && m.d3d11Device != 0 && !m.gpuFailed {
+	if isHW && m.d3d11Device != 0 && !m.gpuFailed && !m.mftOtherGPU {
 		m.tryInitGPUPipeline(transform)
 	}
 
@@ -567,28 +572,88 @@ func (m *mftEncoder) enumAndActivate(flags uint32, inputType, outputType *mftReg
 		return 0, fmt.Errorf("MFTEnumEx found 0 encoders (flags=0x%X)", flags)
 	}
 
-	// ppActivate is a pointer to an array of IMFActivate pointers
-	// Get the first one
-	activatePtr := *(*uintptr)(unsafe.Pointer(ppActivate))
+	// ppActivate is a pointer to an array of IMFActivate pointers.
+	activateArray := unsafe.Slice((*uintptr)(unsafe.Pointer(ppActivate)), count)
+	// Release all IMFActivate objects and free the array on every path.
+	defer func() {
+		for _, a := range activateArray {
+			comRelease(a)
+		}
+		procCoTaskMemFree.Call(ppActivate)
+	}()
+
+	// fork: on a hybrid-GPU laptop the first hardware MFT may belong to the GPU
+	// that does not own the captured display (e.g. NVIDIA's MFT while DXGI
+	// captures on the Intel adapter); it then fails on the capture device at
+	// the first encode. Prefer the MFT whose vendor matches the capture adapter.
+	// When none matches, the first MFT is still used, on the CPU-buffer input
+	// path (mftOtherGPU): hardware H.264 through system memory beats OpenH264.
+	idx := 0
+	m.mftOtherGPU = false
+	if flags&mftEnumFlagHardware != 0 {
+		idx = pickHardwareMFTForCaptureAdapter(activateArray)
+		if idx < 0 {
+			idx = 0
+			m.mftOtherGPU = true
+			slog.Warn("No hardware H264 MFT for the capture adapter's GPU; using another GPU's MFT without zero-copy input",
+				"count", count)
+		}
+	}
 
 	// ActivateObject(IID_IMFTransform, &transform)
 	var transform uintptr
-	_, err := comCall(activatePtr, vtblActivateObject,
+	_, err := comCall(activateArray[idx], vtblActivateObject,
 		uintptr(unsafe.Pointer(&iidIMFTransform)),
 		uintptr(unsafe.Pointer(&transform)),
 	)
-
-	// Release all IMFActivate objects and free the array
-	activateArray := unsafe.Slice((*uintptr)(unsafe.Pointer(ppActivate)), count)
-	for _, a := range activateArray {
-		comRelease(a)
-	}
-	procCoTaskMemFree.Call(ppActivate)
-
 	if err != nil {
 		return 0, fmt.Errorf("ActivateObject failed: %w", err)
 	}
 	return transform, nil
+}
+
+// fork: MFT_ENUM_HARDWARE_VENDOR_ID_Attribute ("VEN_xxxx" string on hardware MFTs).
+var mftEnumHardwareVendorIDAttribute = comGUID{0x3aecb0cc, 0x035b, 0x4bcc, [8]byte{0x81, 0x85, 0x2b, 0x8d, 0x55, 0x1e, 0xf3, 0xaf}}
+
+// vtblAttrGetAllocatedString is IMFAttributes::GetAllocatedString (3 + 10);
+// IMFActivate inherits IMFAttributes.
+const vtblAttrGetAllocatedString = 13
+
+// mftActivateVendor reads an IMFActivate's hardware vendor attribute, or ""
+// when it has none.
+func mftActivateVendor(activate uintptr) string {
+	var str *uint16
+	var length uint32
+	if _, err := comCall(activate, vtblAttrGetAllocatedString,
+		uintptr(unsafe.Pointer(&mftEnumHardwareVendorIDAttribute)),
+		uintptr(unsafe.Pointer(&str)),
+		uintptr(unsafe.Pointer(&length)),
+	); err != nil || str == nil {
+		return ""
+	}
+	defer procCoTaskMemFree.Call(uintptr(unsafe.Pointer(str)))
+	return syscall.UTF16ToString(unsafe.Slice(str, length))
+}
+
+// pickHardwareMFTForCaptureAdapter returns the index of the hardware MFT to
+// activate (pickMFTActivate), or -1 when every MFT is another GPU's and the
+// capture GPU's vendor ships its own (hybrid laptop).
+func pickHardwareMFTForCaptureAdapter(activates []uintptr) int {
+	vendors := make([]string, len(activates))
+	for i, a := range activates {
+		vendors[i] = mftActivateVendor(a)
+	}
+	adapterVendor, err := captureAdapterVendorID()
+	if err != nil {
+		adapterVendor = 0
+	}
+	idx := pickMFTActivate(vendors, adapterVendor)
+	if len(activates) > 1 || idx != 0 {
+		slog.Info("Hardware H264 MFT selection",
+			"captureAdapterVendor", fmt.Sprintf("0x%04X", adapterVendor),
+			"mftVendors", strings.Join(vendors, ","), "picked", idx)
+	}
+	return idx
 }
 
 func (m *mftEncoder) setOutputType(transform uintptr, width, height int) error {

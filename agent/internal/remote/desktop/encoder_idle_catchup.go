@@ -121,3 +121,44 @@ func (c *idleCatchUp) startRefeed() bool {
 	c.refeeds++
 	return true
 }
+
+// skipCatchUp is the idle catch-up for an encoder that never holds frames but
+// may drop one (fork: OpenH264 with frame skipping on). A dropped frame
+// produces no output and is never offered again on a static screen, so the
+// viewer keeps the previous picture (a context menu stayed invisible for
+// seconds). The encoder records whether each captured frame came out; while
+// the newest one did not, an idle capture iteration re-encodes it, bounded by
+// maxIdleCatchUpRefeeds per captured frame.
+type skipCatchUp struct {
+	owed    bool // the newest captured frame produced no output yet
+	refeeds int  // re-encodes since the newest captured frame
+}
+
+// noteFrame records the result of encoding a newly captured frame.
+func (c *skipCatchUp) noteFrame(emitted bool) {
+	c.owed = !emitted
+	c.refeeds = 0
+}
+
+// startRefeed claims one re-encode when the newest frame is owed and the
+// budget is not spent. The claim counts even if the encode then fails, so a
+// failing encoder cannot turn a static screen into a busy loop.
+func (c *skipCatchUp) startRefeed() bool {
+	if !c.owed || c.refeeds >= maxIdleCatchUpRefeeds {
+		return false
+	}
+	c.refeeds++
+	return true
+}
+
+// noteRefeed records the result of a re-encode.
+func (c *skipCatchUp) noteRefeed(emitted bool) {
+	if emitted {
+		c.owed = false
+	}
+}
+
+// clear forgets the owed frame (encoder torn down or resized).
+func (c *skipCatchUp) clear() {
+	*c = skipCatchUp{}
+}

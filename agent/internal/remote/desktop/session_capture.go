@@ -1411,6 +1411,8 @@ func (s *Session) restoreHardwareEncoder(tp TextureProvider) {
 		s.adaptive.SetEncoder(newEnc)
 		s.adaptive.SetMaxBitrate(resolutionBitrateCeiling(w, h))
 	}
+	// fork: put back the rate and FPS ceiling swapToSoftwareEncoder lowered.
+	s.restorePreSwapFPS()
 
 	slog.Info("Restored hardware encoder after desktop transition",
 		"session", s.id,
@@ -1476,11 +1478,10 @@ func (s *Session) swapToSoftwareEncoder() {
 		}
 	}
 
-	// Use session's current FPS; cap bitrate for software encoder
-	fps := s.getFPS()
-	if fps <= 0 {
-		fps = 30
-	}
+	// fork: drop the hardware-uncapped rate (maxFrameRate) to defaultFrameRate
+	// for the software encoder (softwareSwapFPS); cap bitrate below.
+	prevFPS := s.getFPS()
+	fps := softwareSwapFPS(prevFPS)
 	newEnc, err := newSoftwareSwapCandidate(EncoderConfig{
 		Codec:          CodecH264,
 		Quality:        QualityAuto,
@@ -1541,9 +1542,24 @@ func (s *Session) swapToSoftwareEncoder() {
 
 	s.atomicEncoderSwap(newEnc)
 
+	// fork: the capture loop picks the new rate up from s.fps. The adaptive
+	// controller's FPS ceiling is lowered too, or its next step (4 Mbps / 40 kb
+	// per frame = 100, clamped to the ceiling) would raise it back to 60.
+	// The pre-swap values are kept for restorePreSwapFPS; a second swap before
+	// a restore (software to software) keeps the first, un-lowered values.
+	prevMaxFPS := s.adaptive.MaxFPS()
+	s.mu.Lock()
+	if s.preSwapFPS == 0 {
+		s.preSwapFPS = prevFPS
+		s.preSwapMaxFPS = prevMaxFPS
+	}
+	s.fps = fps
+	s.mu.Unlock()
+
 	// Cap ABR for software encoder
 	if s.adaptive != nil {
 		s.adaptive.CapForSoftwareEncoder()
+		s.adaptive.SetMaxFPS(fps)
 	}
 
 	// If we demoted a real hardware encoder (e.g. VideoToolbox stalled on a cold

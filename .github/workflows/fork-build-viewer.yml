@@ -1,0 +1,89 @@
+# fork: build only the Windows Breeze Viewer MSI at a chosen version, without
+# the full release pipeline. Same steps as release.yml's build-viewer job
+# (Windows leg), minus Tauri updater signing. The MSI is unsigned; it is
+# uploaded as a workflow artifact. A push to fork-build/viewer runs it (the
+# fork's default branch does not carry this file, so workflow_dispatch from
+# the CLI is not available); the version comes from VIEWER_VERSION below.
+name: Fork - Build Breeze Viewer (Windows)
+
+on:
+  push:
+    branches: ['fork-build/viewer']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PNPM_VERSION: '10.34.5'
+  # Must be higher than the installed viewer (release 0.132.0) for the MSI to upgrade it.
+  VIEWER_VERSION: '0.132.50'
+
+jobs:
+  build-viewer-windows:
+    name: Build Viewer (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .node-version
+          cache: 'pnpm'
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/viewer/src-tauri -> target
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Inject version and turn off updater artifacts
+        shell: bash
+        working-directory: apps/viewer
+        run: |
+          v="$VIEWER_VERSION"
+          sed -i.bak 's/"version": "[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*"/"version": "'"$v"'"/' src-tauri/tauri.conf.json
+          sed -i.bak 's/"title": "Breeze Remote Desktop"/"title": "Breeze Remote Desktop '"$v"'"/' src-tauri/tauri.conf.json
+          # No updater signing key in the fork: do not build updater bundles.
+          sed -i.bak 's/"createUpdaterArtifacts": true/"createUpdaterArtifacts": false/' src-tauri/tauri.conf.json
+          sed -i.bak 's/^version = "[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*"/version = "'"$v"'"/' src-tauri/Cargo.toml
+          sed -i.bak 's/"version": "[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*"/"version": "'"$v"'"/' package.json
+          rm -f src-tauri/*.bak *.bak
+          grep -n '"version"\|createUpdaterArtifacts' src-tauri/tauri.conf.json
+
+      - name: Build Tauri app
+        working-directory: apps/viewer
+        shell: bash
+        run: pnpm tauri build --target x86_64-pc-windows-msvc --bundles msi
+
+      - name: Find and rename artifact
+        shell: bash
+        working-directory: apps/viewer
+        run: |
+          asset=$(ls src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi 2>/dev/null | head -1)
+          if [ -z "$asset" ]; then
+            echo "ERROR: no MSI found"
+            ls -R src-tauri/target/*/release/bundle/ || true
+            exit 1
+          fi
+          cp "$asset" breeze-viewer-windows.msi
+
+      - name: Upload Viewer artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: breeze-viewer-windows-msi
+          path: apps/viewer/breeze-viewer-windows.msi
