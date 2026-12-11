@@ -38,6 +38,12 @@ describe('withDeviceHelpPortal (fork)', () => {
     expect(out.portalUrl).toBe('https://portal.example');
   });
 
+  it('hides the "This computer" tray item', async () => {
+    stateMock.mockResolvedValue({ version: 1, enabled: true });
+    expect((await withDeviceHelpPortal(DEVICE, BASE)).showDeviceInfo).toBe(false);
+    expect(BASE.showDeviceInfo).toBe(true); // input not mutated
+  });
+
   it('brands the tray HelpPoint by default', async () => {
     stateMock.mockResolvedValue({ version: 1, enabled: true });
     const out = await withDeviceHelpPortal(DEVICE, BASE);

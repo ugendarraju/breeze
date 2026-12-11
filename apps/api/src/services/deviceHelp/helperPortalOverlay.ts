@@ -18,12 +18,14 @@ export const FORK_HELPER_BRANDING_DEFAULTS: BrandingValues = {
 };
 
 export function withForkBrandingDefaults(settings: HelperSettings): HelperSettings {
+  // fork: no "This computer" tray item; it opened the same window as "Open HelpPoint Assist".
+  const trimmed = { ...settings, showDeviceInfo: false };
   const current = settings.branding;
   if (current?.state === 'set') {
-    return { ...settings, branding: { ...current, values: { ...FORK_HELPER_BRANDING_DEFAULTS, ...current.values } } };
+    return { ...trimmed, branding: { ...current, values: { ...FORK_HELPER_BRANDING_DEFAULTS, ...current.values } } };
   }
   return {
-    ...settings,
+    ...trimmed,
     branding: { state: 'set', scopeId: brandingScopeId('fork-default', 'helppoint'), values: FORK_HELPER_BRANDING_DEFAULTS },
   };
 }
