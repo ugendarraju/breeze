@@ -89,6 +89,8 @@ export const helperInlineSettingsSchema = z
     firstRunNotice: z.boolean().optional(),
     /** Extra tray links (default none). */
     customLinks: z.array(assistCustomLinkSchema).max(ASSIST_MAX_CUSTOM_LINKS).optional(),
+    /** fork: what the assistant may do on the computer (default `standard`); read by helperPermissions.ts. */
+    permissionLevel: z.enum(['basic', 'standard', 'extended']).optional(),
   })
   .passthrough();
 export type HelperInlineSettings = z.infer<typeof helperInlineSettingsSchema>;

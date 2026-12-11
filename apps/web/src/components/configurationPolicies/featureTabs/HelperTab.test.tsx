@@ -408,6 +408,35 @@ describe('HelperTab — Assist', () => {
 });
 
 // #13240 W03: custom tray links (#9849).
+// fork: the AI permission level that helperPermissions.ts reads.
+describe('HelperTab — AI permission level', () => {
+  it('shows Standard when unset, explains each level and saves the choice', async () => {
+    saveMock.mockClear();
+    render(<HelperTab {...baseProps} existingLink={helperLink(true)} />);
+    const level = screen.getByRole('combobox', { name: 'AI permission level' }) as HTMLSelectElement;
+    expect(level.value).toBe('standard');
+    expect(Array.from(level.options).map((o) => o.value)).toEqual(['basic', 'standard', 'extended']);
+    fireEvent.change(level, { target: { value: 'extended' } });
+    expect(screen.getByTestId('helper-permission-level-help').textContent).toMatch(/Action approvals/);
+    fireEvent.click(screen.getByText('Save'));
+    await vi.waitFor(() => expect(saveMock).toHaveBeenCalled());
+    const call = saveMock.mock.calls[0] as unknown as [unknown, { inlineSettings: Record<string, unknown> }];
+    expect(call[1].inlineSettings.permissionLevel).toBe('extended');
+  });
+
+  it('reads a stored level and ignores an unknown one', () => {
+    const { unmount } = render(
+      <HelperTab {...baseProps} existingLink={{ ...helperLink(true), inlineSettings: { enabled: true, permissionLevel: 'basic' } }} />,
+    );
+    expect((screen.getByRole('combobox', { name: 'AI permission level' }) as HTMLSelectElement).value).toBe('basic');
+    unmount();
+    render(
+      <HelperTab {...baseProps} existingLink={{ ...helperLink(true), inlineSettings: { enabled: true, permissionLevel: 'root' } }} />,
+    );
+    expect((screen.getByRole('combobox', { name: 'AI permission level' }) as HTMLSelectElement).value).toBe('standard');
+  });
+});
+
 describe('HelperTab — custom links', () => {
   it('saves customLinks into inline settings, trimmed, and omits an empty list', async () => {
     saveMock.mockClear();

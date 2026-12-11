@@ -42,7 +42,11 @@ type HelperSettings = {
   firstRunNotice: boolean;
   // Extra links in the menu of the Assist icon (#13240 W03, #9849); absent = none.
   customLinks?: CustomLinkValue[];
+  // fork: what the assistant may do on the computer; absent = standard on the server.
+  permissionLevel?: AssistPermissionLevel;
 };
+const ASSIST_PERMISSION_LEVELS = ["basic", "standard", "extended"] as const;
+type AssistPermissionLevel = (typeof ASSIST_PERMISSION_LEVELS)[number];
 const ASSIST_FIRST_TABS = ["home", "assistant", "requests", "computer"] as const;
 type AssistFirstTab = (typeof ASSIST_FIRST_TABS)[number];
 const FIRST_TAB_LABELS: Record<AssistFirstTab, () => string> = {
@@ -81,6 +85,7 @@ function storedSettings(raw: unknown): Partial<HelperSettings> {
   if (rest.firstTab !== undefined && !ASSIST_FIRST_TABS.includes(rest.firstTab)) rest.firstTab = "home";
   if (rest.firstRunNotice !== undefined) rest.firstRunNotice = rest.firstRunNotice === true;
   if (rest.customLinks !== undefined) rest.customLinks = readCustomLinks(rest.customLinks);
+  if (rest.permissionLevel !== undefined && !ASSIST_PERMISSION_LEVELS.includes(rest.permissionLevel)) delete rest.permissionLevel;
   return rest;
 }
 export default function HelperTab({
@@ -441,6 +446,32 @@ export default function HelperTab({
               </select>
               <p className="mt-1 text-xs text-muted-foreground">
                 {i18n.t("policies:configurationPolicies.featureTabs.helperTab.firstTabHelp")}
+              </p>
+            </div>
+
+            {/* fork: how much the assistant may do (helperPermissions.ts reads it). */}
+            <div>
+              <label htmlFor="helper-permission-level" className="text-sm font-medium">
+                {i18n.t("policies:configurationPolicies.featureTabs.helperTab.permissionLevel")}
+              </label>
+              <select
+                id="helper-permission-level"
+                value={settings.permissionLevel ?? "standard"}
+                disabled={!settings.enabled}
+                onChange={(e) => update("permissionLevel", e.target.value as AssistPermissionLevel)}
+                data-testid="helper-permission-level"
+                className="mt-2 h-10 w-full rounded-md border bg-background px-3 text-sm"
+              >
+                <option value="basic">{i18n.t("policies:configurationPolicies.featureTabs.helperTab.permissionLevelBasic")}</option>
+                <option value="standard">{i18n.t("policies:configurationPolicies.featureTabs.helperTab.permissionLevelStandard")}</option>
+                <option value="extended">{i18n.t("policies:configurationPolicies.featureTabs.helperTab.permissionLevelExtended")}</option>
+              </select>
+              <p className="mt-1 text-xs text-muted-foreground" data-testid="helper-permission-level-help">
+                {settings.permissionLevel === "basic"
+                  ? i18n.t("policies:configurationPolicies.featureTabs.helperTab.permissionLevelHelpBasic")
+                  : settings.permissionLevel === "extended"
+                    ? i18n.t("policies:configurationPolicies.featureTabs.helperTab.permissionLevelHelpExtended")
+                    : i18n.t("policies:configurationPolicies.featureTabs.helperTab.permissionLevelHelpStandard")}
               </p>
             </div>
 
