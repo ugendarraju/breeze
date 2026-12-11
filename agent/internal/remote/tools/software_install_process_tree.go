@@ -1,6 +1,10 @@
 package tools
 
-import "os/exec"
+import (
+	"os/exec"
+
+	"github.com/breeze-rmm/agent/internal/hangwatch"
+)
 
 // installerProcessTree groups an installer with the descendants it spawns so a
 // genuine timeout can terminate the REAL setup process instead of only the
@@ -20,10 +24,15 @@ import "os/exec"
 type installerProcessTree interface {
 	// prepare mutates cmd before Start.
 	prepare(cmd *exec.Cmd)
-	// adopt takes ownership of the process immediately after Start.
-	adopt(cmd *exec.Cmd)
+	// adopt takes ownership of the process immediately after Start. On Windows
+	// prepare starts the process suspended and adopt always resumes it; an error
+	// means it could not be resumed and was killed.
+	adopt(cmd *exec.Cmd) error
 	// kill terminates every process in the tree.
 	kill(cmd *exec.Cmd)
 	// release drops the tree's OS resources WITHOUT terminating anything.
 	release()
+	// probe returns a hang probe over the tree, or nil where the tree cannot be
+	// watched (no job object, assignment denied, or not Windows).
+	probe() hangwatch.Probe
 }

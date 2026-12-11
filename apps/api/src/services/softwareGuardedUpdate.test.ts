@@ -108,6 +108,19 @@ describe('buildGuardedUpdateScript', () => {
     expect(script).toContain('Get-Content -LiteralPath $wingetLog -Tail 30');
   });
 
+  // fork: --log is the installer's log; winget's own (verbose) log is tailed from its diagnostic folder.
+  it('asks winget for verbose logs and tails its newest diagnostic log on failure', () => {
+    const script = buildGuardedUpdateScript([OBS], 'wait');
+    expect(script).toContain('--disable-interactivity --log $wingetLog --verbose-logs');
+    expect(script).toContain("Join-Path $env:LOCALAPPDATA 'Packages\\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\\LocalState\\DiagOutputDir'");
+    expect(script).toContain("Join-Path $env:TEMP 'WinGet\\defaultState'");
+    expect(script).toContain("Join-Path $env:SystemRoot 'SystemTemp\\WinGet\\defaultState'");
+    expect(script).toContain("-Filter 'WinGet-*.log'");
+    expect(script).toMatch(/Write-Marker[^\n]*outcome = 'failed'[\s\S]*Write-WingetDiagTail\n/);
+    // single backslashes reach PowerShell
+    expect(script).not.toContain('\\\\');
+  });
+
   it('never stops itself, its parents, or core Windows processes', () => {
     const script = buildGuardedUpdateScript([OBS], 'force');
     expect(script).toContain('$skip.Contains($proc.Id)');
@@ -163,6 +176,27 @@ describe('summarizeUpdateError', () => {
       .toBe('winget could not find the installed package');
   });
 
+  // fork: the agent's hang watcher names the dialog an installer was waiting on.
+  it('returns the hidden-window sentence verbatim, before any other rule', () => {
+    const hang = "Linphone-6.2.5-win64.exe is waiting for input on a hidden window: 'Linphone Setup: Linphone is running. Close it first / Don't ask again' [buttons: Retry, Cancel]";
+    expect(summarizeUpdateError(hang)).toBe(hang.slice(0, 200));
+    expect(summarizeUpdateError(`Installer failed with exit code: 6\n${hang}`)).toBe(hang.slice(0, 200));
+    expect(summarizeUpdateError(
+      "failed to update \"7-Zip\" after 1 attempt(s): winget [upgrade]: Un.exe is waiting for input on a hidden window: '7-Zip: Uninstall from:' (out)",
+    )).toBe("Un.exe is waiting for input on a hidden window: '7-Zip: Uninstall from:' (out)");
+    expect(summarizeUpdateError(`x.exe is waiting for input on a hidden window: '${'a'.repeat(400)}'`)).toHaveLength(200);
+  });
+
+  // Installer file names often contain spaces; the whole name is kept.
+  it('keeps an exe name with spaces in the hidden-window sentence', () => {
+    const hang = "Firefox Setup 133.0.exe is waiting for input on a hidden window: 'x'";
+    expect(summarizeUpdateError(hang)).toBe(hang);
+    expect(summarizeUpdateError(`failed to update "Firefox" after 1 attempt(s): winget [upgrade]: ${hang}`)).toBe(hang);
+    expect(summarizeUpdateError(`Installer failed with exit code: 6\n${hang}`)).toBe(hang);
+    expect(summarizeUpdateError('process 4242 is waiting for input on a hidden window: \'y\''))
+      .toBe("process 4242 is waiting for input on a hidden window: 'y'");
+  });
+
   it('falls back to the exit status, the first line, or a generic message', () => {
     expect(summarizeUpdateError('failed to update "X" after 1 attempt(s): winget.exe [upgrade]: exit status 0x8a15ffff (weird)'))
       .toBe('The update failed (exit 0x8a15ffff)');
@@ -213,6 +247,13 @@ describe('deriveUpdateStatuses', () => {
     const statuses = deriveUpdateStatuses([{ ...script('timeout', null), result: { error: 'Command timed out after 960000ms' } }]);
     expect(statuses.every((s) => s.state === 'failed')).toBe(true);
     expect(statuses[0]!.message).toBe('Command timed out after 960000ms');
+  });
+
+  // fork: an installer stuck on a hidden dialog is stopped by the agent; the script dies before its marker.
+  it('reports the hidden-window reason for packages a hung run never finished', () => {
+    const hang = "Linphone-6.2.5-win64.exe is waiting for input on a hidden window: 'Linphone Setup: Close Linphone'";
+    const statuses = deriveUpdateStatuses([{ ...script('failed', 'Updating OBS Studio...'), result: { error: hang, stderr: hang, stdout: 'Updating OBS Studio...' } }]);
+    expect(statuses.every((s) => s.state === 'failed' && s.message === hang)).toBe(true);
   });
 
   it('keeps only the newest status per package and maps plain update commands', () => {

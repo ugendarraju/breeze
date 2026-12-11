@@ -140,10 +140,20 @@ func startRegistryUninstallerOS(plan registryUninstallPlan) (uninstallerProcess,
 			HideWindow: true,
 		},
 	})
+	// The uninstaller and anything it relaunches run in one job, created
+	// suspended and adopted while the checked executable is still held open.
+	tree := newInstallerProcessTree()
+	tree.prepare(cmd)
 	if err := cmd.Start(); err != nil {
+		tree.release()
 		return nil, err
 	}
-	return cmdProcess{cmd}, nil
+	if err := tree.adopt(cmd); err != nil {
+		_ = cmd.Wait()
+		tree.release()
+		return nil, err
+	}
+	return startWatchedProcess(cmd, tree), nil
 }
 
 // openResolvedUninstaller opens exePath for reading, sharing read access
@@ -175,8 +185,3 @@ func openResolvedUninstaller(exePath string) (*os.File, string, error) {
 	}
 	return f, resolved, nil
 }
-
-type cmdProcess struct{ cmd *exec.Cmd }
-
-func (p cmdProcess) Wait() error { return p.cmd.Wait() }
-func (p cmdProcess) Kill() error { return p.cmd.Process.Kill() }

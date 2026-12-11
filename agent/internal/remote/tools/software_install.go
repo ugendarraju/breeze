@@ -942,7 +942,10 @@ func runInstallerCommand(ctx context.Context, cmd *exec.Cmd, fileType string, su
 	if err := cmd.Start(); err != nil {
 		return 1, "", false, err
 	}
-	tree.adopt(cmd)
+	if err := tree.adopt(cmd); err != nil {
+		_ = cmd.Wait()
+		return 1, "", false, err
+	}
 	err := cmd.Wait()
 	output := buf.Bytes()
 

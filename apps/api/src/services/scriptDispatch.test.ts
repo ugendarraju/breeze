@@ -529,6 +529,24 @@ describe('dispatchScriptToDevice — rows and payload', () => {
     expect(payload).toMatchObject({ runAs: 'user', timeoutSeconds: 5 });
   });
 
+  // fork: the guarded software update opts into the agent's hidden-window
+  // watcher; this key is the only link to executor.ScriptExecution.HangWatch.
+  it('puts hangWatch: true in the queued payload only when the input sets it', async () => {
+    await dispatchScriptToDevice({ device: device(), source: { kind: 'saved', script: savedScript() }, hangWatch: true });
+    const [, , watched] = vi.mocked(queueCommand).mock.calls[0]!;
+    expect((watched as Record<string, unknown>).hangWatch).toBe(true);
+
+    vi.mocked(queueCommand).mockClear();
+    await dispatchScriptToDevice({ device: device(), source: { kind: 'saved', script: savedScript() } });
+    const [, , plain] = vi.mocked(queueCommand).mock.calls[0]!;
+    expect(plain as Record<string, unknown>).not.toHaveProperty('hangWatch');
+
+    vi.mocked(queueCommand).mockClear();
+    await dispatchScriptToDevice({ device: device(), source: { kind: 'saved', script: savedScript() }, hangWatch: false });
+    const [, , off] = vi.mocked(queueCommand).mock.calls[0]!;
+    expect(off as Record<string, unknown>).not.toHaveProperty('hangWatch');
+  });
+
   it('deletes the pending execution row if queueCommand throws', async () => {
     mockDiscardDelete([{ id: 'exec-1' }]);
     vi.mocked(queueCommand).mockRejectedValue(new Error('boom'));

@@ -208,29 +208,7 @@ func uninstallSoftwareWindows(name, version string) error {
 		},
 	})
 
-	wingetErr := runUninstallAttempts(name, attempts)
-	if wingetErr == nil {
-		return nil
-	}
-
-	// winget could not run, could not see the package, or did not remove it.
-	// Fall back to what the program registers under the machine-wide Uninstall
-	// key (#7037). wmic used to be the fallback, but it is removed from
-	// Windows 11 24H2+ and only ever covered MSI products, which the registry
-	// path handles directly by product code.
-	regErr := uninstallViaRegistryEntries(name, version)
-	if regErr != nil {
-		return fmt.Errorf("%w; registry fallback: %v", wingetErr, regErr)
-	}
-
-	// The matched Uninstall keys are verifiably gone. Cross-check the same
-	// inventory the next report is built from; a collector error is not
-	// evidence against the removal we just observed.
-	stillPresent, verifyErr := uninstallVerifyStillPresent(name)
-	if verifyErr == nil && stillPresent {
-		return fmt.Errorf("removed the machine-wide Uninstall entries for %q, but it is still present in this device's software inventory", name)
-	}
-	return nil
+	return uninstallWindowsOrdered(name, version, attempts)
 }
 
 func safeMacOSApplicationPath(name string) (string, error) {
@@ -387,7 +365,7 @@ var (
 	runUninstallCommand = func(attempt uninstallAttempt) ([]byte, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
-		return attemptCommand(ctx, attempt).CombinedOutput()
+		return runAttemptCommand(ctx, attemptCommand(ctx, attempt))
 	}
 	uninstallVerifyStillPresent = softwareStillInstalled
 )
@@ -442,7 +420,10 @@ func runUninstallAttempts(softwareName string, attempts []uninstallAttempt) erro
 			break
 		}
 
-		if providerReportedNotFound(lowerOutput) {
+		// A hang or timeout ends the walk: the next attempt would relaunch the
+		// same stuck uninstaller. Its text must reach the final error.
+		stop := stopsAttempts(err)
+		if !stop && providerReportedNotFound(lowerOutput) {
 			providerNotFoundCount++
 			continue
 		}
@@ -452,6 +433,9 @@ func runUninstallAttempts(softwareName string, attempts []uninstallAttempt) erro
 			errLine += " [output truncated]"
 		}
 		errors = append(errors, errLine)
+		if stop {
+			break
+		}
 	}
 
 	if attempted == 0 {

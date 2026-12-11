@@ -135,6 +135,13 @@ export type DispatchScriptInput = {
   targetSessionId?: number;
   batchId?: string | null;
   /**
+   * fork: opt the run into the agent's hidden-window hang watcher (a SYSTEM
+   * script whose job sits idle behind a dialog nobody can see is stopped and
+   * fails with the dialog's text). Older agents ignore it. Set only by the
+   * guarded software update.
+   */
+  hangWatch?: boolean;
+  /**
    * #5291 W04 — the `script` monitor this dispatch is a probe for. Stamped
    * onto `script_executions.monitor_id` so the scriptMonitor condition
    * handler can find its own run history. Set only by monitorScriptWorker
@@ -786,6 +793,7 @@ export async function dispatchScriptToDevice(input: DispatchScriptInput): Promis
       scriptId: payloadScriptId,
       ...(executionId ? { executionId } : {}),
       ...(input.batchId ? { batchId: input.batchId } : {}),
+      ...(input.hangWatch ? { hangWatch: true } : {}),
       language,
       content,
       // #3409 PR2 Task 7: canonicalize to strings ONCE, here, at the single

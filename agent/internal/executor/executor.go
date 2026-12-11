@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/breeze-rmm/agent/internal/config"
+	"github.com/breeze-rmm/agent/internal/hangwatch"
 	"github.com/breeze-rmm/agent/internal/logging"
 	"github.com/breeze-rmm/agent/internal/privilege"
 	"github.com/breeze-rmm/agent/internal/procoutput"
@@ -143,6 +144,12 @@ type ScriptExecution struct {
 	// moving the hook past them would put it inside the timeout context.
 	// Never serialized.
 	BeforeLaunch func() `json:"-"`
+
+	// HangWatch (fork) opts a SYSTEM script into the hidden-window hang
+	// watcher (hangwatch.go): a contained script whose tree sits idle behind a
+	// visible window nobody can see is stopped and reported as failed with the
+	// window's text. Set by the server only for the guarded software update.
+	HangWatch bool `json:"hangWatch,omitempty"`
 }
 
 // DuplicateExecutionError is Execute's refusal of an id that is already
@@ -175,6 +182,10 @@ type ScriptResult struct {
 	// command that caused the kill, so the server can match the marker to the
 	// cancel it issued rather than to an older one.
 	CancelledByCommandID string `json:"cancelledByCommandId,omitempty"`
+	// HungOnWindow is set (fork) when the hidden-window watcher stopped the
+	// run. The heartbeat reports such a run as failed, never as timeout, even
+	// if the window text it quotes says "timed out". Local runs only.
+	HungOnWindow bool `json:"-"`
 }
 
 // Executor handles script execution with security controls
@@ -647,6 +658,7 @@ func (e *Executor) Execute(script ScriptExecution) (*ScriptResult, error) {
 	// Start and wait separately (rather than cmd.Run): the pgid has to be
 	// captured the instant the process exists, and Windows containment must
 	// assign the Job Object between CreateProcess and ResumeThread.
+	var hangErr *hangwatch.HangError
 	if startErr := startContained(running, cmd); startErr != nil {
 		err = startErr
 		// The process may EXIST even though the start failed — a Windows
@@ -656,7 +668,10 @@ func (e *Executor) Execute(script ScriptExecution) (*ScriptResult, error) {
 		abortContainment(running)
 	} else {
 		running.markStarted()
+		stopHangWatch := startScriptHangWatch(script, running, cancel)
 		err = cmd.Wait()
+		// Joined before release: the watcher reads the job handle.
+		hangErr = stopHangWatch()
 		releaseContainment(running)
 	}
 
@@ -686,7 +701,12 @@ func (e *Executor) Execute(script ScriptExecution) (*ScriptResult, error) {
 		result.CancelledByCommandID = cancelledBy
 	}
 
-	if err != nil {
+	if hangErr != nil {
+		// Before the ExitError branch: the stopped job exits with code 1, which
+		// would otherwise read as an ordinary failure with no reason.
+		applyScriptHang(result, hangErr)
+		log.Warn("execution stopped: waiting for input on a hidden window", "executionId", script.ID, "error", hangErr.Error())
+	} else if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
 			// Process group was already killed by cmd.Cancel when the context
 			// deadline expired; nothing more to do here besides record the

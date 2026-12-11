@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"syscall"
 
+	"github.com/breeze-rmm/agent/internal/hangwatch"
 	"github.com/breeze-rmm/agent/internal/procspawn"
 )
 
@@ -27,7 +28,7 @@ func (unixInstallerProcessTree) prepare(cmd *exec.Cmd) {
 	cmd.SysProcAttr.Setpgid = true
 }
 
-func (unixInstallerProcessTree) adopt(*exec.Cmd) {}
+func (unixInstallerProcessTree) adopt(*exec.Cmd) error { return nil }
 
 func (unixInstallerProcessTree) kill(cmd *exec.Cmd) {
 	if cmd.Process == nil || cmd.Process.Pid <= 0 {
@@ -44,3 +45,6 @@ func (unixInstallerProcessTree) kill(cmd *exec.Cmd) {
 }
 
 func (unixInstallerProcessTree) release() {}
+
+// probe is nil: there is no hidden-desktop dialog to detect off Windows.
+func (unixInstallerProcessTree) probe() hangwatch.Probe { return nil }

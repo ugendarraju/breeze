@@ -3,11 +3,17 @@
 package tools
 
 import (
+	"fmt"
 	"log/slog"
 	"os/exec"
+	"sync"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/breeze-rmm/agent/internal/hangwatch"
+	"github.com/breeze-rmm/agent/internal/winproc"
 )
 
 // windowsInstallerProcessTree owns one Job Object per installer run. Descendants
@@ -18,8 +24,17 @@ import (
 // sessionbroker's helper job uses (helper_job_windows.go): it guarantees the
 // tree cannot outlive the agent if the agent dies mid-install. It is cleared
 // again before the handle is closed on every non-timeout path — see release.
+//
+// The process is created CREATE_SUSPENDED (prepare) and assigned to the job
+// before it is resumed (adopt), so nothing it spawns at once — a self-copy in
+// %TEMP%, an Inno _iu*.tmp — can start outside the job.
+//
+// mu guards handle: the hang watcher, cmd.Cancel and the caller's own
+// kill/release can run concurrently.
 type windowsInstallerProcessTree struct {
-	handle windows.Handle
+	mu       sync.Mutex
+	handle   windows.Handle
+	assigned bool
 }
 
 func newInstallerProcessTree() installerProcessTree {
@@ -52,20 +67,43 @@ func setInstallerJobKillOnClose(handle windows.Handle, kill bool) error {
 	return err
 }
 
-func (t *windowsInstallerProcessTree) prepare(*exec.Cmd) {}
+// prepare ORs CREATE_SUSPENDED into the creation flags (never assigns: a caller
+// may already have set CREATE_NO_WINDOW). adopt resumes the process on every
+// path, job or no job.
+func (t *windowsInstallerProcessTree) prepare(cmd *exec.Cmd) {
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_SUSPENDED
+}
 
-func (t *windowsInstallerProcessTree) adopt(cmd *exec.Cmd) {
-	if t.handle == 0 || cmd.Process == nil {
+func (t *windowsInstallerProcessTree) adopt(cmd *exec.Cmd) error {
+	if cmd.Process == nil {
+		return nil
+	}
+	pid := uint32(cmd.Process.Pid)
+	t.assign(pid)
+	// Resume ALWAYS, even when there is no job or assignment was denied: the
+	// process was created suspended and would otherwise never run.
+	if err := winproc.ResumeProcessThreads(pid); err != nil {
+		t.kill(cmd)
+		_ = cmd.Process.Kill()
+		return fmt.Errorf("could not resume the started process: %w", err)
+	}
+	return nil
+}
+
+func (t *windowsInstallerProcessTree) assign(pid uint32) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.handle == 0 {
 		return
 	}
-	// os/exec does not expose the child's handle, so it is reopened by pid. The
-	// process is running by the time we get here, so a descendant it spawned in
-	// that window is outside the job; the wrapper itself is always in it, which
-	// is what the timeout path needs.
-	process, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(cmd.Process.Pid))
+	// os/exec does not expose the child's handle, so it is reopened by pid.
+	process, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, pid)
 	if err != nil {
 		slog.Warn("could not open installer process for job assignment; a timeout will terminate the installer only",
-			"pid", cmd.Process.Pid, "error", err.Error())
+			"pid", pid, "error", err.Error())
 		return
 	}
 	defer func() { _ = windows.CloseHandle(process) }()
@@ -76,11 +114,15 @@ func (t *windowsInstallerProcessTree) adopt(cmd *exec.Cmd) {
 		// host (#2536). Degrading here costs the tree kill on timeout; failing
 		// here would cost the install itself, on every such host.
 		slog.Warn("installer not assigned to job object; a timeout will terminate the installer only",
-			"pid", cmd.Process.Pid, "error", err.Error())
+			"pid", pid, "error", err.Error())
+		return
 	}
+	t.assigned = true
 }
 
 func (t *windowsInstallerProcessTree) kill(cmd *exec.Cmd) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.handle == 0 {
 		return
 	}
@@ -92,6 +134,8 @@ func (t *windowsInstallerProcessTree) kill(cmd *exec.Cmd) {
 }
 
 func (t *windowsInstallerProcessTree) release() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.handle == 0 {
 		return
 	}
@@ -109,4 +153,41 @@ func (t *windowsInstallerProcessTree) release() {
 	}
 	_ = windows.CloseHandle(t.handle)
 	t.handle = 0
+}
+
+func (t *windowsInstallerProcessTree) probe() hangwatch.Probe {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.handle == 0 || !t.assigned {
+		return nil
+	}
+	return installerTreeProbe{t}
+}
+
+// installerTreeProbe samples the job under the tree's lock (counters and
+// process ids only) and enumerates windows outside it, so a slow WM_GETTEXT can
+// never delay a kill.
+type installerTreeProbe struct{ t *windowsInstallerProcessTree }
+
+func (p installerTreeProbe) Sample() hangwatch.Sample {
+	p.t.mu.Lock()
+	if p.t.handle == 0 {
+		p.t.mu.Unlock()
+		return hangwatch.Sample{}
+	}
+	cpu, io, err := hangwatch.JobCounters(p.t.handle)
+	var pids []uint32
+	if err == nil {
+		pids, err = hangwatch.JobPIDs(p.t.handle)
+	}
+	p.t.mu.Unlock()
+	if err != nil {
+		return hangwatch.Sample{}
+	}
+	return hangwatch.Sample{OK: true, CPU: cpu, IO: io, IOKnown: true, Windows: hangwatch.ListWindows(pids)}
+}
+
+func (p installerTreeProbe) Kill() error {
+	p.t.kill(nil)
+	return nil
 }

@@ -142,8 +142,9 @@ func TestStartRegistryUninstallerStartsResolvedPath(t *testing.T) {
 	if err := proc.Wait(); err != nil {
 		t.Fatalf("wait: %v", err)
 	}
-	cp, ok := proc.(cmdProcess)
+	cp, ok := proc.(*cmdProcess)
 	if !ok || !strings.EqualFold(cp.cmd.Path, resolved) {
 		t.Fatalf("launched %#v, want path %q", proc, resolved)
 	}
+	proc.Release()
 }

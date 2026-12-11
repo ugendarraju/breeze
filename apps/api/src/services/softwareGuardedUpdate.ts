@@ -145,10 +145,20 @@ const KNOWN_ERRORS: Array<[RegExp, string]> = [
   [/requires? (?:a )?(?:restart|reboot)/i, 'A restart is required'],
 ];
 
+/**
+ * fork: the agent's hang watcher stops an installer that waits on a dialog nobody
+ * can see and reports "<exe> is waiting for input on a hidden window: '<title>: <text>'".
+ * Matched up to the end of the line, not to a closing quote: the dialog text can
+ * itself contain an apostrophe.
+ */
+const HIDDEN_WINDOW_RE = /(?:^|: |\n)((?:process \d+|[^:\r\n]+?) is waiting for input on a hidden window: [^\r\n]*)/m;
+
 /** A one-line reason for a failed update, for the Software tab; the full text stays in the command result. */
 export function summarizeUpdateError(text: string | null | undefined): string {
   const raw = (text ?? '').trim();
   if (!raw) return 'The update failed without an error message';
+  const hidden = HIDDEN_WINDOW_RE.exec(raw);
+  if (hidden) return hidden[1]!.trim().slice(0, 200);
   const parts: string[] = [];
   for (const [pattern, label] of KNOWN_ERRORS) if (pattern.test(raw)) parts.push(label);
   const installer = /Installer failed with exit code:\s*(-?\d+)/i.exec(raw);
@@ -313,6 +323,23 @@ if (-not $wingetPath) {
 }
 if (-not $wingetPath) { Write-Output 'winget was not found on this device.'; exit 1 }
 
+# fork: the tail of winget's own newest log, from the first diagnostic folder that exists.
+function Write-WingetDiagTail {
+  $dirs = @()
+  if ($env:LOCALAPPDATA) { $dirs += Join-Path $env:LOCALAPPDATA 'Packages\\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\\LocalState\\DiagOutputDir' }
+  if ($env:TEMP) { $dirs += Join-Path $env:TEMP 'WinGet\\defaultState' }
+  $dirs += Join-Path $env:SystemRoot 'SystemTemp\\WinGet\\defaultState'
+  foreach ($dir in $dirs) {
+    if (-not (Test-Path -LiteralPath $dir)) { continue }
+    $log = Get-ChildItem -LiteralPath $dir -Filter 'WinGet-*.log' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($log) {
+      Write-Output "Last lines of the winget log ($($log.FullName)):"
+      Get-Content -LiteralPath $log.FullName -Tail 30 -ErrorAction SilentlyContinue
+    }
+    return
+  }
+}
+
 # Packages nobody is blocking go first, so one open program can't hold up the rest.
 $ordered = @($packages | Sort-Object { (Get-Blockers $_.Dir).Count -gt 0 })
 $deadline = (Get-Date).AddSeconds($waitSeconds)
@@ -331,9 +358,11 @@ ${mode === 'force' ? FORCE_BLOCK : WAIT_BLOCK}
   }
 
   Write-Output "Updating $($pkg.Name) ($($pkg.Id))..."
-  # fork: keep winget's log so a failed or hung installer can be diagnosed later.
+  # fork: --log is the INSTALLER log: winget passes the path to the installer, which
+  # writes it only when its manifest declares a log switch. winget's own log goes to
+  # its diagnostic folder (see Write-WingetDiagTail); --verbose-logs makes it useful.
   $wingetLog = Join-Path $env:SystemRoot ('Temp\\breeze-winget-' + $pkg.Id + '.log')
-  & $wingetPath upgrade --exact --id $pkg.Id --source winget --include-unknown --silent --accept-source-agreements --accept-package-agreements --disable-interactivity --log $wingetLog
+  & $wingetPath upgrade --exact --id $pkg.Id --source winget --include-unknown --silent --accept-source-agreements --accept-package-agreements --disable-interactivity --log $wingetLog --verbose-logs
   $code = $LASTEXITCODE
   if ($code -eq 0) {
     Write-Marker ([ordered]@{ phase = 'update'; packageId = $pkg.Id; name = $pkg.Name; outcome = 'updated'; exitCode = 0; programs = @() })
@@ -345,9 +374,10 @@ ${mode === 'force' ? FORCE_BLOCK : WAIT_BLOCK}
     if ($pkg.Dir) { $after = Get-Labels (Get-Blockers $pkg.Dir) }
     Write-Marker ([ordered]@{ phase = 'update'; packageId = $pkg.Id; name = $pkg.Name; outcome = 'failed'; exitCode = $code; programs = $after })
     if (Test-Path -LiteralPath $wingetLog) {
-      Write-Output "Last lines of the winget log ($wingetLog):"
+      Write-Output "Last lines of the installer log ($wingetLog):"
       Get-Content -LiteralPath $wingetLog -Tail 30 -ErrorAction SilentlyContinue
     }
+    Write-WingetDiagTail
     $failed = $true
   }
 }

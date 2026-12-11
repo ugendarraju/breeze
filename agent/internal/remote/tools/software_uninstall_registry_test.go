@@ -292,9 +292,11 @@ func TestMatchWindowsUninstallEntries(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 type fakeUninstallerProcess struct {
-	waitCh chan error
-	mu     sync.Mutex
-	killed bool
+	waitCh   chan error
+	hangCh   chan error
+	mu       sync.Mutex
+	killed   bool
+	released bool
 }
 
 func newFakeProcess() *fakeUninstallerProcess {
@@ -311,6 +313,17 @@ func (p *fakeUninstallerProcess) Kill() error {
 	default:
 	}
 	return nil
+}
+func (p *fakeUninstallerProcess) Hang() <-chan error { return p.hangCh }
+func (p *fakeUninstallerProcess) Release() {
+	p.mu.Lock()
+	p.released = true
+	p.mu.Unlock()
+}
+func (p *fakeUninstallerProcess) wasReleased() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.released
 }
 func (p *fakeUninstallerProcess) wasKilled() bool {
 	p.mu.Lock()
@@ -629,12 +642,12 @@ func TestUninstallSoftwareWindows_FallsBackToRegistryWhenWingetIsBroken(t *testi
 	}
 
 	if err := uninstallSoftwareWindows("Freemake Video Downloader", "3.8.5"); err != nil {
-		t.Fatalf("expected the registry fallback to succeed, got %v", err)
+		t.Fatalf("expected the registered uninstaller to succeed, got %v", err)
 	}
-	for _, cmd := range winget.ran {
-		if cmd == "wmic" {
-			t.Fatal("wmic must no longer be attempted")
-		}
+	// The entry declares a QuietUninstallString, so it runs first and winget
+	// is never needed (fork: registry-first ordering).
+	if len(winget.ran) != 0 {
+		t.Fatalf("winget must not run when the registered silent uninstaller removed it, ran %v", winget.ran)
 	}
 	if len(reg.started) != 1 {
 		t.Fatalf("expected exactly one registry uninstall, got %d", len(reg.started))
@@ -650,14 +663,15 @@ func TestUninstallSoftwareWindows_WingetSuccessSkipsRegistry(t *testing.T) {
 		}{"winget": {output: "Successfully uninstalled"}},
 	}
 	winget.install(t, false, nil)
-	reg := &fakeRegistryUninstallEnv{}
+	// No HKLM entry is named Foo (an MSIX/Store package, say), so winget runs
+	// first and its verified removal ends the operation.
+	reg := &fakeRegistryUninstallEnv{entries: []windowsUninstallEntry{{KeyName: "x", DisplayName: "Other", QuietUninstallString: `"C:\Other\u.exe" /S`}}}
 	reg.install(t)
-	listWindowsUninstallEntries = func() ([]windowsUninstallEntry, error) {
-		t.Fatal("registry fallback must not run when winget verifiably removed the software")
-		return nil, nil
-	}
 	if err := uninstallSoftwareWindows("Foo", ""); err != nil {
 		t.Fatalf("expected success, got %v", err)
+	}
+	if len(reg.started) != 0 {
+		t.Fatal("registry fallback must not run when winget verifiably removed the software")
 	}
 }
 
@@ -780,13 +794,12 @@ func TestUninstallSoftwareWindows_VersionedWingetThenNameOnly(t *testing.T) {
 	uninstallVerifyStillPresent = func(string) (bool, error) { return false, nil }
 	reg := &fakeRegistryUninstallEnv{}
 	reg.install(t)
-	listWindowsUninstallEntries = func() ([]windowsUninstallEntry, error) {
-		t.Fatal("registry fallback must not run")
-		return nil, nil
-	}
 
 	if err := uninstallSoftwareWindows("Foo", "1.2.3"); err != nil {
 		t.Fatalf("expected success, got %v", err)
+	}
+	if len(reg.started) != 0 {
+		t.Fatal("registry fallback must not run")
 	}
 	if len(ran) != 2 {
 		t.Fatalf("expected 2 winget attempts, got %d: %v", len(ran), ran)

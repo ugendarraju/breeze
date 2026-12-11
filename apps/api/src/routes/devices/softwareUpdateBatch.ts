@@ -143,7 +143,7 @@ softwareUpdateBatchRoutes.post(
       });
     };
 
-    const dispatch = async (content: string, provenance: string, timeoutSeconds: number): Promise<DispatchScriptResult> => {
+    const dispatch = async (content: string, provenance: string, timeoutSeconds: number, hangWatch = false): Promise<DispatchScriptResult> => {
       const created = await runOutsideDbContext(() =>
         withSystemDbAccessContext(() =>
           dispatchScriptToDevice({
@@ -151,6 +151,8 @@ softwareUpdateBatchRoutes.post(
             source: { kind: 'raw', content, language: 'powershell', provenance },
             runAs: 'system',
             timeoutSeconds,
+            // fork: only the update run is watched for installers stuck on a hidden dialog.
+            ...(hangWatch ? { hangWatch: true } : {}),
             triggerType: 'manual',
             triggeredBy: auth.user.id,
             createdBy: auth.user.id,
@@ -215,7 +217,7 @@ softwareUpdateBatchRoutes.post(
     }
 
     // 4. One update script for the whole batch.
-    const update = await dispatch(buildGuardedUpdateScript(targets, mode), UPDATE_PROVENANCE, updateTimeoutSeconds(targets.length));
+    const update = await dispatch(buildGuardedUpdateScript(targets, mode), UPDATE_PROVENANCE, updateTimeoutSeconds(targets.length), true);
     if (!update.ok) {
       if (update.code === 'device_offline' && mode === 'wait') return queuePlain('offline');
       return c.json({ error: update.error, code: update.code }, update.code === 'device_offline' || update.code === 'maintenance_suppressed' ? 409 : 400);

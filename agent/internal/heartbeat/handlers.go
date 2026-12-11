@@ -354,6 +354,9 @@ func handleCollectSoftware(_ *Heartbeat, cmd Command) tools.CommandResult {
 // uninstall without running a real package manager.
 var uninstallSoftware = tools.UninstallSoftware
 
+// updateSoftware is indirected for the same reason (handleSoftwareUpdate).
+var updateSoftware = tools.UpdateSoftware
+
 // handleSoftwareUninstall removes software and, on success, immediately
 // re-reports software inventory.
 //
@@ -379,8 +382,20 @@ func handleSoftwareUninstall(h *Heartbeat, cmd Command) tools.CommandResult {
 	return result
 }
 
-func handleSoftwareUpdate(_ *Heartbeat, cmd Command) tools.CommandResult {
-	return tools.UpdateSoftware(cmd.Payload)
+// handleSoftwareUpdate re-reports the software inventory after every update,
+// failed ones included: winget can remove the old version before the new
+// installer fails or hangs, and the Software tab must show what is really
+// there.
+func handleSoftwareUpdate(h *Heartbeat, cmd Command) tools.CommandResult {
+	result := updateSoftware(cmd.Payload)
+	if h != nil {
+		if h.sendSoftwareInventoryFn != nil {
+			h.sendSoftwareInventoryFn()
+		} else {
+			go h.sendSoftwareInventory()
+		}
+	}
+	return result
 }
 
 func handleFileList(_ *Heartbeat, cmd Command) tools.CommandResult {

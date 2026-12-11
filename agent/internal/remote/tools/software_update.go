@@ -381,24 +381,44 @@ func queryInstalledLinuxVersion(name string) (string, error) {
 	return "", nil
 }
 
+// Seams for tests: on Windows each update attempt runs in a watched process
+// tree (see runAttemptCommand).
+var (
+	updateLookPath   = exec.LookPath
+	runUpdateCommand = func(attempt updateAttempt) ([]byte, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer cancel()
+		return runAttemptCommand(ctx, attemptCommand(ctx, attempt))
+	}
+)
+
 func runUpdateAttempts(softwareName string, attempts []updateAttempt) error {
 	errors := make([]string, 0, len(attempts))
 	attempted := 0
 
 	for _, attempt := range attempts {
-		if _, err := exec.LookPath(attempt.command); err != nil {
+		if _, err := updateLookPath(attempt.command); err != nil {
 			continue
 		}
 
 		attempted++
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-		output, err := attemptCommand(ctx, attempt).CombinedOutput()
-		cancel()
+		output, err := runUpdateCommand(attempt)
 		sanitizedOutput, outputTruncated := sanitizeUninstallOutput(string(output))
 		lowerOutput := strings.ToLower(sanitizedOutput)
 
 		if err == nil {
 			return nil
+		}
+
+		// A hang or timeout stops here: the next attempt would relaunch the same
+		// stuck installer. winget may already have removed the old version.
+		if stopsAttempts(err) {
+			errLine := fmt.Sprintf("%s %v: %v (%s)", attempt.command, attempt.args, err, strings.TrimSpace(sanitizedOutput))
+			if outputTruncated {
+				errLine += " [output truncated]"
+			}
+			errors = append(errors, errLine)
+			break
 		}
 
 		// "no updates available" / "already up to date" / "no upgrade

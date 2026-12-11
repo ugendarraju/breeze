@@ -13,6 +13,8 @@ import (
 // swCheckpointProbe — can create a REAL System Restore point on a Windows CI
 // runner.
 func TestMain(m *testing.M) {
+	// The watched-command tests start this binary as their child process.
+	runWatchedCommandHelperIfRequested()
 	createRestorePoint = func(_ context.Context, req systemrestore.Request) systemrestore.Outcome {
 		return systemrestore.Outcome{
 			Status:    systemrestore.StatusUnsupported,

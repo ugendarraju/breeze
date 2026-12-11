@@ -77,6 +77,18 @@ describe('command timeouts', () => {
     expect(getCommandTimeoutMs(CommandTypes.SOFTWARE_INSTALL)).toBe(2 * 60 * 60 * 1000);
   });
 
+  // fork: software_update fell through to the default with an "Unknown command
+  // type" warning while the agent allows 30 minutes per winget attempt.
+  it('gives software_update the long tier without warning', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(getCommandTimeoutMs(CommandTypes.SOFTWARE_UPDATE)).toBe(2 * 60 * 60 * 1000);
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('caps a native cleanup run at three hours and a list at the medium tier', () => {
     // The CEILING, not the budget: the real budget is per-selection
     // (systemCleanupRunBudgetMs) and is stored on the run row. This only has

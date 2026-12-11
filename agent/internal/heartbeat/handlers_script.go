@@ -122,6 +122,29 @@ func redactCustomFieldValues(result any, redact func(string) string) {
 	}
 }
 
+// scriptHangWatchFromPayload reads the API's "hangWatch" opt-in (set only on
+// the guarded software update dispatch). Missing or non-bool means off.
+func scriptHangWatchFromPayload(payload map[string]any) bool {
+	return tools.GetPayloadBool(payload, "hangWatch", false)
+}
+
+// scriptResultStatus maps an executor result to the command status. A run
+// stopped by the hidden-window watcher is "failed" whatever its text says:
+// the window text is the installer's own and may contain "timed out".
+func scriptResultStatus(r *executor.ScriptResult) string {
+	if r.HungOnWindow {
+		return "failed"
+	}
+	status := "completed"
+	if r.ExitCode != 0 {
+		status = "failed"
+	}
+	if r.Error != "" && strings.Contains(r.Error, "timed out") {
+		status = "timeout"
+	}
+	return status
+}
+
 // handleScriptInner is the original handler body. Every return it makes flows
 // back through handleScript's redaction — do not call it (or the helper paths
 // it owns: executeViaUserHelper, executeScriptInSession) from anywhere else.
@@ -142,6 +165,9 @@ func handleScriptInner(h *Heartbeat, cmd Command, secretEnv executor.SecretEnv, 
 		RunAs:      tools.GetPayloadString(cmd.Payload, "runAs", ""),
 	}
 	script.RunAs = strings.TrimSpace(script.RunAs)
+	// fork: opt-in hidden-window hang watcher; the executor honours it only for
+	// a contained SYSTEM run (executor/hangwatch.go).
+	script.HangWatch = scriptHangWatchFromPayload(cmd.Payload)
 	// Shared with userhelper.Client.executeScript, which rebuilds this same
 	// struct on the far side of the runAs=user IPC hop — see #4882, where only
 	// this site decoded parameters and every user-context script ran without
@@ -287,13 +313,7 @@ func handleScriptInner(h *Heartbeat, cmd Command, secretEnv executor.SecretEnv, 
 		return tools.NewErrorResult(execErr, time.Since(start).Milliseconds())
 	}
 
-	status := "completed"
-	if scriptResult.ExitCode != 0 {
-		status = "failed"
-	}
-	if scriptResult.Error != "" && strings.Contains(scriptResult.Error, "timed out") {
-		status = "timeout"
-	}
+	status := scriptResultStatus(scriptResult)
 
 	// #2698: pull markers out of RAW stdout, BEFORE SanitizeOutput. The
 	// sanitizer rewrites `token=`/`secret=`-shaped substrings, which corrupts a

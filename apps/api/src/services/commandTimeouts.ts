@@ -251,6 +251,11 @@ const LONG_TIMEOUT_TYPES = new Set<string>([
   // agent has already claimed — two hours, above the agent's own 15 min
   // download + 30 min install ceilings.
   CommandTypes.SOFTWARE_INSTALL,
+  // fork: software_update used to fall through to the 30-minute default with
+  // an "Unknown command type" warning, while the agent gives each winget
+  // attempt 30 minutes and tries up to five selectors (it stops early on a
+  // hang or timeout, but an ordinary failure still moves to the next one).
+  CommandTypes.SOFTWARE_UPDATE,
   CommandTypes.INSTALL_PATCHES,
   // BACKUP_VERIFY / BACKUP_TEST_RESTORE are not here: their budget scales with
   // the snapshot (BACKUP_VERIFY_COMMAND_TYPES below).

@@ -137,6 +137,9 @@ describe('POST /devices/:id/software/update-batch', () => {
     expect(update.source.content).toContain("Dir = 'C:\\Program Files\\Zoom'");
     expect(update.source.content).not.toContain('Stop-Process');
     expect(update).toMatchObject({ runAs: 'system', createdBy: 'user-123', offlinePolicy: { kind: 'reject' } });
+    // fork: only the update run is watched for an installer stuck on a hidden dialog
+    expect(update.hangWatch).toBe(true);
+    expect(detect).not.toHaveProperty('hangWatch');
 
     // one notification naming every blocking program once
     const notices = h.queue.mock.calls.filter((c) => c[1] === 'notify_user');

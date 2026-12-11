@@ -86,7 +86,14 @@ type registryUninstallPlan struct {
 // uninstallerProcess is the slice of *exec.Cmd the wait loop needs.
 type uninstallerProcess interface {
 	Wait() error
+	// Kill stops the uninstaller's whole process tree.
 	Kill() error
+	// Hang delivers a *hangwatch.HangError when the tree is stuck on a hidden
+	// window (it has already been stopped). nil when nothing watches it.
+	Hang() <-chan error
+	// Release lets go of the tree without stopping anything, so a relaunched
+	// copy that is still finishing survives.
+	Release()
 }
 
 // Seams; the OS implementations live in software_uninstall_registry_{windows,other}.go.
@@ -316,57 +323,6 @@ func matchWindowsUninstallEntries(entries []windowsUninstallEntry, name, version
 	return byName
 }
 
-// uninstallViaRegistryEntries removes every machine-wide Uninstall entry named
-// `name` using what the entry itself registers. Every matched entry is planned
-// before any is run, so an unplannable duplicate cannot leave the program
-// half-removed.
-func uninstallViaRegistryEntries(name, version string) error {
-	entries, err := listWindowsUninstallEntries()
-	if err != nil {
-		return fmt.Errorf("could not read the machine-wide Uninstall registry keys: %w", err)
-	}
-	matches := matchWindowsUninstallEntries(entries, name, version)
-	if len(matches) == 0 {
-		unreadable := 0
-		var firstErr error
-		for _, e := range entries {
-			if e.ReadErr != nil {
-				if firstErr == nil {
-					firstErr = e.ReadErr
-				}
-				unreadable++
-			}
-		}
-		if unreadable > 0 {
-			return fmt.Errorf("no readable machine-wide Uninstall registry entry is named %q, but %d Uninstall subkey(s) could not be read (first error: %v)", name, unreadable, firstErr)
-		}
-		return fmt.Errorf("no machine-wide Uninstall registry entry is named %q", name)
-	}
-	if len(matches) > maxRegistryUninstallEntries {
-		return fmt.Errorf("%d machine-wide Uninstall registry entries are named %q; refusing to remove more than %d unattended", len(matches), name, maxRegistryUninstallEntries)
-	}
-
-	plans := make([]registryUninstallPlan, 0, len(matches))
-	for _, e := range matches {
-		plan, err := planRegistryUninstall(e)
-		if err != nil {
-			return err
-		}
-		plans = append(plans, plan)
-	}
-
-	for _, plan := range plans {
-		proc, err := startRegistryUninstaller(plan)
-		if err != nil {
-			return fmt.Errorf("could not start the registered uninstaller for %s: %w", plan.Entry.label(), err)
-		}
-		if err := waitForRegistryUninstall(plan, proc); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // exitCodeOf extracts a process exit code from a Wait error. nil → 0; an error
 // that carries no code → -1.
 func exitCodeOf(err error) int {
@@ -391,14 +347,32 @@ func registryUninstallExitSucceeded(code int) bool {
 //
 //   - Key gone at any point → success, even if the process is still running.
 //   - Process exits with a success code → keep polling for the post-exit grace
-//     (Inno Setup relaunches itself and returns at once).
+//     (Inno Setup relaunches itself and returns at once). If the grace runs out
+//     the result is a failure, but the tree is released, not stopped.
 //   - Process exits with a failure code → one last check, then fail.
-//   - Overall timeout → kill the process and fail.
+//   - Overall timeout → kill the process tree and fail.
+//   - The tree is waiting on a hidden window → it was stopped; fail with the
+//     window's text.
 //
 // A presence-check error is never read as "gone".
-func waitForRegistryUninstall(plan registryUninstallPlan, proc uninstallerProcess) error {
+func waitForRegistryUninstall(plan registryUninstallPlan, proc uninstallerProcess) (result error) {
+	// The tree is released on success, and when the uninstaller exited with a
+	// success code but the post-exit grace ran out: that is an Inno/NSIS copy
+	// relaunched from %TEMP% that may still be removing files, and killing it
+	// would leave the program half-removed. Every other failure (hang, failing
+	// exit code, overall deadline) stops the tree, so a stuck copy cannot keep
+	// waiting on a dialog after we gave up.
+	var graceExpired bool
+	defer func() {
+		if result == nil || graceExpired {
+			proc.Release()
+		} else {
+			_ = proc.Kill()
+		}
+	}()
 	done := make(chan error, 1)
 	go func() { done <- proc.Wait() }()
+	hang := proc.Hang()
 
 	deadline := time.NewTimer(registryUninstallTimeout)
 	defer deadline.Stop()
@@ -456,7 +430,13 @@ func waitForRegistryUninstall(plan registryUninstallPlan, proc uninstallerProces
 			if checkGone() {
 				return nil
 			}
+			graceExpired = true
 			return notGone(fmt.Sprintf("exited with code %d and %s passed", exitCode, registryUninstallPostExitGrace))
+		case err := <-hang:
+			if checkGone() {
+				return nil
+			}
+			return fmt.Errorf("%s: %w", describe(), err)
 		case <-deadline.C:
 			if checkGone() {
 				return nil

@@ -10,6 +10,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/breeze-rmm/agent/internal/winproc"
 )
 
 // nativeWindowsJobPrimitives is the real Win32 implementation of
@@ -90,41 +92,10 @@ func (nativeWindowsJobPrimitives) AssignProcess(job jobHandle, process suspended
 	return nil
 }
 
-// Resume releases the suspended process. os/exec closes the primary thread
-// handle it got from CreateProcess, so the thread is re-opened by enumerating
-// the process's threads — a CREATE_SUSPENDED process has exactly one.
+// Resume releases the suspended process (winproc.ResumeProcessThreads, shared
+// with the tools installer process tree).
 func (nativeWindowsJobPrimitives) Resume(process suspendedProcess) error {
-	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, 0)
-	if err != nil {
-		return fmt.Errorf("CreateToolhelp32Snapshot: %w", err)
-	}
-	defer func() { _ = windows.CloseHandle(snapshot) }()
-
-	var entry windows.ThreadEntry32
-	entry.Size = uint32(unsafe.Sizeof(entry))
-	if err := windows.Thread32First(snapshot, &entry); err != nil {
-		return fmt.Errorf("Thread32First: %w", err)
-	}
-	resumed := 0
-	for {
-		if entry.OwnerProcessID == uint32(process.pid) {
-			thread, openErr := windows.OpenThread(windows.THREAD_SUSPEND_RESUME, false, entry.ThreadID)
-			if openErr == nil {
-				count, resumeErr := windows.ResumeThread(thread)
-				_ = windows.CloseHandle(thread)
-				if resumeErr == nil && count != 0xffffffff {
-					resumed++
-				}
-			}
-		}
-		if err := windows.Thread32Next(snapshot, &entry); err != nil {
-			break
-		}
-	}
-	if resumed == 0 {
-		return errors.New("ResumeThread: no thread of the suspended process could be resumed")
-	}
-	return nil
+	return winproc.ResumeProcessThreads(uint32(process.pid))
 }
 
 func (nativeWindowsJobPrimitives) TerminateJob(job jobHandle) error {
