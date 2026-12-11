@@ -5,7 +5,8 @@ import { ticketTypeFromHash, type TicketType } from './ticketType';
 // present for admins (visibility gated by a 200 from the queue endpoint).
 // 'archived' is the soft-deleted queue (GET /tickets?deleted=only) — a ticket
 // query, but rendered as a restore-only list (no focus). tickets:manage-gated.
-export type Tab = 'mine' | 'unassigned' | 'open' | 'breaching' | 'closed' | 'review' | 'archived';
+// fork: 'resolved' is its own tab; 'closed' then lists only closed tickets.
+export type Tab = 'mine' | 'unassigned' | 'open' | 'breaching' | 'resolved' | 'closed' | 'review' | 'archived';
 export type LiveTab = Exclude<Tab, 'review' | 'archived'>;
 export type TicketSort = 'triage' | 'newest' | 'oldest' | 'updated' | 'due';
 
@@ -25,6 +26,7 @@ export const TABS: Array<{ id: LiveTab; labelKey: string }> = [
   { id: 'unassigned', labelKey: 'unassigned' },
   { id: 'open', labelKey: 'open' },
   { id: 'breaching', labelKey: 'breaching' },
+  { id: 'resolved', labelKey: 'resolved' },
   { id: 'closed', labelKey: 'closed' }
 ];
 
@@ -39,7 +41,8 @@ export function tabQuery(tab: LiveTab): string {
     // Server-defined: breached ∪ at-risk (pause-aware — paused clocks are frozen, so
     // paused tickets are intentionally excluded). Rows arrive pre-filtered.
     case 'breaching': return 'statusGroup=open&slaState=breaching';
-    case 'closed': return 'statusGroup=closed&sort=newest';
+    case 'resolved': return 'status=resolved&sort=newest';
+    case 'closed': return 'status=closed&sort=newest';
   }
 }
 

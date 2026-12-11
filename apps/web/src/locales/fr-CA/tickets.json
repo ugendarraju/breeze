@@ -386,6 +386,7 @@
       "unassigned": "Non attribué",
       "open": "Tous les billets ouverts",
       "breaching": "Échéance bientôt dépassée",
+      "resolved": "Résolus",
       "closed": "Fermé"
     },
     "sort": {

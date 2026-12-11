@@ -386,6 +386,7 @@
       "unassigned": "Non attribué",
       "open": "Tout est ouvert",
       "breaching": "Brèche bientôt",
+      "resolved": "Résolus",
       "closed": "Fermé"
     },
     "sort": {

@@ -1194,7 +1194,7 @@ describe('TicketsPage', () => {
     async function resolveSelectedFromOpenView() {
       window.location.hash = '#T-2026-0001';
       let resolved = false;
-      mockListApi((url) => (url.includes('statusGroup=closed') ? [{ ...healthy, status: 'resolved' }] : resolved ? [atRisk, breached] : [healthy, atRisk, breached]));
+      mockListApi((url) => (url.includes('status=resolved') ? [{ ...healthy, status: 'resolved' }] : resolved ? [atRisk, breached] : [healthy, atRisk, breached]));
       render(<TicketsPage />);
       await waitFor(() => {
         expect(screen.getByTestId('ticket-row-tk-healthy')).toHaveAttribute('aria-selected', 'true');
@@ -1219,13 +1219,13 @@ describe('TicketsPage', () => {
       expect(screen.getByTestId('ticket-row-tk-risk')).toHaveAttribute('aria-selected', 'false');
     });
 
-    it('shows an inline "now under Closed" note whose link opens the Closed tab on that ticket', async () => {
+    it('shows an inline "now under Resolved" note whose link opens the Resolved tab on that ticket', async () => {
       await resolveSelectedFromOpenView();
       const note = await screen.findByTestId('tickets-moved-to-closed');
       expect(note).toHaveTextContent(/Resolved/);
-      expect(note).toHaveTextContent(/Closed/);
+      expect(note).toHaveTextContent(/now under Resolved/);
       fireEvent.click(screen.getByTestId('tickets-moved-to-closed-view'));
-      await waitFor(() => expect(ticketFetchUrls().some((u) => u.includes('statusGroup=closed'))).toBe(true));
+      await waitFor(() => expect(ticketFetchUrls().some((u) => u.includes('status=resolved'))).toBe(true));
       await waitFor(() => {
         expect(screen.getByTestId('ticket-row-tk-healthy')).toHaveAttribute('aria-selected', 'true');
       });
@@ -1653,7 +1653,7 @@ describe('TicketsPage — merged tickets (#8972)', () => {
     render(<TicketsPage />);
     await screen.findByTestId('ticket-row-tk-healthy');
     await selectTicketsTab('closed');
-    await waitFor(() => expect(ticketFetchUrls().at(-1)).toContain('statusGroup=closed'));
+    await waitFor(() => expect(ticketFetchUrls().at(-1)).toContain('status=closed'));
     expect(ticketFetchUrls().at(-1)).toContain('showMerged=true');
   });
 

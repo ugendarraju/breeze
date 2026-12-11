@@ -69,6 +69,8 @@ function translatedStatusLabel(config: TicketConfig | null, status: TicketStatus
 }
 
 const isClosedStatus = (status: TicketStatus): boolean => status === 'resolved' || status === 'closed';
+// fork: a resolved ticket lives under Resolved, a closed one under Closed.
+const finishedTab = (status: TicketStatus): 'resolved' | 'closed' => (status === 'resolved' ? 'resolved' : 'closed');
 
 /** Marks, in history.state, the entry openFocus pushed when it opened a ticket
  *  from the board: the entry before it is that board. Kept in the entry
@@ -452,7 +454,7 @@ export default function TicketsPage({ routeTicketId }: Props = {}) {
   useEffect(() => {
     if (prevTab.current === tab) return;
     prevTab.current = tab;
-    setHeldTicket((prev) => (prev && tab === 'closed' && isClosedStatus(prev.status) ? prev : null));
+    setHeldTicket((prev) => (prev && isClosedStatus(prev.status) && tab === finishedTab(prev.status) ? prev : null));
   }, [tab]);
   // The focused ticket is sticky: once its key has resolved to a listed row,
   // that row is held for as long as the key stays, so a refetch that drops it
@@ -801,7 +803,7 @@ export default function TicketsPage({ routeTicketId }: Props = {}) {
   const tabLabel = (id: LiveTab) => t(/* i18n-dynamic */ `ticketsPage.tabs.${id}`);
   const prevTarget = inFocus ? stepTarget(-1) : null;
   const nextTarget = inFocus ? stepTarget(1) : null;
-  const movedNotice = inFocus && focused && heldDroppedFromView && tab !== 'closed' && isClosedStatus(focused.status);
+  const movedNotice = inFocus && focused && heldDroppedFromView && isClosedStatus(focused.status) && tab !== finishedTab(focused.status);
   // Held but no longer in this view for another reason (assigned out of
   // Unassigned, replied out of Breaching): say so instead of leaving "N of M"
   // to vanish silently. Only once the list is the current view's.
@@ -1018,16 +1020,16 @@ export default function TicketsPage({ routeTicketId }: Props = {}) {
                   <span>
                     {t('ticketsPage.movedToClosed.message', {
                       status: focused.statusName || translatedStatusLabel(config, focused.status, t),
-                      tab: t('ticketsPage.tabs.closed'),
+                      tab: tabLabel(finishedTab(focused.status)),
                     })}
                   </span>
                   <button
                     type="button"
-                    onClick={() => setTab('closed')}
+                    onClick={() => setTab(finishedTab(focused.status))}
                     className="font-medium text-primary-ink hover:underline"
                     data-testid="tickets-moved-to-closed-view"
                   >
-                    {t('ticketsPage.movedToClosed.view', { tab: t('ticketsPage.tabs.closed') })}
+                    {t('ticketsPage.movedToClosed.view', { tab: tabLabel(finishedTab(focused.status)) })}
                   </button>
                 </p>
               )}

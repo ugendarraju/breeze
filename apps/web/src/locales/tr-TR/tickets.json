@@ -386,6 +386,7 @@
       "unassigned": "Atanmamış",
       "open": "Hepsi açık",
       "breaching": "Yakında ihlal edilecek",
+      "resolved": "Çözüldü",
       "closed": "Kapalı"
     },
     "sort": {
