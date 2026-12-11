@@ -56,6 +56,7 @@ export const BLOCKED_TOOLS: ReadonlySet<string> = new Set<string>();
  * this so every existing importer keeps working unchanged.
  */
 export const AGENT_HUMAN_ONLY_TOOLS = new Set<string>([
+  'create_support_ticket', // fork: the end user's own ticket from the HelpPoint Assist chat, never an agent's
   'manage_ai_agents',
   // Tool Catalog W03 (#5218, Decision 6): an operator agent authoring flows
   // needs the managed_by_agent_id story first, not a side door.
