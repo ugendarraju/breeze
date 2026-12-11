@@ -127,8 +127,6 @@ The person at a managed computer opens a per-device link (`/help#<token>`, usual
 | `apps/api/src/services/deviceHelp/assistSettingsAccess.ts` (+ `.test.ts`) | added | "Breeze Assist Settings Access (Windows)" system script + per-partner automation (every 2 h, Windows): gives each signed-in user read access to its own `C:\ProgramData\Breeze\sessions\<id>` (the agent leaves it SYSTEM/Admins-only, so the tray used defaults) |
 | `apps/api/src/services/batteryHealthScript.ts` | modified (fork file) | `FORK_SYSTEM_LIBRARY_SCRIPTS` also includes `ASSIST_SETTINGS_ACCESS_SCRIPT` |
 | `apps/api/src/index.ts` | modified | `startAssistSettingsAccessProvisioning()` after the battery provisioning call |
-| `apps/helper/src-tauri/src/lib.rs` | modified | Tray: "Open Support Ticket" (was "Open Breeze Portal") listed first; "Open Breeze Assist" only on Linux or when the menu would be empty; test updated |
-| `apps/helper/src/components/shell/AppShell.tsx` | modified | Device Info shows `osVersion` alone (was "windows Microsoft Windows 11 ...") |
 | `.github/workflows/fork-build-helper.yml` | added | Manual build of the unsigned Windows Breeze Assist MSI at a chosen version (artifact only) |
 | `apps/api/src/__tests__/integration/agentPolicyResolversPartnerWide.integration.test.ts` | modified | No-policy helper path now expects `enabled: true` (fork default) |
 | `apps/api/src/routes/deviceHelpPublic.ts` (+ `.test.ts`) | added | Public check/submit |
