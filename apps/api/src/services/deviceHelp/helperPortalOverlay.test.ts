@@ -34,7 +34,35 @@ describe('withDeviceHelpPortal (fork)', () => {
 
   it('keeps the policy portal URL when the help link is turned off', async () => {
     stateMock.mockResolvedValue({ version: 2, enabled: false });
-    expect(await withDeviceHelpPortal(DEVICE, BASE)).toBe(BASE);
+    const out = await withDeviceHelpPortal(DEVICE, BASE);
+    expect(out.portalUrl).toBe('https://portal.example');
   });
 
+  it('brands the tray HelpPoint by default', async () => {
+    stateMock.mockResolvedValue({ version: 1, enabled: true });
+    const out = await withDeviceHelpPortal(DEVICE, BASE);
+    expect(out.branding).toMatchObject({
+      state: 'set',
+      values: { displayName: 'HelpPoint Assist', portalLabel: 'Open Support Ticket' },
+    });
+  });
+
+  it("keeps a partner's own branding over the defaults", async () => {
+    stateMock.mockResolvedValue({ version: 1, enabled: true });
+    const out = await withDeviceHelpPortal(DEVICE, {
+      ...BASE,
+      branding: { state: 'set', scopeId: 'partner-scope', values: { displayName: 'Acme Help' } },
+    });
+    expect(out.branding).toEqual({
+      state: 'set',
+      scopeId: 'partner-scope',
+      values: { displayName: 'Acme Help', portalLabel: 'Open Support Ticket' },
+    });
+  });
+
+  it('replaces a cleared decision with the defaults', async () => {
+    stateMock.mockResolvedValue({ version: 1, enabled: false });
+    const out = await withDeviceHelpPortal(DEVICE, { ...BASE, branding: { state: 'cleared' } });
+    expect(out.branding).toMatchObject({ state: 'set', values: { portalLabel: 'Open Support Ticket' } });
+  });
 });

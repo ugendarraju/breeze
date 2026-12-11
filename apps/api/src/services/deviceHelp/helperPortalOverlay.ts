@@ -3,16 +3,39 @@
 // the agent's own https origin, so this is a server-only change: the policy's
 // settings are cached as resolved, and the per-device link is laid over them on
 // the way out (never cached, so a rotated or disabled link applies next beat).
+//
+// fork: every device also gets the HelpPoint tray branding by default, so no
+// partner has to create a policy for it. A partner's or organization's own
+// branding (configuration policy) still wins, field by field.
 import type { HelperSettings } from '../helperSettings';
+import { brandingScopeId, type BrandingValues } from '../helperBranding';
 import { getHelpLinkState, helpLinkUrl, mintHelpToken } from './helpLinkToken';
 
+/** Tray reads "Open HelpPoint Assist" and "Open Support Ticket"; the window is titled "HelpPoint Assist". */
+export const FORK_HELPER_BRANDING_DEFAULTS: BrandingValues = {
+  displayName: 'HelpPoint Assist',
+  portalLabel: 'Open Support Ticket',
+};
+
+export function withForkBrandingDefaults(settings: HelperSettings): HelperSettings {
+  const current = settings.branding;
+  if (current?.state === 'set') {
+    return { ...settings, branding: { ...current, values: { ...FORK_HELPER_BRANDING_DEFAULTS, ...current.values } } };
+  }
+  return {
+    ...settings,
+    branding: { state: 'set', scopeId: brandingScopeId('fork-default', 'helppoint'), values: FORK_HELPER_BRANDING_DEFAULTS },
+  };
+}
+
 export async function withDeviceHelpPortal(deviceId: string, settings: HelperSettings): Promise<HelperSettings> {
+  const branded = withForkBrandingDefaults(settings);
   try {
     const state = await getHelpLinkState(deviceId);
-    if (!state.enabled) return settings;
-    return { ...settings, portalUrl: helpLinkUrl(mintHelpToken(deviceId, state.version)) };
+    if (!state.enabled) return branded;
+    return { ...branded, portalUrl: helpLinkUrl(mintHelpToken(deviceId, state.version)) };
   } catch {
     // Redis down or a non-uuid id: the tray keeps the policy's portal URL.
-    return settings;
+    return branded;
   }
 }
