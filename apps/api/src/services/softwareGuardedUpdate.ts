@@ -331,7 +331,9 @@ ${mode === 'force' ? FORCE_BLOCK : WAIT_BLOCK}
   }
 
   Write-Output "Updating $($pkg.Name) ($($pkg.Id))..."
-  & $wingetPath upgrade --exact --id $pkg.Id --source winget --include-unknown --silent --accept-source-agreements --accept-package-agreements --disable-interactivity
+  # fork: keep winget's log so a failed or hung installer can be diagnosed later.
+  $wingetLog = Join-Path $env:SystemRoot ('Temp\\breeze-winget-' + $pkg.Id + '.log')
+  & $wingetPath upgrade --exact --id $pkg.Id --source winget --include-unknown --silent --accept-source-agreements --accept-package-agreements --disable-interactivity --log $wingetLog
   $code = $LASTEXITCODE
   if ($code -eq 0) {
     Write-Marker ([ordered]@{ phase = 'update'; packageId = $pkg.Id; name = $pkg.Name; outcome = 'updated'; exitCode = 0; programs = @() })
@@ -342,6 +344,10 @@ ${mode === 'force' ? FORCE_BLOCK : WAIT_BLOCK}
     $after = @()
     if ($pkg.Dir) { $after = Get-Labels (Get-Blockers $pkg.Dir) }
     Write-Marker ([ordered]@{ phase = 'update'; packageId = $pkg.Id; name = $pkg.Name; outcome = 'failed'; exitCode = $code; programs = $after })
+    if (Test-Path -LiteralPath $wingetLog) {
+      Write-Output "Last lines of the winget log ($wingetLog):"
+      Get-Content -LiteralPath $wingetLog -Tail 30 -ErrorAction SilentlyContinue
+    }
     $failed = $true
   }
 }

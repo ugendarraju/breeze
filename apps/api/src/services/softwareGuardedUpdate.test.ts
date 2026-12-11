@@ -100,6 +100,14 @@ describe('buildGuardedUpdateScript', () => {
     expect(script).not.toMatch(/--name|msstore/);
   });
 
+  // fork: a failed or hung installer leaves a winget log to diagnose it from.
+  it('keeps a winget log per package and prints its tail on failure', () => {
+    const script = buildGuardedUpdateScript([OBS], 'wait');
+    expect(script).toContain("$wingetLog = Join-Path $env:SystemRoot ('Temp\\breeze-winget-' + $pkg.Id + '.log')");
+    expect(script).toContain('--disable-interactivity --log $wingetLog');
+    expect(script).toContain('Get-Content -LiteralPath $wingetLog -Tail 30');
+  });
+
   it('never stops itself, its parents, or core Windows processes', () => {
     const script = buildGuardedUpdateScript([OBS], 'force');
     expect(script).toContain('$skip.Contains($proc.Id)');

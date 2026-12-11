@@ -20,6 +20,7 @@ import { useTranslation } from 'react-i18next';
 import { fetchWithAuth } from '../../stores/auth';
 import { runAction, ActionError } from '../../lib/runAction';
 import { showToast } from '../shared/Toast';
+import { sendDeviceCommand } from '../../services/deviceActions';
 import { outcomeFromCommand, uninstallKey, unreadableOutcome, UNINSTALL_POLL_MAX_MS, type UninstallOutcome } from './softwareUninstallOutcome';
 
 // Uninstalls can run for many minutes (server timeout is 30), so poll gently.
@@ -104,6 +105,8 @@ const IN_PROGRESS: ReadonlySet<UpdateState> = new Set(['queued', 'running']);
 const STATUS_POLL_MS = 5_000;
 // The agent re-sends its software list after a refresh_inventory; give it time.
 const INVENTORY_REFETCH_MS = 90_000;
+// After a manual rescan: when to re-read the list.
+const RESCAN_REFETCH_MS = [8_000, 25_000];
 
 // We block update/uninstall for Apple-published macOS apps because their
 // package-manager identity (Apple-signed App Store / OS components) is not
@@ -281,6 +284,19 @@ export default function DeviceSoftwareInventory({ deviceId, timezone, osType }: 
   useEffect(() => {
     fetchSoftware();
   }, [fetchSoftware]);
+
+  // fork: Refresh asks the agent for a fresh software list (otherwise it only
+  // reports every 15 minutes), then re-reads it once the agent has answered,
+  // usually within a few seconds.
+  const handleRefresh = useCallback(async () => {
+    void fetchSoftware();
+    try {
+      await sendDeviceCommand(deviceId, 'refresh_inventory');
+      for (const ms of RESCAN_REFETCH_MS) setTimeout(() => void fetchSoftware(true), ms);
+    } catch (err) {
+      showToast({ type: 'error', message: err instanceof Error ? err.message : String(err) });
+    }
+  }, [deviceId, fetchSoftware]);
 
   const isWindowsDevice = osType?.toLowerCase() === 'windows';
 
@@ -714,7 +730,7 @@ export default function DeviceSoftwareInventory({ deviceId, timezone, osType }: 
         </div>
         <button
           type="button"
-          onClick={() => void fetchSoftware()}
+          onClick={() => void handleRefresh()}
           className="flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-sm text-muted-foreground hover:bg-muted hover:text-foreground"
         >
           <RefreshCw className="h-3.5 w-3.5" />

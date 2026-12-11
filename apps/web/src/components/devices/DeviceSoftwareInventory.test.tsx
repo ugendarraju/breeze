@@ -386,3 +386,42 @@ describe('DeviceSoftwareInventory uninstall outcome', () => {
     expect(n).toBe(seen);
   });
 });
+
+// fork: Refresh asks the agent to rescan, then re-reads the list.
+describe('DeviceSoftwareInventory Refresh', () => {
+  beforeEach(() => {
+    fetchWithAuthMock.mockReset();
+    showToastMock.mockReset();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('queues refresh_inventory and re-reads the list after the agent answers', async () => {
+    mockApi({ ok: true, body: { command: { id: 'cmd-1' } } });
+    render(<DeviceSoftwareInventory deviceId={deviceId} osType="windows" />);
+    await screen.findByText('Google Chrome');
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const listReads = () => fetchWithAuthMock.mock.calls.filter(([u]) => String(u).includes('/software?limit=')).length;
+    const before = listReads();
+
+    fireEvent.click(screen.getByRole('button', { name: /refresh/i }));
+
+    await waitFor(() => expect(postCalls()).toHaveLength(1));
+    const [url, init] = postCalls()[0];
+    expect(String(url)).toBe(`/devices/${deviceId}/commands`);
+    expect(JSON.parse(String((init as RequestInit).body))).toEqual({ type: 'refresh_inventory' });
+    await waitFor(() => expect(listReads()).toBe(before + 1));
+    await act(async () => { await vi.advanceTimersByTimeAsync(25_000); });
+    expect(listReads()).toBe(before + 3);
+    expect(showToastMock).not.toHaveBeenCalled();
+  });
+
+  it('toasts when the rescan cannot be queued', async () => {
+    mockApi({ ok: false, status: 403, body: { error: 'Forbidden' } });
+    render(<DeviceSoftwareInventory deviceId={deviceId} osType="windows" />);
+    await screen.findByText('Google Chrome');
+    fireEvent.click(screen.getByRole('button', { name: /refresh/i }));
+    await waitFor(() => expect(showToastMock).toHaveBeenCalledWith(expect.objectContaining({ type: 'error' })));
+  });
+});
