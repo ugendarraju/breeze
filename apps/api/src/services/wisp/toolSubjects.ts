@@ -35,6 +35,7 @@ export const WISP_TOOL_SUBJECTS: Readonly<Record<string, readonly ToolSubject[]>
 
 /** Explicit classification: a new tiered tool must make a deliberate focal/non-focal choice. */
 export const WISP_NON_FOCAL_TOOLS: ReadonlySet<string> = new Set([
+  'create_support_ticket', // fork: HelpPoint Assist only; Wisp never reaches it
   'acknowledge_network_device',
   'analyze_boot_performance',
   'analyze_disk_usage',

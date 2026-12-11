@@ -19,6 +19,7 @@
  * the curated lists' (toolProfiles.ts), reviewed together.
  */
 export const COMPACT_TOOL_DESCRIPTIONS: Readonly<Record<string, string>> = Object.freeze({
+  create_support_ticket: 'Raise a support ticket for this computer, only after the person gives a name and phone or email and agrees. Never invent contact details.', // fork
   analyze_disk_usage: 'Explain what is using disk space on a device from its latest scan; refresh=true runs a new scan (needs execute permission).',
   analyze_metrics: 'Time-series CPU, RAM, disk and network metrics for one device, with time range and aggregation. The summary covers the whole window.',
   analyze_screen: 'Screenshot a device and describe what is on screen, to troubleshoot what the user sees. Refused where remote access needs user consent.',
