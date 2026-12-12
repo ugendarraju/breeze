@@ -140,7 +140,8 @@ export function annotateSoftwareRow(
   row: { name: string | null; version: string | null },
   index: Map<string, AvailableUpdate>
 ): SoftwareUpdateAnnotation {
-  const match = index.get(normalizeSoftwareName(row.name));
+  const match =
+    index.get(normalizeSoftwareName(row.name)) ?? index.get(nameWithoutOwnVersion(row));
   if (!match) return NO_UPDATE;
 
   // If we know both versions and they're equal, there's nothing to do.
@@ -161,6 +162,20 @@ export function annotateSoftwareRow(
     updatePackageId: toWingetPackageId(match.packageId) ?? match.packageId,
     updateSource: match.source,
   };
+}
+
+/**
+ * fork: the row's normalized name with its own installed version removed, for
+ * installers that write the version into the display name ("7-Zip 23.01 (x64)",
+ * version "23.01") while the provider reports the bare product name ("7-Zip").
+ * Only the row's exact version string is removed, so this stays an exact match
+ * rather than a fuzzy one. Returns '' (never in the index) when it doesn't apply.
+ */
+function nameWithoutOwnVersion(row: { name: string | null; version: string | null }): string {
+  const name = row.name ?? '';
+  const version = row.version?.trim();
+  if (!version || !name.includes(version)) return '';
+  return normalizeSoftwareName(name.replace(version, ' '));
 }
 
 /**

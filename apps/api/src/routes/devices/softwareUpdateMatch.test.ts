@@ -118,4 +118,24 @@ describe('annotateSoftwareRow', () => {
     expect(result.updateAvailable).toBe(true);
     expect(result.availableVersion).toBe('25.002');
   });
+
+  // fork: some installers write their version into the display name
+  // ("7-Zip 23.01 (x64)") while winget reports the bare product name ("7-Zip").
+  it('matches a display name that embeds its own installed version', () => {
+    const idx = buildUpdateIndex([
+      { title: '7-Zip', packageId: 'winget:7zip.7zip', version: '26.06', source: 'third_party' },
+    ]);
+    const result = annotateSoftwareRow({ name: '7-Zip 23.01 (x64)', version: '23.01' }, idx);
+    expect(result.updateAvailable).toBe(true);
+    expect(result.availableVersion).toBe('26.06');
+    expect(result.updatePackageId).toBe('7zip.7zip');
+  });
+
+  it('does not strip a number that is not the installed version', () => {
+    const idx = buildUpdateIndex([
+      { title: 'Office', packageId: 'winget:Microsoft.Office', version: '2', source: 'third_party' },
+    ]);
+    const result = annotateSoftwareRow({ name: 'Office 2019', version: '16.0.1' }, idx);
+    expect(result.updateAvailable).toBe(false);
+  });
 });
