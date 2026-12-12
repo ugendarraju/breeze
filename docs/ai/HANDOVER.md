@@ -26,6 +26,11 @@ _Last updated: 2026-12-12._
    machine scope) reported pendingCount 0, while `winget upgrade` as admin in the VM lists 7zip 23.01 -> 26.06 and
    9 upgrades. Agent log: "winget provider registered (SYSTEM, machine scope...)", user scope skipped (no user
    helper session). Debug next: run winget as SYSTEM in the VM (psexec -s / scheduled task) to see what it returns.
+   Windows Update from Breeze: PC-01's Patches tab lists 5 pending Windows updates (KB2267602 Defender
+   definitions, KB5007651, KB5129195, KB5137299, KB890830), all "Pending Approval" because no update ring is linked.
+   Pushing one needs an approval (Patches -> Review -> Approve), and the confirm step approves it for ALL orgs under
+   the partner. Not done on 2026-12-12: waiting for the owner's OK. Next: approve KB2267602, then PC-01 -> Patches ->
+   "Install pending OS patches", and check it shows as installed.
 1. Breeze Assist (Tauri helper) installers are not staged: new machines can't install Breeze Assist in local mode.
    Needs fork-built helper installers stamped with the fork version: Tauri app in `apps/helper` (Rust + MSVC
    build tools + WiX via the Tauri bundler; not installed on the technician PC yet). release.yml job "Build Helper"
