@@ -26,6 +26,9 @@ _Last updated: 2026-12-12._
    dropped every row when winget ran as SYSTEM (spinner + carriage returns shifted the columns), fixed in agent
    0.132.103; (b) name matching ("7-Zip 23.01 (x64)" vs "7-Zip"), fixed in the API (14f54162a1). After both, the scan
    on PC-01 reports 7 pending and Linphone 6.2.4 -> 6.2.5 updated from the Software tab (outcome "updated").
+   Then 7-Zip 23.01 -> 26.06 updated from the Software tab, and uninstalling 7-Zip from the Software tab removed it
+   (software_uninstall success, gone from disk and inventory). Small open issue: the device Software tab can show a
+   cached list after an update/uninstall until a hard reload (Ctrl+Shift+R); not investigated.
    Windows Update from Breeze: WORKS. KB2267602 (Defender definitions) approved partner-wide on the dev server with the
    owner's OK, pushed to PC-01 from its Patches tab: installed, no failures, no reboot. Note the approval dialog's
    confirm step applies to ALL orgs under the partner.
