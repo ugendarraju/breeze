@@ -22,15 +22,14 @@ _Last updated: 2026-12-12._
    needs upstream's signed release-artifact-manifest pair at the binaries root, but staging it there makes binarySync
    refuse our fork exes (their checksums are not in upstream's manifest). Fix needs a small fork change (look for
    the MSI's manifest pair in its own folder) or our own MSI + manifest; decide next session.
-   FAILED: Software tab "Update" for 7-Zip 23.01 stays disabled: Breeze's 3rd-party patch scan (winget as SYSTEM,
-   machine scope) reported pendingCount 0, while `winget upgrade` as admin in the VM lists 7zip 23.01 -> 26.06 and
-   9 upgrades. Agent log: "winget provider registered (SYSTEM, machine scope...)", user scope skipped (no user
-   helper session). Debug next: run winget as SYSTEM in the VM (psexec -s / scheduled task) to see what it returns.
-   Windows Update from Breeze: PC-01's Patches tab lists 5 pending Windows updates (KB2267602 Defender
-   definitions, KB5007651, KB5129195, KB5137299, KB890830), all "Pending Approval" because no update ring is linked.
-   Pushing one needs an approval (Patches -> Review -> Approve), and the confirm step approves it for ALL orgs under
-   the partner. Not done on 2026-12-12: waiting for the owner's OK. Next: approve KB2267602, then PC-01 -> Patches ->
-   "Install pending OS patches", and check it shows as installed.
+   FIXED 2026-12-13: Software tab "Update" for 7-Zip was disabled for two reasons: (a) the agent's winget parser
+   dropped every row when winget ran as SYSTEM (spinner + carriage returns shifted the columns), fixed in agent
+   0.132.103; (b) name matching ("7-Zip 23.01 (x64)" vs "7-Zip"), fixed in the API (14f54162a1). After both, the scan
+   on PC-01 reports 7 pending and Linphone 6.2.4 -> 6.2.5 updated from the Software tab (outcome "updated").
+   Windows Update from Breeze: WORKS. KB2267602 (Defender definitions) approved partner-wide on the dev server with the
+   owner's OK, pushed to PC-01 from its Patches tab: installed, no failures, no reboot. Note the approval dialog's
+   confirm step applies to ALL orgs under the partner.
+   Research on how other RMMs do 3rd-party updates: docs/research/third-party-patching-manageengine-meshcentral.md.
 1. Breeze Assist (Tauri helper) installers are not staged: new machines can't install Breeze Assist in local mode.
    Needs fork-built helper installers stamped with the fork version: Tauri app in `apps/helper` (Rust + MSVC
    build tools + WiX via the Tauri bundler; not installed on the technician PC yet). release.yml job "Build Helper"
