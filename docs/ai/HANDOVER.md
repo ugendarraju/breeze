@@ -10,12 +10,22 @@ _Last updated: 2026-12-12._
   `BREEZE_VERSION` = fork agent version (0.132.102). Deploy key `deploy-2026-12-12-1ebfd52d`, backed up in
   `internal/manifest-signing-key-backup/` with `APP_ENCRYPTION_KEY`.
 - The test laptop updated itself 0.132.2 -> 0.132.101 -> 0.132.102 through Breeze auto-update (no manual swap).
-- Win11 test VM `nd-test-bios`: network switched host-only -> NAT on 2026-12-12 so it can reach the server.
+- Win11 test VM `nd-test-bios`: network switched host-only -> NAT on 2026-12-12 so it can reach the server; enrolled
+  as device PC-01 (Cubestack site) with 7-Zip 23.01 installed for update tests; dev root cert trusted in it.
 
 ## Open items (most urgent first)
-0. Test a fresh install on the Win11 VM: Add device -> Windows command -> run in the VM. Blocked 2026-12-12:
-   the Devices page stayed on a blank spinner in Chrome (investigate that too). The VM must trust the dev
-   Caddy root certificate (`internal/breeze-dev-caddy-root.crt`) first; production with a real certificate won't need it.
+0. Win11 VM install test (2026-12-12): PASSED with the PowerShell command (Add device -> CLI Commands -> Windows).
+   The VM (PC-01) enrolled on fork agent 0.132.102, pinned the deploy key at enrollment, and the agent installed the
+   watchdog from our server by itself (the installer's own watchdog step 404s: it looks for a GitHub release manifest).
+   The VM needed the dev Caddy root certificate imported first (production with a real certificate won't).
+   FAILED: the MSI download link ("Generate Link" / Download Installer) answers 503 "MSI not available": local mode
+   needs upstream's signed release-artifact-manifest pair at the binaries root, but staging it there makes binarySync
+   refuse our fork exes (their checksums are not in upstream's manifest). Fix needs a small fork change (look for
+   the MSI's manifest pair in its own folder) or our own MSI + manifest; decide next session.
+   FAILED: Software tab "Update" for 7-Zip 23.01 stays disabled: Breeze's 3rd-party patch scan (winget as SYSTEM,
+   machine scope) reported pendingCount 0, while `winget upgrade` as admin in the VM lists 7zip 23.01 -> 26.06 and
+   9 upgrades. Agent log: "winget provider registered (SYSTEM, machine scope...)", user scope skipped (no user
+   helper session). Debug next: run winget as SYSTEM in the VM (psexec -s / scheduled task) to see what it returns.
 1. Breeze Assist (Tauri helper) installers are not staged: new machines can't install Breeze Assist in local mode.
    Needs fork-built helper installers stamped with the fork version: Tauri app in `apps/helper` (Rust + MSVC
    build tools + WiX via the Tauri bundler; not installed on the technician PC yet). release.yml job "Build Helper"
