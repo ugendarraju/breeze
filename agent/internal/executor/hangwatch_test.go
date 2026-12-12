@@ -44,3 +44,12 @@ func TestApplyScriptHangIsAFailureNotATimeout(t *testing.T) {
 		t.Fatal("a hang must be flagged so the heartbeat reports it as failed")
 	}
 }
+
+func TestJobDrainGraceOutlastsTheHangWatch(t *testing.T) {
+	// A leftover sitting on a hidden dialog is only stopped if the hang watch
+	// can reach a verdict before the drain's grace releases it.
+	l := hangwatch.DefaultLimits
+	if min := l.IdleAfter + 3*l.Sample; jobDrainGrace < min {
+		t.Fatalf("jobDrainGrace = %s, want at least %s", jobDrainGrace, min)
+	}
+}

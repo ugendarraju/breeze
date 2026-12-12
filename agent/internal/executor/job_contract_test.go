@@ -1,8 +1,10 @@
 package executor
 
 import (
+	"context"
 	"errors"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 )
@@ -337,4 +339,171 @@ func TestReleaseContainmentIsANoOpWithoutAJob(t *testing.T) {
 	// The Unix path never attaches primitives; releaseContainment runs there
 	// on every execution.
 	releaseContainment(newRunningExecution(time.Now(), ScriptTypeBash))
+}
+
+func stubJobLeftovers(t *testing.T, left []string) {
+	t.Helper()
+	orig := jobLeftovers
+	t.Cleanup(func() { jobLeftovers = orig })
+	jobLeftovers = func(jobHandle) []string { return left }
+}
+
+// stubJobDrain shrinks the drain timings and lets the test say what the job
+// holds on each read.
+func stubJobDrain(t *testing.T, grace time.Duration, read func() []string) {
+	t.Helper()
+	origGrace, origPoll, origLeft := jobDrainGrace, jobDrainPoll, jobLeftovers
+	t.Cleanup(func() { jobDrainGrace, jobDrainPoll, jobLeftovers = origGrace, origPoll, origLeft })
+	jobDrainGrace, jobDrainPoll = grace, 5*time.Millisecond
+	jobLeftovers = func(jobHandle) []string { return read() }
+}
+
+func TestAwaitJobDrainLetsLeftoversThatExitFinish(t *testing.T) {
+	// An NSIS copy relaunched from %TEMP%, or a bootstrapper's real setup,
+	// finishing after the script: neither terminated nor reported.
+	var mu sync.Mutex
+	reads := 0
+	stubJobDrain(t, time.Minute, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		reads++
+		if reads < 3 {
+			return []string{"Un.exe (24464)"}
+		}
+		return nil
+	})
+	var order []string
+	fake := &fakeJobPrimitives{order: &order}
+	running := newFakeLaunch(t, fake)
+	order = order[:0]
+	script := ScriptExecution{HangWatch: true}
+
+	drain := awaitJobDrain(context.Background(), script, running)
+	if drain != jobDrainEmptied {
+		t.Fatalf("drain = %v, want emptied", drain)
+	}
+	if left := finishContainment(script, running, drain); left != nil {
+		t.Fatalf("leftovers = %v after the job emptied", left)
+	}
+	want := []string{"SetInformationJobObject(clear)", "CloseHandle(job)"}
+	if !reflect.DeepEqual(order, want) || fake.terminated {
+		t.Fatalf("order = %v (terminated %v), want %v", order, fake.terminated, want)
+	}
+}
+
+func TestAwaitJobDrainStopsLeftoversWhenTheRunEnds(t *testing.T) {
+	// The hang watch's verdict (or a cancel, or the timeout) cancels the run's
+	// context during the drain: what is left is terminated, never released,
+	// and named in the result.
+	stubJobDrain(t, time.Minute, func() []string { return []string{"Un.exe (24464)"} })
+	var order []string
+	fake := &fakeJobPrimitives{order: &order}
+	running := newFakeLaunch(t, fake)
+	order = order[:0]
+	script := ScriptExecution{HangWatch: true}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(20*time.Millisecond, cancel)
+	drain := awaitJobDrain(ctx, script, running)
+	if drain != jobDrainStopped {
+		t.Fatalf("drain = %v, want stopped", drain)
+	}
+	left := finishContainment(script, running, drain)
+	want := []string{"TerminateJobObject", "CloseHandle(job)"}
+	if !reflect.DeepEqual(order, want) {
+		t.Fatalf("order = %v, want %v", order, want)
+	}
+	if fake.limitFlags != jobObjectLimitKillOnJobClose {
+		t.Fatalf("limitFlags = %#x at close, want KILL_ON_JOB_CLOSE intact", fake.limitFlags)
+	}
+	if !reflect.DeepEqual(left, []string{"Un.exe (24464)"}) {
+		t.Fatalf("leftovers = %v", left)
+	}
+	if got, want := leftoversNotice(drain, left), "[breeze: stopped 1 program(s) the update left running: Un.exe (24464)]"; got != want {
+		t.Fatalf("notice = %q, want %q", got, want)
+	}
+}
+
+func TestAwaitJobDrainReleasesWhatOutlivesTheGrace(t *testing.T) {
+	// Still running when the grace ends, with no hang verdict: it may be
+	// legitimate work, so it is released (as before hang watch) and named.
+	stubJobDrain(t, 30*time.Millisecond, func() []string { return []string{"setup.exe (7)"} })
+	var order []string
+	fake := &fakeJobPrimitives{order: &order}
+	running := newFakeLaunch(t, fake)
+	order = order[:0]
+	script := ScriptExecution{HangWatch: true}
+
+	drain := awaitJobDrain(context.Background(), script, running)
+	if drain != jobDrainExpired {
+		t.Fatalf("drain = %v, want expired", drain)
+	}
+	left := finishContainment(script, running, drain)
+	want := []string{"SetInformationJobObject(clear)", "CloseHandle(job)"}
+	if !reflect.DeepEqual(order, want) || fake.terminated {
+		t.Fatalf("order = %v (terminated %v), want %v", order, fake.terminated, want)
+	}
+	if got, want := leftoversNotice(drain, left), "[breeze: 1 program(s) the update started were still running when it finished and were left running: setup.exe (7)]"; got != want {
+		t.Fatalf("notice = %q, want %q", got, want)
+	}
+}
+
+func TestFinishContainmentTerminatesARunStoppedBeforeExitSilently(t *testing.T) {
+	// Timeout, cancel or a hang verdict while the script ran: cmd.Cancel has
+	// already terminated the job, and the killed processes may still be listed
+	// because TerminateJobObject does not wait. Nothing is reported.
+	stubJobLeftovers(t, []string{"winget.exe (1)"})
+	var order []string
+	fake := &fakeJobPrimitives{order: &order}
+	running := newFakeLaunch(t, fake)
+	order = order[:0]
+
+	if left := finishContainment(ScriptExecution{HangWatch: true}, running, jobDrainNone); left != nil {
+		t.Fatalf("leftovers = %v for a run stopped before exit", left)
+	}
+	want := []string{"TerminateJobObject", "CloseHandle(job)"}
+	if !reflect.DeepEqual(order, want) {
+		t.Fatalf("order = %v, want %v", order, want)
+	}
+}
+
+func TestFinishContainmentReleasesAnOrdinaryScriptsJob(t *testing.T) {
+	// Without hang watch, installers a green run legitimately left running
+	// must survive: the release path is unchanged, and there is no drain.
+	stubJobLeftovers(t, []string{"setup.exe (1)"})
+	for _, script := range []ScriptExecution{
+		{},
+		{HangWatch: true, RunAs: "user"}, // hang watch never applies outside SYSTEM
+	} {
+		var order []string
+		fake := &fakeJobPrimitives{order: &order}
+		running := newFakeLaunch(t, fake)
+		order = order[:0]
+
+		if drain := awaitJobDrain(context.Background(), script, running); drain != jobDrainNone {
+			t.Fatalf("script %+v: drain = %v, want none", script, drain)
+		}
+		if left := finishContainment(script, running, jobDrainNone); left != nil {
+			t.Fatalf("leftovers = %v for a released job", left)
+		}
+		want := []string{"SetInformationJobObject(clear)", "CloseHandle(job)"}
+		if !reflect.DeepEqual(order, want) {
+			t.Fatalf("script %+v: order = %v, want %v", script, order, want)
+		}
+		if fake.terminated {
+			t.Fatalf("script %+v: terminated an ordinary script's job", script)
+		}
+	}
+}
+
+func TestFinishContainmentIsANoOpWithoutAJob(t *testing.T) {
+	// Unix, or a job that could not be created: nothing to wait for, stop or
+	// release.
+	running := newRunningExecution(time.Now(), ScriptTypeBash)
+	if drain := awaitJobDrain(context.Background(), ScriptExecution{HangWatch: true}, running); drain != jobDrainNone {
+		t.Fatalf("drain = %v without a job", drain)
+	}
+	if left := finishContainment(ScriptExecution{HangWatch: true}, running, jobDrainNone); left != nil {
+		t.Fatalf("leftovers = %v without a job", left)
+	}
 }

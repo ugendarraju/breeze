@@ -82,6 +82,7 @@ func readWindowsUninstallEntry(key registry.Key, name, path string) windowsUnins
 		QuietUninstallString: str("QuietUninstallString"),
 		WindowsInstaller:     flag("WindowsInstaller"),
 		SystemComponent:      flag("SystemComponent"),
+		InnoAppPath:          str("Inno Setup: App Path"),
 	}
 }
 

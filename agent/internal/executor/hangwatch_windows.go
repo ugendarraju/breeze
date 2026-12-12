@@ -4,6 +4,8 @@ package executor
 
 import (
 	"context"
+	"fmt"
+	"path/filepath"
 	"sync"
 
 	"golang.org/x/sys/windows"
@@ -13,8 +15,10 @@ import (
 
 // startScriptHangWatch watches the script's job when scriptHangWatchWanted
 // allows it. On a verdict it cancels the run's context, so the existing
-// cmd.Cancel path stops the whole job. The returned stop joins the watcher and
-// reports its verdict; it must run before releaseContainment closes the job.
+// cmd.Cancel path stops the whole job; after the script has exited (during
+// awaitJobDrain) cmd.Cancel no longer runs and finishContainment terminates the
+// job instead. The returned stop joins the watcher and
+// reports its verdict; it must run before finishContainment closes the job.
 func startScriptHangWatch(script ScriptExecution, running *runningExecution, cancel context.CancelFunc) func() *hangwatch.HangError {
 	_, job, _ := running.containment()
 	if !scriptHangWatchWanted(script, running.isContained(), job.valid()) {
@@ -56,4 +60,42 @@ func (p scriptJobProbe) Sample() hangwatch.Sample { return hangwatch.SampleJob(p
 func (p scriptJobProbe) Kill() error {
 	p.cancel()
 	return nil
+}
+
+// listJobLeftovers names the processes still in the job, read just before
+// finishContainment terminates it. Best effort: a process that exits between
+// listing and lookup is reported by pid alone.
+func listJobLeftovers(job jobHandle) []string {
+	handle, err := nativeJobHandle(job)
+	if err != nil {
+		return nil
+	}
+	pids, err := hangwatch.JobPIDs(handle)
+	if err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(pids))
+	for _, pid := range pids {
+		name := processImageBaseName(pid)
+		if name == "" {
+			name = "pid"
+		}
+		out = append(out, fmt.Sprintf("%s (%d)", name, pid))
+	}
+	return out
+}
+
+// processImageBaseName mirrors hangwatch's unexported processBaseName.
+func processImageBaseName(pid uint32) string {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = windows.CloseHandle(h) }()
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	size := uint32(len(buf))
+	if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &size); err != nil {
+		return ""
+	}
+	return filepath.Base(windows.UTF16ToString(buf[:size]))
 }

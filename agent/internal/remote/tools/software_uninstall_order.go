@@ -8,12 +8,12 @@ import "fmt"
 // interactive uninstaller: 7-Zip's Uninstall.exe sat on the service's invisible
 // desktop for ten minutes, twice, while its HKLM entry declared
 // QuietUninstallString "...\Uninstall.exe" /S all along. So when the
-// machine-wide Uninstall entries hold an admin-declared silent command for
-// EVERY matched entry (an MSI product code or a QuietUninstallString, the
-// unchanged #7037 rules), that runs first and winget is the fallback. When
-// nothing matches (MSIX/Store packages, software without an HKLM entry) or any
-// entry cannot be planned, winget runs first as before and the registry is the
-// fallback. No silent switch is ever guessed.
+// machine-wide Uninstall entries hold a known silent command for EVERY matched
+// entry (an MSI product code or a QuietUninstallString, the #7037 rules, or
+// one derived from a detected NSIS/Inno uninstaller), that runs first and
+// winget is the fallback. When nothing matches (MSIX/Store packages, software
+// without an HKLM entry) or any entry cannot be planned, winget runs first as
+// before and the registry is the fallback. No silent switch is ever guessed.
 //
 // Verification only ever downgrades a result (#3592): a registry run that
 // failed is not turned into success because the inventory no longer lists the

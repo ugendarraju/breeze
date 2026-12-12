@@ -24,8 +24,10 @@ import (
 //     registry; nothing else from the entry is executed.
 //  2. The entry's own QuietUninstallString, parsed into an absolute .exe path
 //     and a verbatim argument tail, launched directly (never through a shell).
+//  3. (fork) With neither, a silent command derived from the uninstaller's
+//     detected engine, NSIS or Inno Setup (software_uninstall_engine.go).
 //
-// An entry with neither is refused: silent switches are never guessed.
+// Any other entry is refused: silent switches are never guessed.
 //
 // Trust boundary: the agent runs as SYSTEM, so every string executed here must
 // be one only an administrator could have written. HKLM Uninstall keys are
@@ -37,8 +39,9 @@ import (
 // are refused outright.
 //
 // Completion is judged by the Uninstall key disappearing, not by the launched
-// process: Inno Setup's unins000.exe relaunches itself from %TEMP% and exits
-// immediately, and some uninstallers leave a child running.
+// process: uninstallers relaunch themselves from %TEMP% (NSIS's Uninstall.exe
+// without `_?=` returns at once; Inno's unins000.exe waits for its copy), and
+// some leave a child running.
 
 const (
 	registryUninstallKindMSI   = "msi"
@@ -62,6 +65,9 @@ type windowsUninstallEntry struct {
 	QuietUninstallString string
 	WindowsInstaller     bool
 	SystemComponent      bool
+	// InnoAppPath is the "Inno Setup: App Path" value Inno Setup writes into
+	// the entries it creates (fork: engine detection).
+	InnoAppPath string
 	// ReadErr is set when the subkey exists but could not be opened. Such an
 	// entry can never match (its DisplayName is unknown), but it is kept so a
 	// "no entry named X" answer can say it did not see everything.
@@ -81,6 +87,10 @@ type registryUninstallPlan struct {
 	ProductCode string // MSI: normalised upper-case braced GUID
 	Exe         string // quiet: absolute path of the registered uninstaller
 	Args        string // quiet: argument tail, passed through verbatim
+	// Engine is set (uninstallerEngineNSIS | uninstallerEngineInno) when the
+	// command was derived from the detected engine rather than declared by a
+	// QuietUninstallString.
+	Engine string
 }
 
 // uninstallerProcess is the slice of *exec.Cmd the wait loop needs.
@@ -264,7 +274,10 @@ func planRegistryUninstall(e windowsUninstallEntry) (registryUninstallPlan, erro
 		if e.WindowsInstaller {
 			return registryUninstallPlan{}, fmt.Errorf("%s is marked WindowsInstaller but carries no usable product code, and declares no QuietUninstallString; refusing to guess silent switches", e.label())
 		}
-		return registryUninstallPlan{}, fmt.Errorf("%s is not a Windows Installer entry and declares no QuietUninstallString; refusing to guess silent switches", e.label())
+		if plan, ok := engineSilentPlan(e); ok {
+			return plan, nil
+		}
+		return registryUninstallPlan{}, fmt.Errorf("%s is not a Windows Installer entry, declares no QuietUninstallString, and its uninstaller is not a recognised NSIS or Inno Setup one; refusing to guess silent switches", e.label())
 	}
 	exe, args, err := splitUninstallCommandLine(quiet)
 	if err != nil {
@@ -284,6 +297,10 @@ func registryUninstallCmdLine(plan registryUninstallPlan, msiexecPath string) (e
 	line := `"` + plan.Exe + `"`
 	if plan.Args != "" {
 		line += " " + plan.Args
+	}
+	if plan.Engine == uninstallerEngineNSIS {
+		// Must come last and stay unquoted; see software_uninstall_engine.go.
+		line += nsisInPlaceSuffix(plan.Exe)
 	}
 	return plan.Exe, line
 }
@@ -347,8 +364,9 @@ func registryUninstallExitSucceeded(code int) bool {
 //
 //   - Key gone at any point → success, even if the process is still running.
 //   - Process exits with a success code → keep polling for the post-exit grace
-//     (Inno Setup relaunches itself and returns at once). If the grace runs out
-//     the result is a failure, but the tree is released, not stopped.
+//     (an uninstaller such as NSIS's without `_?=` relaunches itself and returns
+//     at once). If the grace runs out the result is a failure, but the tree is
+//     released, not stopped.
 //   - Process exits with a failure code → one last check, then fail.
 //   - Overall timeout → kill the process tree and fail.
 //   - The tree is waiting on a hidden window → it was stopped; fail with the
@@ -357,9 +375,9 @@ func registryUninstallExitSucceeded(code int) bool {
 // A presence-check error is never read as "gone".
 func waitForRegistryUninstall(plan registryUninstallPlan, proc uninstallerProcess) (result error) {
 	// The tree is released on success, and when the uninstaller exited with a
-	// success code but the post-exit grace ran out: that is an Inno/NSIS copy
-	// relaunched from %TEMP% that may still be removing files, and killing it
-	// would leave the program half-removed. Every other failure (hang, failing
+	// success code but the post-exit grace ran out: that is a copy (e.g. NSIS's
+	// Un.exe) relaunched from %TEMP% that may still be removing files, and
+	// killing it would leave the program half-removed. Every other failure (hang, failing
 	// exit code, overall deadline) stops the tree, so a stuck copy cannot keep
 	// waiting on a dialog after we gave up.
 	var graceExpired bool
@@ -388,6 +406,9 @@ func waitForRegistryUninstall(plan registryUninstallPlan, proc uninstallerProces
 	describe := func() string {
 		if plan.Kind == registryUninstallKindMSI {
 			return fmt.Sprintf("msiexec /x %s (%s)", plan.ProductCode, plan.Entry.label())
+		}
+		if plan.Engine != "" {
+			return fmt.Sprintf("%s silent uninstall of %s (derived; the entry declares no QuietUninstallString)", plan.Engine, plan.Entry.label())
 		}
 		return fmt.Sprintf("registered QuietUninstallString of %s", plan.Entry.label())
 	}

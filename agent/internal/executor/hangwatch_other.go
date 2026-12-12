@@ -13,3 +13,6 @@ import (
 func startScriptHangWatch(ScriptExecution, *runningExecution, context.CancelFunc) func() *hangwatch.HangError {
 	return noScriptHang
 }
+
+// listJobLeftovers: there is no Job Object off Windows.
+func listJobLeftovers(jobHandle) []string { return nil }

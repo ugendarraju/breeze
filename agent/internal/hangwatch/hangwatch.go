@@ -13,8 +13,9 @@
 //   - it has run for at least Limits.MinRun;
 //   - its CPU time (and I/O, where the platform counts it) has not grown by more
 //     than the noise floor for at least Limits.IdleAfter;
-//   - a process in the tree has owned a visible top-level window for that whole
-//     idle span, i.e. at its start and now.
+//   - a process in the tree has owned a visible top-level window that waits for
+//     input (a dialog, or a window with a button; see waitsForInput) for that
+//     whole idle span, i.e. at its start and now.
 //
 // No window means no verdict, ever: a silent MSI waiting on the Windows
 // Installer service or a slow download looks idle too, and those must run to
@@ -132,6 +133,62 @@ func (e *HangError) Error() string {
 	return msg
 }
 
+// wsVisible is the WS_VISIBLE window style bit.
+const wsVisible = 0x10000000
+
+// styleVisible reports whether a window's GWL_STYLE says it was shown. The
+// Windows enumeration tests this instead of IsWindowVisible: on the agent's
+// non-interactive window station (Service-0x0-3e7$) IsWindowVisible is false
+// for every window, a shown installer dialog included, while WS_VISIBLE still
+// records whether the window was shown. A window its app keeps hidden (no
+// WS_VISIBLE, such as a silent installer's never-shown main dialog) stays
+// ignored.
+func styleVisible(style uintptr) bool {
+	return style&wsVisible != 0
+}
+
+// maxAncestorDepth bounds shownUpTo's walk, so a parent chain that never
+// reaches top (a cycle, or a window destroyed mid-walk) cannot loop forever.
+const maxAncestorDepth = 64
+
+// shownUpTo reports whether child c, and every window between it and its
+// top-level window top (top itself excluded), has WS_VISIBLE. IsWindowVisible
+// did that walk for us but is false for everything in session 0 (see
+// styleVisible). Without it, the controls of a hidden wizard or property-sheet
+// page, which keep their own WS_VISIBLE while the page has none, would be read
+// and could push the real prompt out of the MaxTexts captured.
+func shownUpTo(c, top uintptr, parent func(uintptr) uintptr, style func(uintptr) uintptr) bool {
+	for depth := 0; c != top; depth++ {
+		if c == 0 || depth >= maxAncestorDepth || !styleVisible(style(c)) {
+			return false
+		}
+		c = parent(c)
+	}
+	return true
+}
+
+// waitsForInput reports whether w looks like it is asking for something: a
+// dialog (#32770, MessageBox and most installer prompts) or a window with a
+// button. A progress-only window, such as a "silent" mode that still shows
+// progress or msiexec /qb, does not; it may legitimately sit idle on a stalled
+// download or the _MSIExecute mutex. Known gap: custom UIs whose buttons are
+// not of class Button (VCL or Qt controls, for example) capture no buttons
+// and are only seen when they are #32770 dialogs.
+func waitsForInput(w Window) bool {
+	return w.Class == dialogClass || len(w.Buttons) > 0
+}
+
+// inputWindows keeps the windows that waitsForInput accepts.
+func inputWindows(ws []Window) []Window {
+	var out []Window
+	for _, w := range ws {
+		if waitsForInput(w) {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
 // SanitizeText removes control and bidirectional-override characters, collapses
 // whitespace and caps the result at max runes. Window text comes from another
 // process and ends up in a command result shown to a technician.
@@ -198,6 +255,8 @@ func (d *Detector) Observe(now time.Time, s Sample) (Window, time.Duration, bool
 	if !s.OK {
 		return Window{}, 0, false
 	}
+	// Only a window that waits for input can make a verdict.
+	s.Windows = inputWindows(s.Windows)
 	if len(s.Windows) == 0 {
 		d.windowSince = time.Time{}
 	} else if d.windowSince.IsZero() {

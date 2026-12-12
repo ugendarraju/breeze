@@ -658,7 +658,12 @@ func (e *Executor) Execute(script ScriptExecution) (*ScriptResult, error) {
 	// Start and wait separately (rather than cmd.Run): the pgid has to be
 	// captured the instant the process exists, and Windows containment must
 	// assign the Job Object between CreateProcess and ResumeThread.
-	var hangErr *hangwatch.HangError
+	var hangErr, drainHang *hangwatch.HangError
+	var leftovers []string
+	drain := jobDrainNone
+	// ctx as it stood when the script exited: a timeout that lands during the
+	// post-exit drain must not relabel the script's own result.
+	var waitCtxErr error
 	if startErr := startContained(running, cmd); startErr != nil {
 		err = startErr
 		// The process may EXIST even though the start failed — a Windows
@@ -666,13 +671,26 @@ func (e *Executor) Execute(script ScriptExecution) (*ScriptResult, error) {
 		// cmd.Wait is never reached. Releasing containment there would clear
 		// KILL_ON_JOB_CLOSE and drop the only handle that could ever kill it.
 		abortContainment(running)
+		waitCtxErr = ctx.Err()
 	} else {
 		running.markStarted()
 		stopHangWatch := startScriptHangWatch(script, running, cancel)
 		err = cmd.Wait()
+		waitCtxErr = ctx.Err()
+		if waitCtxErr == nil {
+			// The hang watch keeps running through the drain.
+			drain = awaitJobDrain(ctx, script, running)
+		}
 		// Joined before release: the watcher reads the job handle.
 		hangErr = stopHangWatch()
-		releaseContainment(running)
+		if waitCtxErr == nil && hangErr != nil {
+			// The verdict was about a program the script left behind, after
+			// the script itself had finished. Keep the script's own exit code
+			// and report the hang beside the stopped programs instead of
+			// failing the run as HungOnWindow.
+			drainHang, hangErr = hangErr, nil
+		}
+		leftovers = finishContainment(script, running, drain)
 	}
 
 	// Process results
@@ -691,6 +709,21 @@ func (e *Executor) Execute(script ScriptExecution) (*ScriptResult, error) {
 		result.TruncatedFields = append(result.TruncatedFields, "stderr")
 		result.Stderr += "\n[breeze: stderr truncated at 1MB]"
 	}
+	if len(leftovers) > 0 || drainHang != nil {
+		var notices []string
+		if len(leftovers) > 0 {
+			notices = append(notices, leftoversNotice(drain, leftovers))
+		}
+		if drainHang != nil {
+			notices = append(notices, drainHang.Error())
+		}
+		if result.Stderr != "" && !strings.HasSuffix(result.Stderr, "\n") {
+			result.Stderr += "\n"
+		}
+		result.Stderr += strings.Join(notices, "\n")
+		log.Warn("programs the update left running", "executionId", script.ID, "stopped", drain != jobDrainExpired,
+			"programs", strings.Join(leftovers, ", "))
+	}
 
 	// #3525: stamp the cancellation marker regardless of how the process ended.
 	// A script that exits 0 in the same instant it is cancelled still carries
@@ -707,7 +740,7 @@ func (e *Executor) Execute(script ScriptExecution) (*ScriptResult, error) {
 		applyScriptHang(result, hangErr)
 		log.Warn("execution stopped: waiting for input on a hidden window", "executionId", script.ID, "error", hangErr.Error())
 	} else if err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
+		if waitCtxErr == context.DeadlineExceeded {
 			// Process group was already killed by cmd.Cancel when the context
 			// deadline expired; nothing more to do here besides record the
 			// timeout result.

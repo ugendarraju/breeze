@@ -39,12 +39,15 @@ var (
 	procGetUserObjectInfoW      = user32.NewProc("GetUserObjectInformationW")
 	procSendMessageTimeoutW     = user32.NewProc("SendMessageTimeoutW")
 	procGetWindowRect           = user32.NewProc("GetWindowRect")
+	procGetWindowLongPtrW       = user32.NewProc("GetWindowLongPtrW")
+	procGetParent               = user32.NewProc("GetParent")
 )
 
 const (
 	desktopReadObjects = 0x0001
 	desktopEnumerate   = 0x0040
 	uoiName            = 2
+	gwlStyle           = ^uintptr(15) // GWL_STYLE (-16)
 
 	wmGetText        = 0x000D
 	smtoBlock        = 0x0001
@@ -140,7 +143,9 @@ func enumTreeWindows(pids map[uint32]bool) []Window {
 		if _, err := windows.GetWindowThreadProcessId(h, &pid); err != nil || !pids[pid] {
 			continue
 		}
-		if !windows.IsWindowVisible(h) || !hasArea(h) {
+		// Not IsWindowVisible: it is false for every window on the service
+		// window station (see styleVisible).
+		if !shown(h) || !hasArea(h) {
 			continue
 		}
 		class := className(h)
@@ -183,6 +188,22 @@ func hasArea(h windows.HWND) bool {
 	return ok != 0 && r.Right > r.Left && r.Bottom > r.Top
 }
 
+// shown reports whether the window's own WS_VISIBLE style bit is set.
+func shown(h windows.HWND) bool {
+	return styleVisible(windowStyle(uintptr(h)))
+}
+
+func windowStyle(h uintptr) uintptr {
+	style, _, _ := procGetWindowLongPtrW.Call(h, gwlStyle)
+	return style
+}
+
+// parentWindow is GetParent; 0 when h has none (or no longer exists).
+func parentWindow(h uintptr) uintptr {
+	p, _, _ := procGetParent.Call(h)
+	return p
+}
+
 func className(h windows.HWND) string {
 	buf := make([]uint16, 256)
 	n, err := windows.GetClassName(h, &buf[0], int32(len(buf)))
@@ -215,7 +236,9 @@ func controlTexts(h windows.HWND) (texts, buttons []string) {
 		if len(texts)+len(buttons) >= MaxTexts {
 			break
 		}
-		if !windows.IsWindowVisible(c) {
+		// WS_VISIBLE on the child and every window up to h, not
+		// IsWindowVisible (see styleVisible and shownUpTo).
+		if !shownUpTo(uintptr(c), uintptr(h), parentWindow, windowStyle) {
 			continue
 		}
 		class := className(c)

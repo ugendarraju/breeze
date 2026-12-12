@@ -121,6 +121,38 @@ describe('buildGuardedUpdateScript', () => {
     expect(script).not.toContain('\\\\');
   });
 
+  // fork: winget's uninstallPrevious runs the interactive UninstallString when the entry has no
+  // QuietUninstallString; Linphone's NSIS uninstaller then hung forever on the hidden desktop.
+  it('gives NSIS/Inno entries without a QuietUninstallString a temporary silent one around winget', () => {
+    const script = buildGuardedUpdateScript([OBS], 'wait');
+    const loop = script.slice(script.indexOf('foreach ($pkg in $ordered)'));
+    const set = loop.indexOf('Set-EngineQuietUninstall $pkg');
+    const upgrade = loop.indexOf('& $wingetPath upgrade');
+    expect(set).toBeGreaterThan(-1);
+    expect(set).toBeLessThan(upgrade);
+    // cleanup runs on every outcome, after winget, and only removes a value that is still ours
+    expect(loop).toMatch(/try \{\n\s+try \{ Set-EngineQuietUninstall \$pkg \} catch \{[^\n]*\}\n\s+& \$wingetPath upgrade[^\n]*\n\s+\$code = \$LASTEXITCODE\n\s+\} finally \{\n\s+Restore-QuietUninstall \$quietSet\n\s+\}/);
+    expect(script).toContain('if ($now -ceq $q.Value) { Remove-ItemProperty -LiteralPath $q.Key -Name QuietUninstallString');
+    expect(script).toContain("if (-not (Test-Path -LiteralPath $q.Key)) { continue }");
+    // both registry views, matched on InstallLocation or the uninstaller's folder; no Dir, no change
+    expect(script).toContain("'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall'");
+    expect(script).toContain("'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall'");
+    expect(script).toContain("if (-not ($loc -ieq $want -or $exeDir.TrimEnd('\\') -ieq $want)) { continue }");
+    expect(script).toContain('if (-not $pkg.Dir) { return }');
+    expect(script).toContain('if ($p.QuietUninstallString -or $p.WindowsInstaller -eq 1) { continue }');
+    // NSIS is detected from its own firstheader, not guessed
+    expect(script).toContain("-ceq 'NullsoftInst'");
+    expect(script).toContain('-eq -559038737'); // 0xDEADBEEF as Int32
+    expect(script).toContain('$pos -lt 4MB; $pos += 512');
+    // NSIS: /S, then _?= last and unquoted (spaces allowed); Inno: its documented silent switches
+    expect(script).toContain(`$quiet = '"' + $exe + '" /S _?=' + $exeDir + '\\'\n`);
+    expect(script).not.toMatch(/_\?="/);
+    expect(script).toContain(`$quiet = '"' + $exe + '" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART'`);
+    expect(script).toContain("$p.'Inno Setup: App Path'");
+    expect(script).toContain('Write-Output "Set a temporary $engine QuietUninstallString on');
+    expect(script).not.toContain('\\\\');
+  });
+
   it('never stops itself, its parents, or core Windows processes', () => {
     const script = buildGuardedUpdateScript([OBS], 'force');
     expect(script).toContain('$skip.Contains($proc.Id)');

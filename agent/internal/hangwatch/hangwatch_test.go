@@ -242,3 +242,72 @@ func TestSanitizeTextStripsControlAndBidiAndCaps(t *testing.T) {
 		t.Fatal("whitespace only must sanitize to empty")
 	}
 }
+
+// Real GWL_STYLE of the Linphone NSIS uninstall dialog seen on the session-0
+// service desktop, where IsWindowVisible was false for it.
+func TestStyleVisible(t *testing.T) {
+	if !styleVisible(0x94C801C5) {
+		t.Error("dialog with WS_VISIBLE must count as shown")
+	}
+	if styleVisible(0x84C801C5) {
+		t.Error("dialog without WS_VISIBLE must stay ignored")
+	}
+}
+
+func TestDetectorIgnoresWindowsThatDoNotWaitForInput(t *testing.T) {
+	// A "silent" installer's progress window (Inno /SILENT, msiexec /qb) can sit
+	// idle on a stalled download or the _MSIExecute mutex: no verdict, ever.
+	start := time.Unix(0, 0)
+	progress := Window{PID: 7, Exe: "msiexec.exe", Class: "MsiDialogCloseClass", Title: "Foo", Texts: []string{"Please wait"}}
+	d := NewDetector(start, testLimits)
+	for s := 1; s <= 200; s++ {
+		if _, _, hung := d.Observe(start.Add(time.Duration(s)*time.Second), flat(progress)); hung {
+			t.Fatalf("a progress-only window fired at %ds", s)
+		}
+	}
+	// A non-dialog window with a button still counts, and is what is reported.
+	prompt := Window{PID: 7, Exe: "setup.exe", Class: "Main", Title: "Setup", Buttons: []string{"OK"}}
+	d = NewDetector(start, testLimits)
+	var got Window
+	hung := false
+	for s := 1; s <= 60 && !hung; s++ {
+		got, _, hung = d.Observe(start.Add(time.Duration(s)*time.Second), flat(progress, prompt))
+	}
+	if !hung || got.Title != "Setup" {
+		t.Fatalf("hung = %v, window = %+v; want the window with a button", hung, got)
+	}
+}
+
+// fakeTree is a parent/style lookup for shownUpTo: 1 is the dialog, 2 a
+// wizard page under it, 3 a control on that page.
+type fakeTree struct {
+	parent map[uintptr]uintptr
+	style  map[uintptr]uintptr
+}
+
+func (f fakeTree) parentOf(h uintptr) uintptr { return f.parent[h] }
+func (f fakeTree) styleOf(h uintptr) uintptr  { return f.style[h] }
+
+func TestShownUpToWalksToTheDialog(t *testing.T) {
+	const visible, hidden = 0x94C801C5, 0x84C801C5
+	tree := func(page uintptr) fakeTree {
+		return fakeTree{
+			parent: map[uintptr]uintptr{3: 2, 2: 1},
+			// The dialog's own style must not matter: enumTreeWindows judged it.
+			style: map[uintptr]uintptr{1: hidden, 2: page, 3: visible},
+		}
+	}
+	if f := tree(hidden); shownUpTo(3, 1, f.parentOf, f.styleOf) {
+		t.Error("a visible control on a hidden page must be excluded")
+	}
+	if f := tree(visible); !shownUpTo(3, 1, f.parentOf, f.styleOf) {
+		t.Error("a visible control on a visible page must be included")
+	}
+	if f := tree(visible); shownUpTo(3, 9, f.parentOf, f.styleOf) {
+		t.Error("a chain that never reaches the dialog must be excluded")
+	}
+	cycle := fakeTree{parent: map[uintptr]uintptr{3: 2, 2: 3}, style: map[uintptr]uintptr{2: visible, 3: visible}}
+	if shownUpTo(3, 1, cycle.parentOf, cycle.styleOf) {
+		t.Error("a parent cycle must end in exclusion, not a hang")
+	}
+}

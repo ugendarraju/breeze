@@ -1,8 +1,12 @@
 package executor
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os/exec"
+	"strings"
+	"time"
 )
 
 // This file carries the PORTABLE half of Windows Job Object containment
@@ -133,6 +137,130 @@ func releaseContainment(running *runningExecution) {
 	if err := primitives.CloseJob(job); err != nil {
 		log.Warn("could not release script job object", "error", err.Error())
 	}
+}
+
+// jobLeftovers lists the processes still in a job as "name (pid)". A seam:
+// job_windows.go reads the real job; elsewhere there is no job to read.
+var jobLeftovers = listJobLeftovers
+
+// jobDrain is how the post-exit wait of a hang-watched script ended.
+type jobDrain int
+
+const (
+	// jobDrainNone: no wait. Not hang-watched, or the run was already stopped
+	// (timeout, cancel, hang) before the script exited.
+	jobDrainNone jobDrain = iota
+	// jobDrainEmptied: everything the script started finished on its own.
+	jobDrainEmptied
+	// jobDrainStopped: the run's context ended during the wait: the hang
+	// watch saw a leftover waiting on a hidden window, a cancel, or the
+	// script timeout. What is left is terminated.
+	jobDrainStopped
+	// jobDrainExpired: the grace ran out with programs still running and no
+	// sign that they wait for input. They are released, not killed.
+	jobDrainExpired
+)
+
+// jobDrainGrace and jobDrainPoll are seams so tests can shrink them. The grace
+// outlasts hangwatch.DefaultLimits.IdleAfter plus a few samples, so a leftover
+// that sits on a hidden dialog is caught by the still-running hang watch
+// before the grace ends.
+var (
+	jobDrainGrace = 2 * time.Minute
+	jobDrainPoll  = time.Second
+)
+
+// awaitJobDrain runs after a hang-watched script exited on its own, while the
+// hang watch keeps watching the job. An update can legitimately outlive its
+// script: an NSIS uninstaller relaunched from %TEMP% by winget's
+// uninstallPrevious, or a bootstrapper whose real setup is still running.
+// Killing those the moment PowerShell exits would leave software half-removed
+// or half-installed (the same rule waitForRegistryUninstall follows). But the
+// same mechanism let NSIS's Un.exe sit forever on a hidden "linphone.exe is
+// running" dialog after winget had reported success, proven on a real device.
+// So wait for the job to empty, and let the hang watch decide whether what is
+// left is stuck. The run's context still carries the script timeout, which
+// caps the wait.
+func awaitJobDrain(ctx context.Context, script ScriptExecution, running *runningExecution) jobDrain {
+	primitives, job, _ := running.containment()
+	if primitives == nil || !scriptHangWatchWanted(script, running.isContained(), job.valid()) {
+		return jobDrainNone
+	}
+	grace := time.NewTimer(jobDrainGrace)
+	defer grace.Stop()
+	poll := time.NewTicker(jobDrainPoll)
+	defer poll.Stop()
+	for {
+		// A job that cannot be read lists nothing and counts as empty, so the
+		// job is released: the pre-hang-watch behaviour.
+		if len(jobLeftovers(job)) == 0 {
+			return jobDrainEmptied
+		}
+		select {
+		case <-ctx.Done():
+			return jobDrainStopped
+		case <-grace.C:
+			return jobDrainExpired
+		case <-poll.C:
+		}
+	}
+}
+
+// finishContainment ends containment once cmd.Wait (and, for a hang-watched
+// script, awaitJobDrain) has returned. It must run after the hang watch is
+// joined: the watcher reads the job handle this closes.
+//
+// Ordinary scripts, and a hang-watched job that emptied or outlived the grace,
+// keep releaseContainment so whatever is still running survives. A
+// hang-watched job is terminated only when its run was stopped: before the
+// script exited (cmd.Cancel already terminated it; this is a second kill) or
+// during the drain. Services are started by the SCM, not by the script, so
+// they are not in the job and are never touched.
+//
+// It returns the programs worth naming in the result: those stopped during
+// the drain, or those left running when the grace expired. A run stopped
+// before the script exited reports none; its own error already says why, and
+// TerminateJobObject does not wait, so the list would name processes that
+// are already dying.
+func finishContainment(script ScriptExecution, running *runningExecution, drain jobDrain) []string {
+	primitives, job, _ := running.containment()
+	if primitives == nil || !scriptHangWatchWanted(script, running.isContained(), job.valid()) {
+		releaseContainment(running)
+		return nil
+	}
+	switch drain {
+	case jobDrainEmptied:
+		releaseContainment(running)
+		return nil
+	case jobDrainExpired:
+		left := jobLeftovers(job)
+		releaseContainment(running)
+		return left
+	}
+	var left []string
+	if drain == jobDrainStopped {
+		left = jobLeftovers(job)
+	}
+	if err := primitives.TerminateJob(job); err != nil {
+		log.Warn("could not stop what the update left running; closing the job with kill-on-close set",
+			"error", err.Error())
+	}
+	// KILL_ON_JOB_CLOSE is still set, so closing the handle is a second kill.
+	if err := primitives.CloseJob(job); err != nil {
+		log.Warn("could not close the update's job object", "error", err.Error())
+	}
+	return left
+}
+
+// leftoversNotice is the stderr line for the programs finishContainment
+// returned.
+func leftoversNotice(drain jobDrain, left []string) string {
+	if drain == jobDrainExpired {
+		return fmt.Sprintf("[breeze: %d program(s) the update started were still running when it finished and were left running: %s]",
+			len(left), strings.Join(left, ", "))
+	}
+	return fmt.Sprintf("[breeze: stopped %d program(s) the update left running: %s]",
+		len(left), strings.Join(left, ", "))
 }
 
 // abortContainment is releaseContainment's counterpart for a start that FAILED

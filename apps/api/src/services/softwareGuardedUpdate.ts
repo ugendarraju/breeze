@@ -340,6 +340,93 @@ function Write-WingetDiagTail {
   }
 }
 
+# fork: winget's uninstallPrevious (e.g. Linphone's NSIS package) runs the old version's
+# QuietUninstallString when its Uninstall entry has one, else the interactive UninstallString
+# (winget-cli UninstallFlow.cpp, GetUninstallInfo). An interactive NSIS uninstaller copies itself
+# to TEMP, returns 0 at once, and the copy waits forever on a dialog on the hidden service
+# desktop. So for the package's own entries that lack one, a QuietUninstallString is set for the
+# duration of the upgrade. DECISION: Silent switches are taken from the detected installer engine
+# (NSIS/Inno), not guessed; unknown engines still get no switches. Only a bare-exe
+# UninstallString qualifies, because NSIS needs _?= last (same rules as the agent's
+# software_uninstall_engine.go).
+# NSIS: the uninstaller's firstheader (FH_FLAGS_UNINSTALL, 0xDEADBEEF, 'NullsoftInst') at a
+# 512-byte boundary, where NSIS's own loader looks for it; read at most 4 MB.
+function Test-NsisUninstaller([string]$exe) {
+  $fs = $null
+  try {
+    $fs = [IO.File]::Open($exe, 'Open', 'Read', 'ReadWrite')
+    $buf = New-Object byte[] 512
+    for ($pos = 0; $pos -lt 4MB; $pos += 512) {
+      $n = 0
+      while ($n -lt 512) { $r = $fs.Read($buf, $n, 512 - $n); if ($r -le 0) { break }; $n += $r }
+      if ($n -ge 20) {
+        $flags = [BitConverter]::ToInt32($buf, 0)
+        # -559038737 is 0xDEADBEEF as Int32; -16 is ~FH_FLAGS_MASK.
+        if ((($flags -band -16) -eq 0) -and ($flags -band 1) -and [BitConverter]::ToInt32($buf, 4) -eq -559038737 -and [Text.Encoding]::ASCII.GetString($buf, 8, 12) -ceq 'NullsoftInst') { return $true }
+      }
+      if ($n -lt 512) { return $false }
+    }
+    return $false
+  } catch { return $false } finally { if ($fs) { $fs.Dispose() } }
+}
+
+# The uninstaller of an UninstallString that is only an exe path (quoted or not), else $null.
+function Get-BareUninstaller([string]$cmd) {
+  $s = "$cmd".Trim()
+  if ($s.StartsWith('"')) {
+    $end = $s.IndexOf('"', 1)
+    if ($end -lt 0 -or $s.Substring($end + 1).Trim()) { return $null }
+    $s = $s.Substring(1, $end - 1)
+  }
+  if ($s -notmatch '^[A-Za-z]:' -or $s.IndexOfAny([char[]]'"*?<>|') -ge 0 -or -not $s.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { return $null }
+  return $s
+}
+
+# Sets the derived QuietUninstallString on the package's entries (InstallLocation or the
+# uninstaller's folder equals $pkg.Dir) and records each in $quietSet for Restore-QuietUninstall.
+function Set-EngineQuietUninstall($pkg) {
+  if (-not $pkg.Dir) { return }
+  $want = $pkg.Dir.TrimEnd('\\')
+  foreach ($root in @('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall', 'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall')) {
+    foreach ($key in @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)) {
+      try {
+        $p = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction Stop
+        if ($p.QuietUninstallString -or $p.WindowsInstaller -eq 1) { continue }
+        $exe = Get-BareUninstaller $p.UninstallString
+        if (-not $exe) { continue }
+        $exeDir = $exe.Substring(0, $exe.LastIndexOf('\\'))
+        $loc = "$($p.InstallLocation)".Trim().Trim('"').TrimEnd('\\')
+        if (-not ($loc -ieq $want -or $exeDir.TrimEnd('\\') -ieq $want)) { continue }
+        $quiet = $null
+        if ($p.'Inno Setup: App Path' -and (Split-Path -Leaf $exe) -like 'unins[0-9][0-9][0-9].exe') {
+          $engine = 'Inno Setup'
+          $quiet = '"' + $exe + '" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
+        } elseif (Test-NsisUninstaller $exe) {
+          $engine = 'NSIS'
+          # _?= runs the uninstaller in place (no TEMP copy, so the caller waits for it); it must
+          # be the last parameter and stay unquoted even with spaces (NSIS manual 3.2.2).
+          $quiet = '"' + $exe + '" /S _?=' + $exeDir + '\\'
+        }
+        if (-not $quiet) { continue }
+        Set-ItemProperty -LiteralPath $key.PSPath -Name QuietUninstallString -Value $quiet -ErrorAction Stop
+        [void]$quietSet.Add([pscustomobject]@{ Key = $key.PSPath; Name = $key.Name; Value = $quiet })
+        Write-Output "Set a temporary $engine QuietUninstallString on $($key.Name) so winget removes the old version silently: $quiet"
+      } catch {}
+    }
+  }
+}
+
+# Removes what Set-EngineQuietUninstall set, unless the key is gone or the new version rewrote the value.
+function Restore-QuietUninstall($set) {
+  foreach ($q in $set) {
+    try {
+      if (-not (Test-Path -LiteralPath $q.Key)) { continue }
+      $now = (Get-ItemProperty -LiteralPath $q.Key -Name QuietUninstallString -ErrorAction SilentlyContinue).QuietUninstallString
+      if ($now -ceq $q.Value) { Remove-ItemProperty -LiteralPath $q.Key -Name QuietUninstallString -ErrorAction Stop }
+    } catch { Write-Output "Could not remove the temporary QuietUninstallString from $($q.Name): $($_.Exception.Message)" }
+  }
+}
+
 # Packages nobody is blocking go first, so one open program can't hold up the rest.
 $ordered = @($packages | Sort-Object { (Get-Blockers $_.Dir).Count -gt 0 })
 $deadline = (Get-Date).AddSeconds($waitSeconds)
@@ -362,8 +449,14 @@ ${mode === 'force' ? FORCE_BLOCK : WAIT_BLOCK}
   # writes it only when its manifest declares a log switch. winget's own log goes to
   # its diagnostic folder (see Write-WingetDiagTail); --verbose-logs makes it useful.
   $wingetLog = Join-Path $env:SystemRoot ('Temp\\breeze-winget-' + $pkg.Id + '.log')
-  & $wingetPath upgrade --exact --id $pkg.Id --source winget --include-unknown --silent --accept-source-agreements --accept-package-agreements --disable-interactivity --log $wingetLog --verbose-logs
-  $code = $LASTEXITCODE
+  $quietSet = New-Object System.Collections.ArrayList
+  try {
+    try { Set-EngineQuietUninstall $pkg } catch { Write-Output "Could not prepare a silent uninstall for $($pkg.Name): $($_.Exception.Message)" }
+    & $wingetPath upgrade --exact --id $pkg.Id --source winget --include-unknown --silent --accept-source-agreements --accept-package-agreements --disable-interactivity --log $wingetLog --verbose-logs
+    $code = $LASTEXITCODE
+  } finally {
+    Restore-QuietUninstall $quietSet
+  }
   if ($code -eq 0) {
     Write-Marker ([ordered]@{ phase = 'update'; packageId = $pkg.Id; name = $pkg.Name; outcome = 'updated'; exitCode = 0; programs = @() })
   } elseif ($code -eq -1978335189) {

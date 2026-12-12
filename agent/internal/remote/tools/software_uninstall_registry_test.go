@@ -202,6 +202,7 @@ func TestPlanRegistryUninstall(t *testing.T) {
 			wantErrPart: "script host",
 		},
 	}
+	stubNSISDetection(t, nil)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			plan, err := planRegistryUninstall(tt.entry)
@@ -502,6 +503,7 @@ type fakeRegistryUninstallEnv struct {
 	started  []registryUninstallPlan
 	startErr error
 	gone     map[string]bool // KeyName -> removed once its uninstaller ran
+	nsis     map[string]bool // uninstaller exe path -> detected as NSIS
 }
 
 func (f *fakeRegistryUninstallEnv) install(t *testing.T) {
@@ -511,6 +513,8 @@ func (f *fakeRegistryUninstallEnv) install(t *testing.T) {
 	t.Cleanup(func() {
 		listWindowsUninstallEntries, startRegistryUninstaller, uninstallEntryPresent = origList, origStart, origPresent
 	})
+	// Engine detection must not read the test host's real Program Files.
+	stubNSISDetection(t, f.nsis)
 	var mu sync.Mutex
 	removed := map[string]bool{}
 	listWindowsUninstallEntries = func() ([]windowsUninstallEntry, error) { return f.entries, f.listErr }
