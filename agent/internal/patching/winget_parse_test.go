@@ -201,3 +201,37 @@ func TestWingetListParseWithoutAvailableColumn(t *testing.T) {
 		t.Errorf("Version = %q, want %q", installed[0].Version, "2.51.0.2")
 	}
 }
+
+// winget run without a console (as the SYSTEM agent does) erases its progress
+// spinner with spaces and a bare carriage return, so the header line arrives as
+// "<spaces>\rName  Id ...". Column offsets must come from the text a terminal
+// would show, or every row's Id is sliced from the wrong place and dropped.
+func TestParseWingetUpgradeOutputSpinnerCarriageReturns(t *testing.T) {
+	spinner := strings.Repeat(" ", 70)
+	out := "   -\r   \\\r" + spinner + "\rName                Id                                Version Available Source\r\n" +
+		"-------------------------------------------------------------------------------\r\n" +
+		"7-Zip 23.01 (x64)   7zip.7zip                         23.01   26.06     winget\r\n" +
+		"Linphone            BelledonneCommunications.Linphone 6.2.4   6.2.5     winget\r\n" +
+		"2 upgrades available.\r\n"
+
+	patches, err := parseWingetUpgradeOutput(out)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(patches) != 2 {
+		t.Fatalf("got %d patches, want 2: %+v", len(patches), patches)
+	}
+	if patches[0].ID != "7zip.7zip" || patches[0].Version != "26.06" || patches[0].Description != "current: 23.01" {
+		t.Errorf("7-Zip parsed wrong: %+v", patches[0])
+	}
+	if patches[1].ID != "BelledonneCommunications.Linphone" || patches[1].Version != "6.2.5" {
+		t.Errorf("Linphone parsed wrong: %+v", patches[1])
+	}
+
+	installed := parseWingetListOutput(spinner + "\rName      Id                  Version Source\r\n" +
+		"--------------------------------------\r\n" +
+		"Linphone  Belledonne.Linphone 6.2.4   winget\r\n")
+	if len(installed) != 1 {
+		t.Fatalf("list: got %d, want 1: %+v", len(installed), installed)
+	}
+}

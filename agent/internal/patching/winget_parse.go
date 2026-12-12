@@ -64,6 +64,7 @@ func wingetReportsNoResults(output string) bool {
 // "matched nothing" message — see that error's doc comment for why the caller
 // must not collapse that case into an empty slice.
 func parseWingetUpgradeOutput(output string) ([]AvailablePatch, error) {
+	output = applyCarriageReturns(output)
 	cols := findColumnBoundaries(output, []string{"Name", "Id", "Version", "Available"})
 	if cols == nil {
 		if wingetReportsNoResults(output) {
@@ -126,6 +127,7 @@ func parseWingetUpgradeOutput(output string) ([]AvailablePatch, error) {
 //	----------------------------------------------------
 //	Mozilla Firefox Mozilla.Firefox     128.0     winget
 func parseWingetListOutput(output string) []InstalledPatch {
+	output = applyCarriageReturns(output)
 	cols := findColumnBoundaries(output, []string{"Name", "Id", "Version"})
 	if cols == nil {
 		return nil
@@ -162,6 +164,27 @@ func parseWingetListOutput(output string) []InstalledPatch {
 	}
 
 	return installed
+}
+
+// applyCarriageReturns keeps, on each line, only the text after its last bare
+// carriage return: what a console would show. winget run without a console (the
+// SYSTEM agent) clears its progress spinner with spaces and a "\r", so the table
+// header arrives as "<spaces>\rName  Id ...". Parsed raw, the header's column
+// offsets sit past the data rows' and every row's Id is sliced wrongly and
+// dropped, turning a full upgrade list into an empty scan.
+func applyCarriageReturns(output string) string {
+	if !strings.Contains(output, "\r") {
+		return output
+	}
+	lines := strings.Split(output, "\n")
+	for i, line := range lines {
+		line = strings.TrimRight(line, "\r")
+		if j := strings.LastIndex(line, "\r"); j >= 0 {
+			line = line[j+1:]
+		}
+		lines[i] = line
+	}
+	return strings.Join(lines, "\n")
 }
 
 // columnPositions holds the start positions of known columns in winget table output.
