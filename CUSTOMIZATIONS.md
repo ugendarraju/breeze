@@ -191,3 +191,27 @@ The agent installs, updates and uninstalls as SYSTEM in session 0, where no one 
 | `agent/internal/remote/tools/software_*.go` | uninstall: registry silent command first (MSI code, QuietUninstallString, or one derived from the detected NSIS/Inno engine, never guessed); install/update/uninstall attempts run in a job with the hang watch; no retry after a hang or timeout |
 | `agent/internal/heartbeat/handlers.go`, `handlers_script.go` | pass `hangWatch` through; re-report inventory after a failed update |
 | `apps/api/src/services/softwareGuardedUpdate.ts` (+ test), `scriptDispatch.ts`, `commandTimeouts.ts`, `routes/devices/softwareUpdateBatch.ts` | guarded update script opts into `hangWatch`, sets a temporary engine-derived QuietUninstallString during `winget upgrade` (restored after), prints winget's diagnostic log tail on failure; `SOFTWARE_UPDATE` in the long timeout tier |
+
+## Publishing fork agent builds through Breeze auto-update (fork)
+
+Fork agent builds reach every enrolled machine through Breeze's own auto-update, using upstream's `BINARY_SOURCE=local`
+mode: no code change on agent or server. The server signs each staged binary's update manifest with its per-deployment
+Ed25519 key; agents pin that key from the heartbeat (first key only) and verify every update against it. Windows
+self-update never checks Authenticode, so unsigned exes update fine (MSI installs and SmartScreen are a separate matter).
+
+| Path | Change |
+|---|---|
+| `scripts/fork/publish-agent.sh` | added: `scripts/fork/publish-agent.sh <X.Y.Z>` re-stamps the gitignored `.syso` with go-winres, builds agent / user-helper / watchdog / backup (windows/amd64, self-host edition) through `agent/scripts/build-edition.sh`, uploads to the server and runs the installer below. `--build-only` builds to `dist/fork-agent/<v>/` only. Needs `BREEZE_PUBLISH_SSH=user@host` (value in `internal/`) |
+| `scripts/fork/install-agent-build.sh` | added: server side. Checks SHA-256, refuses a non-newer version, keeps the previous build, swaps files into `AGENT_BINARY_DIR`, sets the VERSION file and `BREEZE_VERSION` to the new version, restarts `breeze-api` and checks all four components are registered, promoted and signed `deploy-*` |
+| `docs/ai/` | added: project docs (template), with the publish flow, rollback, env keys and decisions |
+
+**One-time server setup** (done on the dev VM 2026-12-12; `.env` backup `~/breeze/.env.bak-before-local-mode`):
+`BINARY_SOURCE=local`, absolute `AGENT_BINARY_DIR`, `VIEWER_BINARY_DIR`, `BINARY_VERSION_FILE`, `AGENT_AUTO_PROMOTE=true`.
+Stage upstream's `breeze-agent.msi` (new-machine installs, then auto-update to the fork build) and
+`breeze-viewer-windows.msi`, after checking them against the official signed `release-artifact-manifest.json`. Do NOT
+copy that manifest pair into the binaries folder, and do NOT stage upstream helper installers (re-offer loop).
+Back up the `manifest_signing_keys` row and `APP_ENCRYPTION_KEY` (losing either means re-enrolling every machine).
+
+**Versions:** upstream minor + patch 101 and up (0.132.101, 0.132.102, ...); after an upstream merge, 0.133.101.
+Agents refuse downgrades: a bad build is fixed by publishing a higher one. Rollout gates: org/partner update policy
+(manual / maintenance window) and per-org version pins.
