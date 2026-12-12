@@ -42,11 +42,12 @@ if [[ "$CURRENT" == "$VERSION" || "$(printf '%s\n%s\n' "$CURRENT" "$VERSION" | s
 fi
 
 # 3. Keep the outgoing build, then swap each file in by rename.
+#    Every file listed in SHA256SUMS is installed (windows always; linux with --with-linux).
 mkdir -p "$BIN_DIR" "$(dirname "$BIN_DIR")/previous/$CURRENT"
-for c in "${COMPONENTS[@]}"; do
-  f="breeze-$c-windows-amd64.exe"
+for f in $(awk '{sub(/^\*/, "", $2); print $2}' SHA256SUMS); do
   [[ -f "$BIN_DIR/$f" ]] && cp -p "$BIN_DIR/$f" "$(dirname "$BIN_DIR")/previous/$CURRENT/"
   cp "$f" "$BIN_DIR/.$f.new" && mv -f "$BIN_DIR/.$f.new" "$BIN_DIR/$f"
+  [[ "$f" == *linux* ]] && chmod 755 "$BIN_DIR/$f"
 done
 echo "$VERSION" > "$VERSION_FILE"
 

@@ -201,7 +201,7 @@ self-update never checks Authenticode, so unsigned exes update fine (MSI install
 
 | Path | Change |
 |---|---|
-| `scripts/fork/publish-agent.sh` | added: `scripts/fork/publish-agent.sh <X.Y.Z>` re-stamps the gitignored `.syso` with go-winres, builds agent / user-helper / watchdog / backup (windows/amd64, self-host edition) through `agent/scripts/build-edition.sh`, uploads to the server and runs the installer below. `--build-only` builds to `dist/fork-agent/<v>/` only. Needs `BREEZE_PUBLISH_SSH=user@host` (value in `internal/`) |
+| `scripts/fork/publish-agent.sh` | added: `scripts/fork/publish-agent.sh <X.Y.Z>` re-stamps the gitignored `.syso` with go-winres, builds agent / user-helper / watchdog / backup (windows/amd64, self-host edition) through `agent/scripts/build-edition.sh`, uploads to the server and runs the installer below. `--build-only` builds to `dist/fork-agent/<v>/` only; `--with-linux` adds linux amd64/arm64 (untested). macOS is not built (unsigned binaries are refused by the macOS updater). Needs `BREEZE_PUBLISH_SSH=user@host` (value in `internal/`) |
 | `scripts/fork/install-agent-build.sh` | added: server side. Checks SHA-256, refuses a non-newer version, keeps the previous build, swaps files into `AGENT_BINARY_DIR`, sets the VERSION file and `BREEZE_VERSION` to the new version, restarts `breeze-api` and checks all four components are registered, promoted and signed `deploy-*` |
 | `docs/ai/` | added: project docs (template), with the publish flow, rollback, env keys and decisions |
 

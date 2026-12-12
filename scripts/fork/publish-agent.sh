@@ -4,13 +4,16 @@
 # Breeze server running BINARY_SOURCE=local, so enrolled machines pick it up
 # through Breeze's own auto-update.
 #
-#   scripts/fork/publish-agent.sh <version> [--build-only]
+#   scripts/fork/publish-agent.sh <version> [--build-only] [--with-linux]
 #
 #   <version>     Plain X.Y.Z, higher than every agent version already on the
 #                 fleet (agents never auto-downgrade). Fork scheme: the upstream
 #                 base minor with patch 101+ (0.132.101, 0.132.102, ...), so a
 #                 fork build never shares a number with an upstream release.
 #   --build-only  Build and checksum into dist/fork-agent/<version>/, upload nothing.
+#   --with-linux  Also build linux amd64/arm64 agent, watchdog and backup. Off by default
+#                 until a Linux machine has been tested. macOS is not built: the macOS
+#                 updater refuses binaries without an Apple Developer ID signature.
 #
 # Environment (keep real values out of the repo, e.g. in internal/):
 #   BREEZE_PUBLISH_SSH   ssh target, e.g. breeze@<server>   (required unless --build-only)
@@ -28,7 +31,14 @@ set -euo pipefail
 
 VERSION="${1:-}"
 BUILD_ONLY=0
-[[ "${2:-}" == "--build-only" ]] && BUILD_ONLY=1
+WITH_LINUX=0
+for arg in "${@:2}"; do
+  case "$arg" in
+    --build-only) BUILD_ONLY=1 ;;
+    --with-linux) WITH_LINUX=1 ;;
+    *) echo "unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
 
 if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   echo "usage: $0 <X.Y.Z> [--build-only]" >&2
@@ -64,18 +74,24 @@ stamp breeze-backup      "Breeze RMM Backup Helper" breeze-backup.exe
 
 # 2. Build through the edition-aware driver (self-host, like release.yml).
 rm -rf "$OUT" && mkdir -p "$OUT"
-build() { # <component> [--windowsgui]
+build() { # <component> <goos> <goarch> [--windowsgui]
+  local ext=""; [[ "$2" == windows ]] && ext=".exe"
   bash "$AGENT/scripts/build-edition.sh" --edition self-host --component "$1" \
-    --goos windows --goarch amd64 --version "$VERSION" "${@:2}" \
-    --out "$OUT/breeze-$1-windows-amd64.exe"
+    --goos "$2" --goarch "$3" --version "$VERSION" "${@:4}" \
+    --out "$OUT/breeze-$1-$2-$3$ext"
 }
-build agent
-build user-helper --windowsgui
-build watchdog
-build backup
+build agent windows amd64
+build user-helper windows amd64 --windowsgui
+build watchdog windows amd64
+build backup windows amd64
+if [[ $WITH_LINUX -eq 1 ]]; then
+  for arch in amd64 arm64; do
+    for c in agent watchdog backup; do build "$c" linux "$arch"; done
+  done
+fi
 
 echo "$VERSION" > "$OUT/VERSION"
-(cd "$OUT" && sha256sum breeze-*.exe > SHA256SUMS)
+(cd "$OUT" && sha256sum breeze-* > SHA256SUMS)
 echo "Built $VERSION:" && cat "$OUT/SHA256SUMS"
 
 [[ $BUILD_ONLY -eq 1 ]] && exit 0
