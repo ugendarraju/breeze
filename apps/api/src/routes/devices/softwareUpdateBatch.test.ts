@@ -281,30 +281,54 @@ describe('POST /devices/:id/software/update-batch', () => {
       expect(h.queue).not.toHaveBeenCalled();
     });
 
-    it('a new Ask replaces a waiting prompt for the same package; one for other packages is left alone', async () => {
+    it('a new Ask replaces every waiting prompt (the agent holds one per device) and carries their packages over', async () => {
       const OLD = '11111111-2222-4333-8444-555555555555';
       const OTHER = '22222222-2222-4333-8444-555555555555';
-      // Calls: inventory (OBS), then the open-gate lookup.
+      // Calls: inventory (OBS), the open-gate lookup, then the existing-cancel lookup for OTHER.
       inventory((call) => (call === 0
         ? FOLDERS['OBS Studio']!
         : call === 1
           ? [
-              { id: OLD, status: 'pending', payload: { packages: [{ packageId: 'obsproject.obsstudio', name: 'OBS Studio' }] } },
-              { id: OTHER, status: 'sent', payload: { packages: [{ packageId: 'Zoom.Zoom', name: 'Zoom' }] } },
+              { id: OLD, status: 'pending', payload: { packages: [{ packageId: 'obsproject.obsstudio', name: 'OBS Studio' }], programs: ['Stale'] } },
+              { id: OTHER, status: 'sent', payload: { packages: [{ packageId: 'Zoom.Zoom', name: 'Zoom', folder: 'C:\\Program Files\\Zoom' }], programs: ['Zoom Meetings'] } },
             ]
           : []));
       h.cancel.mockResolvedValue([{ id: OLD }]);
       h.waitForResult.mockResolvedValue(detectOutput({ 'OBSProject.OBSStudio': ['Google Chrome'] }));
-      h.queue.mockResolvedValue({ command: { id: 'gate-2' } });
+      h.queue.mockImplementation(async (_d: string, type: string) => ({ command: { id: type === 'software_update_gate_cancel' ? 'cancel-1' : 'gate-2' } }));
 
       const body = await (await post({ items: [{ name: 'OBS Studio' }], mode: 'ask' })).json();
 
       expect(body).toMatchObject({ delivery: 'ask', commandId: 'gate-2' });
       expect(h.cancel).toHaveBeenCalledTimes(1);
-      expect(h.queue.mock.calls.map((c) => c[1])).toEqual(['software_update_gate']);
+      expect(h.queue.mock.calls.map((c) => c[1])).toEqual(['software_update_gate_cancel', 'software_update_gate']);
+      expect(h.queue.mock.calls[0]![2]).toEqual({ gateCommandId: OTHER });
+      expect(h.queue.mock.calls[1]![2]).toMatchObject({
+        packages: [
+          { packageId: 'OBSProject.OBSStudio', name: 'OBS Studio', folder: 'C:\\Program Files\\obs-studio' },
+          { packageId: 'Zoom.Zoom', name: 'Zoom', folder: 'C:\\Program Files\\Zoom' },
+        ],
+        programs: ['Google Chrome', 'Zoom Meetings'],
+      });
       expect(h.audit).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
-        details: expect.objectContaining({ withdrawnGates: [OLD] }),
+        details: expect.objectContaining({ withdrawnGates: [OLD, OTHER] }),
       }));
+    });
+
+    it('an Ask that needs no prompt leaves a waiting prompt for other packages alone', async () => {
+      const OTHER = '22222222-2222-4333-8444-555555555555';
+      inventory((call) => (call === 0
+        ? FOLDERS['OBS Studio']!
+        : call === 1
+          ? [{ id: OTHER, status: 'sent', payload: { packages: [{ packageId: 'Zoom.Zoom', name: 'Zoom' }] } }]
+          : []));
+      h.waitForResult.mockResolvedValue(detectOutput({ 'OBSProject.OBSStudio': [] }));
+
+      const body = await (await post({ items: [{ name: 'OBS Studio' }], mode: 'ask' })).json();
+
+      expect(body).toMatchObject({ delivery: 'script' });
+      expect(h.cancel).not.toHaveBeenCalled();
+      expect(h.queue.mock.calls.map((c) => c[1])).toEqual(['notify_user']);
     });
 
     it('reports a gate that could not be queued', async () => {

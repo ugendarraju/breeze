@@ -228,15 +228,34 @@ softwareUpdateBatchRoutes.post(
     // Close & update cancels a waiting prompt for these packages first, and a
     // new Ask replaces it (design: "A second batch"). Otherwise the old gate
     // would still fire later and close apps again for a finished update.
+    // A new gate replaces EVERY open gate: the agent holds one gate per device
+    // and cancels the old one itself, so the old gate's packages move into the
+    // new one instead of being dropped.
+    const queuesGate = requestedMode === 'ask' && blockers.length > 0;
+    let replacedGates: Array<{ id: string; payload: unknown }> = [];
     if (requestedMode === 'force' || requestedMode === 'ask') {
-      withdrawnGates = await withdrawOverlappingGates(deviceId, targets.map((t) => t.packageId), auth.user.id, device.orgId);
+      replacedGates = await withdrawOpenGates(deviceId, queuesGate ? null : targets.map((t) => t.packageId), auth.user.id, device.orgId);
+      withdrawnGates = replacedGates.map((g) => g.id);
     }
 
     // 3'. 'ask' with programs to close: one gate for the whole batch, no notice
     // (the agent's own prompt tells the user). The update follows the answer.
-    if (requestedMode === 'ask' && blockers.length > 0) {
+    if (queuesGate) {
       const now = new Date();
-      const payload = buildGatePayload(targets, blockers.flatMap((b) => b.programs), now);
+      const gateTargets = [...targets];
+      const gatePrograms = blockers.flatMap((b) => b.programs);
+      for (const old of replacedGates) {
+        let carried = false;
+        for (const pkg of gatePackagesFrom(old.payload)) {
+          if (gateTargets.some((t) => t.packageId.toLowerCase() === pkg.packageId.toLowerCase())) continue;
+          gateTargets.push(pkg);
+          carried = true;
+        }
+        // Programs are per gate, not per package: keep them only for a gate whose packages moved over.
+        const programs = (old.payload as Record<string, unknown> | null)?.programs;
+        if (carried && Array.isArray(programs)) gatePrograms.push(...programs.filter((p): p is string => typeof p === 'string'));
+      }
+      const payload = buildGatePayload(gateTargets, gatePrograms, now);
       const queued = await withDbTransaction(() =>
         queueCommandForExecution(deviceId, CommandTypes.SOFTWARE_UPDATE_GATE, payload, {
           userId: auth.user.id,
@@ -453,12 +472,18 @@ async function withdrawGate(
 }
 
 /**
- * Withdraw every open gate on the device that covers one of these packages.
- * Returns the ids withdrawn. A gate that cannot be withdrawn is logged and
- * left; its result handler still re-checks for a cancel before updating.
+ * Withdraw every open gate on the device that covers one of these packages
+ * (null: every open gate). Returns the gates withdrawn. A gate that cannot be
+ * withdrawn is logged and left; its result handler still re-checks for a
+ * cancel before updating.
  */
-async function withdrawOverlappingGates(deviceId: string, packageIds: string[], userId: string, orgId: string): Promise<string[]> {
-  const wanted = new Set(packageIds.map((id) => id.toLowerCase()));
+async function withdrawOpenGates(
+  deviceId: string,
+  packageIds: string[] | null,
+  userId: string,
+  orgId: string
+): Promise<Array<{ id: string; payload: unknown }>> {
+  const wanted = packageIds ? new Set(packageIds.map((id) => id.toLowerCase())) : null;
   const open = await db
     .select({ id: deviceCommands.id, status: deviceCommands.status, payload: deviceCommands.payload })
     .from(deviceCommands)
@@ -468,15 +493,15 @@ async function withdrawOverlappingGates(deviceId: string, packageIds: string[], 
       inArray(deviceCommands.status, ['pending', 'sent'])
     ))
     .limit(50);
-  const withdrawn: string[] = [];
+  const withdrawn: Array<{ id: string; payload: unknown }> = [];
   for (const gate of open) {
-    if (!gatePackagesFrom(gate.payload).some((p) => wanted.has(p.packageId.toLowerCase()))) continue;
+    if (wanted && !gatePackagesFrom(gate.payload).some((p) => wanted.has(p.packageId.toLowerCase()))) continue;
     const outcome = await withdrawGate(deviceId, gate.id, gate.status, userId, orgId);
     if ('error' in outcome) {
       console.warn('[softwareUpdateBatch] could not withdraw an open update prompt', { deviceId, gateCommandId: gate.id, error: outcome.error });
       continue;
     }
-    withdrawn.push(gate.id);
+    withdrawn.push({ id: gate.id, payload: gate.payload });
   }
   return withdrawn;
 }
