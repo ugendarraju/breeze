@@ -212,6 +212,35 @@ public static class BreezeRm {
     } finally { RmEndSession(h); }
     return ids;
   }
+  // Loaded modules of ANY process, 32-bit (WOW64) included. Process.Modules from a
+  // 64-bit PowerShell lists only a 32-bit process's 64-bit modules, and Restart
+  // Manager does not report loaded DLLs: a 32-bit app that loaded a plugin from the
+  // install folder (ASUS asus_framework.exe with OBS's graphics-hook32.dll) was invisible.
+  [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  [DllImport("psapi.dll")] static extern bool EnumProcessModulesEx(IntPtr h, [Out] IntPtr[] mods, uint cb, out uint needed, uint filter);
+  [DllImport("psapi.dll", CharSet = CharSet.Unicode)] static extern uint GetModuleFileNameExW(IntPtr h, IntPtr mod, System.Text.StringBuilder name, uint size);
+  public static bool LoadsUnder(int pid, string prefix) {
+    IntPtr h = OpenProcess(0x0410, false, pid);
+    if (h == IntPtr.Zero) return false;
+    try {
+      uint needed;
+      var mods = new IntPtr[1024];
+      if (!EnumProcessModulesEx(h, mods, (uint)(IntPtr.Size * mods.Length), out needed, 0x03)) return false;
+      int n = (int)(needed / (uint)IntPtr.Size);
+      if (n > mods.Length) {
+        mods = new IntPtr[n];
+        if (!EnumProcessModulesEx(h, mods, (uint)(IntPtr.Size * n), out needed, 0x03)) return false;
+        n = Math.Min(n, (int)(needed / (uint)IntPtr.Size));
+      }
+      var sb = new System.Text.StringBuilder(1024);
+      for (int i = 0; i < n; i++) {
+        sb.Length = 0;
+        if (GetModuleFileNameExW(h, mods[i], sb, (uint)sb.Capacity) > 0 && sb.ToString().StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return true;
+      }
+    } finally { CloseHandle(h); }
+    return false;
+  }
 }
 "@
   $rmReady = $true
@@ -225,7 +254,10 @@ function Get-Blockers([string]$dir) {
     if ($skip.Contains($proc.Id) -or ($protected -contains $proc.ProcessName)) { continue }
     $hit = $false
     try { if ($proc.Path -and $proc.Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $hit = $true } } catch {}
-    if (-not $hit) {
+    if (-not $hit -and $rmReady) {
+      try { if ([BreezeRm]::LoadsUnder($proc.Id, $prefix)) { $hit = $true } } catch {}
+    }
+    if (-not $hit -and -not $rmReady) {
       try {
         foreach ($m in $proc.Modules) {
           if ($m.FileName -and $m.FileName.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $hit = $true; break }
@@ -468,13 +500,29 @@ ${mode === 'force' ? FORCE_BLOCK : WAIT_BLOCK}
   # writes it only when its manifest declares a log switch. winget's own log goes to
   # its diagnostic folder (see Write-WingetDiagTail); --verbose-logs makes it useful.
   $wingetLog = Join-Path $env:SystemRoot ('Temp\\breeze-winget-' + $pkg.Id + '.log')
-  $quietSet = New-Object System.Collections.ArrayList
-  try {
-    try { Set-EngineQuietUninstall $pkg } catch { Write-Output "Could not prepare a silent uninstall for $($pkg.Name): $($_.Exception.Message)" }
-    & $wingetPath upgrade --exact --id $pkg.Id --source winget --include-unknown --silent --accept-source-agreements --accept-package-agreements --disable-interactivity --log $wingetLog --verbose-logs
-    $code = $LASTEXITCODE
-  } finally {
-    Restore-QuietUninstall $quietSet
+  # winget downloads before it installs, so a program can grab the app's files after the
+  # check above. On a failure, look again: force mode closes what it finds and retries
+  # once; wait mode reports the package as blocked by those programs.
+  $code = $null
+  $blockers = @()
+  for ($attempt = 1; $attempt -le 2; $attempt++) {
+    $quietSet = New-Object System.Collections.ArrayList
+    try {
+      try { Set-EngineQuietUninstall $pkg } catch { Write-Output "Could not prepare a silent uninstall for $($pkg.Name): $($_.Exception.Message)" }
+      & $wingetPath upgrade --exact --id $pkg.Id --source winget --include-unknown --silent --accept-source-agreements --accept-package-agreements --disable-interactivity --log $wingetLog --verbose-logs
+      $code = $LASTEXITCODE
+    } finally {
+      Restore-QuietUninstall $quietSet
+    }
+    if ($code -eq 0 -or $code -eq -1978335189) { break }
+    $blockers = @()
+    if ($pkg.Dir) { $blockers = Get-Blockers $pkg.Dir }
+${mode === 'force' ? `    if ($attempt -lt 2 -and $blockers.Count -gt 0) {
+      Write-Output "The update failed while $((Get-Labels $blockers) -join ', ') had $($pkg.Name) files open; closing them and retrying once..."
+${FORCE_BLOCK}
+      continue
+    }
+` : ''}    break
   }
   if ($code -eq 0) {
     Write-Marker ([ordered]@{ phase = 'update'; packageId = $pkg.Id; name = $pkg.Name; outcome = 'updated'; exitCode = 0; programs = @() })
@@ -482,9 +530,10 @@ ${mode === 'force' ? FORCE_BLOCK : WAIT_BLOCK}
     # 0x8A15002B: no applicable upgrade (already current).
     Write-Marker ([ordered]@{ phase = 'update'; packageId = $pkg.Id; name = $pkg.Name; outcome = 'up_to_date'; exitCode = $code; programs = @() })
   } else {
-    $after = @()
-    if ($pkg.Dir) { $after = Get-Labels (Get-Blockers $pkg.Dir) }
-    Write-Marker ([ordered]@{ phase = 'update'; packageId = $pkg.Id; name = $pkg.Name; outcome = 'failed'; exitCode = $code; programs = $after })
+    $after = Get-Labels $blockers
+    $outcome = 'failed'
+    if ($after.Count -gt 0) { $outcome = 'blocked' }
+    Write-Marker ([ordered]@{ phase = 'update'; packageId = $pkg.Id; name = $pkg.Name; outcome = $outcome; exitCode = $code; programs = $after })
     if (Test-Path -LiteralPath $wingetLog) {
       Write-Output "Last lines of the installer log ($wingetLog):"
       Get-Content -LiteralPath $wingetLog -Tail 30 -ErrorAction SilentlyContinue

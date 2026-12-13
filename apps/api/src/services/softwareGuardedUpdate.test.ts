@@ -94,6 +94,24 @@ describe('buildGuardedUpdateScript', () => {
     expect(buildGuardedUpdateScript([OBS], 'force')).toContain('Stop-Process -Id $t.Id -Force');
   });
 
+  // fork: a 32-bit app (asus_framework.exe) had OBS's graphics-hook32.dll loaded;
+  // Process.Modules from 64-bit PowerShell and Restart Manager both missed it.
+  it('detects modules loaded by 32-bit processes too', () => {
+    for (const script of [buildGuardedUpdateScript([OBS], 'wait'), buildDetectScript([OBS])]) {
+      expect(script).toContain('EnumProcessModulesEx(h, mods, (uint)(IntPtr.Size * mods.Length), out needed, 0x03)');
+      expect(script).toContain('[BreezeRm]::LoadsUnder($proc.Id, $prefix)');
+    }
+  });
+
+  it('on a failed install, force mode closes new blockers and retries once; wait mode reports them as blocking', () => {
+    const force = buildGuardedUpdateScript([OBS], 'force');
+    expect(force).toContain('for ($attempt = 1; $attempt -le 2; $attempt++)');
+    expect(force).toContain('closing them and retrying once');
+    const wait = buildGuardedUpdateScript([OBS], 'wait');
+    expect(wait).not.toContain('retrying once');
+    expect(wait).toContain("if ($after.Count -gt 0) { $outcome = 'blocked' }");
+  });
+
   it('upgrades each exact id from the winget source only', () => {
     const script = buildGuardedUpdateScript([OBS, ZOOM], 'wait');
     expect(script).toContain('upgrade --exact --id $pkg.Id --source winget');
@@ -116,7 +134,7 @@ describe('buildGuardedUpdateScript', () => {
     expect(script).toContain("Join-Path $env:TEMP 'WinGet\\defaultState'");
     expect(script).toContain("Join-Path $env:SystemRoot 'SystemTemp\\WinGet\\defaultState'");
     expect(script).toContain("-Filter 'WinGet-*.log'");
-    expect(script).toMatch(/Write-Marker[^\n]*outcome = 'failed'[\s\S]*Write-WingetDiagTail\n/);
+    expect(script).toMatch(/Write-Marker[^\n]*outcome = \$outcome[\s\S]*Write-WingetDiagTail\n/);
     // single backslashes reach PowerShell
     expect(script).not.toContain('\\\\');
   });
