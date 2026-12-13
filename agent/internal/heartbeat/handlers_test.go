@@ -162,6 +162,9 @@ var allCommandTypes = []string{
 
 	// handlers_encryption.go init()
 	tools.CmdEncryptionCollectKeys, tools.CmdEncryptionRotateKey,
+
+	// handlers_software_gate.go init()
+	tools.CmdSoftwareUpdateGate, tools.CmdSoftwareUpdateGateCancel,
 }
 
 func TestHandlerRegistryCompleteness(t *testing.T) {

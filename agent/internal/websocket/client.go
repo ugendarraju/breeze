@@ -1111,6 +1111,13 @@ func (c *Client) processCommand(cmd Command) {
 		log.Info("command result handed to another process; not sending it", "commandId", cmd.ID, "commandType", cmd.Type)
 		return
 	}
+	// "deferred" (tools.StatusDeferred) is not a result: the handler took the
+	// command and delivers its one result later itself (software_update_gate).
+	// The server's schema would reject it, and nothing is owed now.
+	if result.Status == "deferred" {
+		log.Debug("command result deferred by its handler", "commandId", cmd.ID)
+		return
+	}
 
 	// W09 (#8148, D11): with no socket held, a result queued in memory would
 	// wait out the reconnect window (30 s by default, up to 300 s) or a drain

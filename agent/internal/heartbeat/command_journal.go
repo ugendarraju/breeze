@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/breeze-rmm/agent/internal/remote/tools"
 	"github.com/breeze-rmm/agent/internal/websocket"
 )
 
@@ -105,8 +106,12 @@ func commandJournalDir(outboxRoot string) string {
 // and, for an SNMP poll, a false failure recorded. Session-bound ephemeral
 // commands are excluded even with a UUID id: their session dies with the
 // process, and they are far too frequent to cost a disk write each.
+//
+// software_update_gate is excluded too: it answers hours later from its own
+// ledger (internal/softwaregate), which re-arms it after a restart. A journal
+// entry would instead report it failed on the next start.
 func journalable(cmd Command) bool {
-	if isEphemeralCommand(cmd.Type) || !safeOutboxFilenameID(cmd.ID) {
+	if isEphemeralCommand(cmd.Type) || cmd.Type == tools.CmdSoftwareUpdateGate || !safeOutboxFilenameID(cmd.ID) {
 		return false
 	}
 	_, err := uuid.Parse(cmd.ID)

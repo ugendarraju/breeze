@@ -66,6 +66,7 @@ import (
 	"github.com/breeze-rmm/agent/internal/secmem"
 	"github.com/breeze-rmm/agent/internal/security"
 	"github.com/breeze-rmm/agent/internal/sessionbroker"
+	"github.com/breeze-rmm/agent/internal/softwaregate"
 	"github.com/breeze-rmm/agent/internal/state"
 	"github.com/breeze-rmm/agent/internal/tcc"
 	"github.com/breeze-rmm/agent/internal/terminal"
@@ -602,6 +603,9 @@ type Heartbeat struct {
 	backupBinaryPath          string
 	rollbackController        rollbackController
 	rebootMgr                 *patching.RebootManager
+	// softwareGate asks the user before a Software tab update closes apps
+	// (software_update_gate; handlers_software_gate.go).
+	softwareGate *softwaregate.Manager
 	// recoveryMarkerVal (W04a) is guarded by mu like the other single-value
 	// fields above (see lifecycleMode()); read every beat by
 	// recoveryMarker() and cleared once the server acks it.
@@ -1711,6 +1715,7 @@ func NewWithVersion(cfg *config.Config, version string, token *secmem.SecureStri
 	if card := h.newRestartCard(); card != nil {
 		h.rebootMgr.SetRestartSurface(card)
 	}
+	h.softwareGate = h.newSoftwareGate()
 
 	// Set backup binary path for IPC forwarding to breeze-backup helper
 	h.backupBinaryPath = cfg.BackupBinaryPath
@@ -2534,6 +2539,10 @@ func (h *Heartbeat) Start() {
 	h.startPamReconciliationRetryLoop()
 	// #8971: deliver the user's PAM declines to the server (outbox drain).
 	go h.runPamWithdrawDrain()
+	// Resume a software update gate that was waiting when the agent stopped.
+	if h.softwareGate != nil {
+		h.softwareGate.Rearm()
+	}
 
 	// #8318 — know whether a staged reattach set is on disk before the
 	// credential and certificate work below starts, so none of it runs on an
@@ -2999,6 +3008,10 @@ func (h *Heartbeat) Stop() {
 		}
 		if h.rebootMgr != nil {
 			h.rebootMgr.Stop()
+		}
+		if h.softwareGate != nil {
+			// Exits without answering, so the next start re-arms the gate.
+			h.softwareGate.Stop()
 		}
 		if h.monitor != nil {
 			h.monitor.Stop()
@@ -7947,6 +7960,11 @@ func (h *Heartbeat) processCommand(cmd Command) {
 		log.Info("command result handed to another process; not submitting it", logging.KeyCommandID, cmd.ID)
 		return
 	}
+	if result.Status == tools.StatusDeferred {
+		// The handler delivers the real result later (software_update_gate).
+		h.commandJournal.End(cmd.ID)
+		return
+	}
 
 	// Submit result back to API
 	if err := h.submitCommandResult(cmd.ID, result); err != nil {
@@ -8093,7 +8111,7 @@ func (h *Heartbeat) HandleCommand(wsCmd websocket.Command) websocket.CommandResu
 	// armed, so the journal entry survives, and nothing is submitted here; the
 	// websocket client drops the marker it is returned.
 	handedOff := result.Status == tools.StatusResultHandedOff
-	if executed && result.Status != "duplicate" && !handedOff {
+	if executed && result.Status != "duplicate" && !handedOff && result.Status != tools.StatusDeferred {
 		// This delivery ran the command, so its hand-off (the websocket
 		// client's OnResultHandedOff, right after this returns) is the one
 		// that clears the journal entry (#8296).
@@ -8102,7 +8120,7 @@ func (h *Heartbeat) HandleCommand(wsCmd websocket.Command) websocket.CommandResu
 
 	wsResult := toWSCommandResult(cmd.ID, result)
 
-	if result.Status != "duplicate" && !handedOff && !isEphemeralCommand(cmd.Type) && !isWSDirectOnlyCommand(cmd.Type) {
+	if result.Status != "duplicate" && !handedOff && result.Status != tools.StatusDeferred && !isEphemeralCommand(cmd.Type) && !isWSDirectOnlyCommand(cmd.Type) {
 		go func() {
 			if err := h.submitCommandResult(cmd.ID, result); err != nil {
 				log.Error("failed to submit command result", logging.KeyCommandID, cmd.ID, "error", err.Error())
@@ -8324,7 +8342,8 @@ func (h *Heartbeat) inFlightCommandStats(now time.Time) (inFlight, overdue int) 
 // script has already finished on its own.
 func isLifecycleCommand(cmdType string) bool {
 	switch cmdType {
-	case tools.CmdScriptCancel, tools.CmdScriptListRunning, tools.CmdNetworkDiagnosticCancel:
+	case tools.CmdScriptCancel, tools.CmdScriptListRunning, tools.CmdNetworkDiagnosticCancel,
+		tools.CmdSoftwareUpdateGateCancel:
 		return true
 	}
 	return false

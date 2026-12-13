@@ -311,11 +311,22 @@ const (
 	// elevation request the user handed to IT. Claimable only by agents that
 	// report pamUserNotifyProtocolVersion 1.
 	CmdPamRequestNotify = "pam_request_notify"
+
+	// Software tab "ask the user before closing apps" gate (wave 1). The gate
+	// answers once, later: see internal/softwaregate and StatusDeferred.
+	CmdSoftwareUpdateGate       = "software_update_gate"
+	CmdSoftwareUpdateGateCancel = "software_update_gate_cancel"
 )
 
 // StatusResultHandedOff is the internal marker for a result another process
 // will report; see wire.ResultStatusHandedOff. Delivery paths drop it.
 const StatusResultHandedOff = wire.ResultStatusHandedOff
+
+// StatusDeferred is an agent-internal result status: the handler accepted the
+// command and will deliver its one real result later, on its own goroutine.
+// It is never sent to the server (heartbeat processCommand / HandleCommand and
+// the websocket client all drop it).
+const StatusDeferred = "deferred"
 
 // CommandResult represents the result of a command execution
 type CommandResult struct {
