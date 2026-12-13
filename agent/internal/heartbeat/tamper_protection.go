@@ -65,7 +65,12 @@ func (h *Heartbeat) SendTamperEvents(ctx context.Context, events []tamperguard.E
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("tamper-events returned %d: %s", resp.StatusCode, string(msg))
+		err := fmt.Errorf("tamper-events returned %d: %s", resp.StatusCode, string(msg))
+		switch resp.StatusCode {
+		case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+			return fmt.Errorf("%w: %v", tamperguard.ErrRejected, err)
+		}
+		return err
 	}
 	return nil
 }

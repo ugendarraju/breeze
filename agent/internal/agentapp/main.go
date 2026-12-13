@@ -564,12 +564,6 @@ func shutdownAgent(comps *agentComponents) {
 		comps.tamperCancel()
 	}
 
-	// fork: send a tamper report spooled for this stop (noteTamperStop) while
-	// the transport is still up. Nothing pending means no request.
-	if comps.tamperGuard != nil {
-		clock.runCtx("tamper report", tamperReportBudget, 0, comps.tamperGuard.Flush)
-	}
-
 	// Write stopping state so the watchdog knows shutdown is intentional.
 	statePath := state.PathInDir(config.ConfigDir())
 	if err := state.Write(statePath, &state.AgentState{
@@ -600,6 +594,13 @@ func shutdownAgent(comps *agentComponents) {
 				})
 			})
 		}
+	}
+
+	// fork: send a tamper report spooled for this stop (noteTamperStop),
+	// after the stopping state and the watchdog notify, while the transport
+	// is still up. Nothing pending means no request.
+	if comps.tamperGuard != nil {
+		clock.runCtx("tamper report", tamperReportBudget, 0, comps.tamperGuard.Flush)
 	}
 
 	// The optional, platform/config-dependent component stops share a

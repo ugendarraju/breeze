@@ -41,8 +41,9 @@ import (
 // checked that the sum actually fit under the cap.
 const (
 	// shutdownBudget caps every timed stage in shutdownAgent, combined. The
-	// nominal stage budgets below sum to 18s, leaving slack before the clamp
-	// starts truncating real work (asserted, not asserted-in-prose, by
+	// nominal stage budgets below sum to 20s (18s upstream + the fork's 2s
+	// tamper report, which only takes time when a report is pending)
+	// before the clamp starts truncating real work (asserted, not asserted-in-prose, by
 	// TestShutdownStageBudgetsFitShutdownBudget).
 	shutdownBudget = 20 * time.Second
 

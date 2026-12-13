@@ -9,6 +9,7 @@ package tamperguard
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -49,7 +50,15 @@ type Platform interface {
 }
 
 // Sender delivers events to the API; nil error means the server took them.
+// An error wrapping ErrRejected means the server refused the batch for good.
 type Sender func(ctx context.Context, events []Event) error
+
+// ErrRejected marks a batch the server refused as invalid (4xx other than
+// auth/rate limits): retrying it would fail forever.
+var ErrRejected = errors.New("tamper events rejected")
+
+// MaxEventsPerSend matches the API's per-request limit.
+const MaxEventsPerSend = 20
 
 // Guard applies and watches the lock in the agent process.
 type Guard struct {
@@ -277,7 +286,17 @@ func (g *Guard) Flush(ctx context.Context) {
 	if len(pending) == 0 {
 		return
 	}
+	if len(pending) > MaxEventsPerSend {
+		pending = pending[:MaxEventsPerSend] // the rest go on the next tick
+	}
 	if err := g.send(ctx, pending); err != nil {
+		if errors.Is(err, ErrRejected) {
+			// The server will never take this batch; drop it so it cannot
+			// jam the spool.
+			log.Warn("tamper events rejected by the server; dropped", "count", len(pending), "error", err.Error())
+			AckEvents(len(pending))
+			return
+		}
 		log.Warn("tamper events not sent; kept for the next try", "count", len(pending), "error", err.Error())
 		return
 	}

@@ -5,6 +5,7 @@ package tamperguard
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -322,5 +323,34 @@ func TestSpoolIsCapped(t *testing.T) {
 	}
 	if n := len(PendingEvents()); n != maxSpoolEvents {
 		t.Fatalf("spool len %d", n)
+	}
+}
+
+func TestFlushSendsAtMostTheAPILimit(t *testing.T) {
+	useTempDir(t)
+	var batches []int
+	g := New(newFake(), func(_ context.Context, ev []Event) error {
+		batches = append(batches, len(ev))
+		return nil
+	})
+	for i := 0; i < 25; i++ {
+		AppendEvents(Event{Kind: KindDACLAltered})
+	}
+	g.Flush(context.Background())
+	g.Flush(context.Background())
+	if len(batches) != 2 || batches[0] != MaxEventsPerSend || batches[1] != 5 || len(PendingEvents()) != 0 {
+		t.Fatalf("batches=%v pending=%d", batches, len(PendingEvents()))
+	}
+}
+
+func TestRejectedBatchIsDropped(t *testing.T) {
+	useTempDir(t)
+	g := New(newFake(), func(context.Context, []Event) error {
+		return fmt.Errorf("400: %w", ErrRejected)
+	})
+	AppendEvents(Event{Kind: KindDACLAltered})
+	g.Flush(context.Background())
+	if len(PendingEvents()) != 0 {
+		t.Fatal("a rejected batch must not jam the spool")
 	}
 }

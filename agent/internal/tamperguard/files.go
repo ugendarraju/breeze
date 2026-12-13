@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/breeze-rmm/agent/internal/atomicrename"
 	"github.com/breeze-rmm/agent/internal/config"
 	"github.com/breeze-rmm/agent/internal/logging"
 )
@@ -105,7 +106,9 @@ func writeJSON(name string, v any) error {
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, p); err != nil {
+	// atomicrename.Replace: the watchdog and the agent read these files while
+	// the other writes them (see state.go for why plain rename is not enough).
+	if err := atomicrename.Replace(tmp, p); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}

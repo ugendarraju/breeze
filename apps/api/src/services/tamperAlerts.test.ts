@@ -66,7 +66,7 @@ describe('tamper alerts (fork)', () => {
   it('prefers the display name', async () => {
     deviceRows.push({ hostname: 'DESKTOP-X1', displayName: 'Reception PC' });
     await raiseTamperAlert(DEVICE, [EVENT]);
-    expect(vi.mocked(createSourcedAlert).mock.calls[0]?.[0].title).toBe('Breeze agent tampering on Reception PC');
+    expect(vi.mocked(createSourcedAlert).mock.calls[0]?.[0]?.title).toBe('Breeze agent tampering on Reception PC');
   });
 
   it('joins a recent open tamper alert instead of raising another', async () => {

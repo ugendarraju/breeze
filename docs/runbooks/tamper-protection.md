@@ -21,7 +21,7 @@ SYSTEM) and SCM recovery actions.
 
 **It deters; it does not stop a determined admin.** An admin can take ownership of the service and rewrite the DACL,
 kill the process (SeDebug), edit the Services registry key (applies at reboot), get SYSTEM (PsExec) or run
-`msiexec /x`. Each of these is reported, not prevented. Out of scope in v1: an uninstall code (needs a fork-built MSI
+`msiexec /x`. Each of these is reported, not prevented. An admin can also write to `ProgramData\Breeze` (SYSTEM + Administrators): within one 60 s tick they could flip `enabled` in `tamper-protection.json`, forge an expected-stop marker before a kill, or delete the unsent event spool. A Breeze script that runs `sc stop BreezeAgent` as SYSTEM, or an MSI upgrade pushed by a technician, also raises an alert. Out of scope in v1: an uninstall code (needs a fork-built MSI
 custom action), the binary's file ACL (Administrators keep full control).
 
 ## Turning it on (dev gate)
