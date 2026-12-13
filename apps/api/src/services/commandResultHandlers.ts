@@ -1475,10 +1475,9 @@ async function handleScriptResultThenRefreshAfterUpdate(params: Parameters<Comma
 
 /** fork: a plain software_update that succeeded refreshes the device's inventory. */
 async function handleSoftwareUpdateResult({ command, result, resolvedDeviceId }: Parameters<CommandResultHandler>[0]): Promise<void> {
-  if (isFinishedSoftwareUpdate(command, result.status)) {
-    scheduleInventoryRefreshAfterUpdate(resolvedDeviceId);
-    scheduleRestartNoticeAfterUpdate(resolvedDeviceId);
-  }
+  if (isFinishedSoftwareUpdate(command, result.status)) scheduleInventoryRefreshAfterUpdate(resolvedDeviceId);
+  // Any finished update re-checks the restart notice: a failed one may be the last of a batch.
+  if (command.type === CommandTypes.SOFTWARE_UPDATE) scheduleRestartNoticeAfterUpdate(resolvedDeviceId);
 }
 
 /**

@@ -69,6 +69,11 @@ describe('scheduleInventoryRefreshAfterUpdate', () => {
 });
 
 describe('restart notice', () => {
+  it('tags notices with a kind that survives the title/body erasure', async () => {
+    const mod = await import('./softwareUpdateInventoryRefresh');
+    expect(mod.RESTART_NOTICE_KIND).toBe('software_update_restart');
+  });
+
   it('names what was updated, once each, and asks for a restart', async () => {
     const { buildRestartNotice } = await import('./softwareUpdateInventoryRefresh');
     expect(buildRestartNotice(['OBS Studio']).body).toBe('OBS Studio was updated. Please save your work and restart your computer to finish.');

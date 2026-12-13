@@ -107,11 +107,20 @@ describe('buildGuardedUpdateScript', () => {
   // within a second of each close, so force mode never got past it.
   it('force mode also closes the launcher of a blocker that comes back, never a service or Windows', () => {
     const force = buildGuardedUpdateScript([OBS], 'force');
-    expect(force).toContain('if (-not $bp -or -not $stoppedPaths.Contains($bp)) { continue }');
+    // only real blockers, and only a launcher instance already seen starting a closed copy
+    expect(force).toContain('foreach ($b in $blockers) {');
+    expect(force).toContain('$closedLaunchers.Contains($key)');
     expect(force).toContain('$l = Get-Launcher $b.Id');
     expect(force).toContain('Get-CimInstance Win32_Service -Filter "ProcessId=$($par.ProcessId)"');
     expect(force).toContain('$par.SessionId -eq 0');
     expect(buildGuardedUpdateScript([OBS], 'wait')).not.toContain('Get-Launcher $b.Id');
+  });
+
+  it('never closes Breeze, and never every copy of a shared WebView2 runtime', () => {
+    const force = buildGuardedUpdateScript([OBS], 'force');
+    expect(force).toMatch(/\$protected = @\([^)]*'breeze-agent'[^)]*'Breeze Helper'[^)]*'breeze-user-helper'/);
+    expect(force).toContain("$sharedRuntimes = @('msedgewebview2')");
+    expect(force).toContain('Where-Object { $sharedRuntimes -notcontains $_.ProcessName }');
   });
 
   // fork: OBS's installer also checks %ProgramData%\\obs-studio-hook\\graphics-hook*.dll.

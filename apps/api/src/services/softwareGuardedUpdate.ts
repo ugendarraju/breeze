@@ -170,7 +170,10 @@ export function summarizeUpdateError(text: string | null | undefined): string {
 
 /** Shared helpers: blocker detection (never the script, its parents, or core Windows processes). */
 const COMMON = `$ErrorActionPreference = 'Continue'
-$protected = @('System','Idle','Registry','smss','csrss','wininit','winlogon','services','lsass','svchost','dwm','fontdrvhost','MsMpEng','explorer','sihost','ctfmon')
+$protected = @('System','Idle','Registry','smss','csrss','wininit','winlogon','services','lsass','svchost','dwm','fontdrvhost','MsMpEng','explorer','sihost','ctfmon','breeze-agent','breeze-helper','Breeze Helper','breeze-user-helper','breeze-desktop-helper','breeze-watchdog','breeze-backup')
+# Shared runtimes many apps host (Teams, new Outlook, Widgets, the Breeze tray): close only
+# the instances that hold the files, never every copy on the PC.
+$sharedRuntimes = @('msedgewebview2')
 $skip = New-Object 'System.Collections.Generic.HashSet[int]'
 $cur = $PID
 for ($i = 0; $i -lt 16 -and $cur; $i++) {
@@ -310,6 +313,13 @@ function Get-Launcher([int]$id) {
   return $null
 }
 
+# Identifies one run of a program: a PID can be reused, a PID plus start time cannot.
+function Get-InstanceKey($proc) {
+  $start = ''
+  try { $start = $proc.StartTime.Ticks } catch {}
+  return "$($proc.Id)|$start"
+}
+
 function Get-Labels($procs) {
   $labels = @()
   foreach ($p in $procs) {
@@ -348,8 +358,9 @@ exit 0
  * never widened to all their instances.
  */
 const FORCE_BLOCK = `    $stoppedPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $closedLaunchers = New-Object 'System.Collections.Generic.HashSet[string]'
     for ($round = 1; $round -le 4 -and $blockers.Count -gt 0; $round++) {
-      $paths = @($blockers | ForEach-Object { try { $_.Path } catch { $null } } | Where-Object { $_ -and -not $_.StartsWith($env:SystemRoot, [StringComparison]::OrdinalIgnoreCase) } | Sort-Object -Unique)
+      $paths = @($blockers | Where-Object { $sharedRuntimes -notcontains $_.ProcessName } | ForEach-Object { try { $_.Path } catch { $null } } | Where-Object { $_ -and -not $_.StartsWith($env:SystemRoot, [StringComparison]::OrdinalIgnoreCase) } | Sort-Object -Unique)
       $targets = @($blockers)
       if ($paths.Count -gt 0) {
         foreach ($p in Get-Process) {
@@ -359,16 +370,21 @@ const FORCE_BLOCK = `    $stoppedPaths = New-Object 'System.Collections.Generic.
           if ($pp -and ($paths -contains $pp)) { $targets += $p }
         }
       }
-      # A blocker that is back after being closed has a launcher restarting it
-      # (ASUS ArmourySocketServer relaunched asus_framework within a second): close that too.
-      foreach ($b in @($targets)) {
+      # A blocker that is back after being closed, started again by the very program
+      # instance that started the copy we closed, has a launcher restarting it (ASUS
+      # ArmourySocketServer relaunched asus_framework): close that launcher too. A copy
+      # reopened from somewhere else (the user clicking a link in Outlook) never qualifies.
+      foreach ($b in $blockers) {
         $bp = $null
         try { $bp = $b.Path } catch {}
-        if (-not $bp -or -not $stoppedPaths.Contains($bp)) { continue }
         $l = Get-Launcher $b.Id
-        if ($l -and -not ($targets | Where-Object { $_.Id -eq $l.Id })) {
+        if (-not $l) { continue }
+        $key = Get-InstanceKey $l
+        if ($bp -and $stoppedPaths.Contains($bp) -and $closedLaunchers.Contains($key) -and -not ($targets | Where-Object { $_.Id -eq $l.Id })) {
           $targets += $l
           Write-Output "$($b.ProcessName) came back after being closed; also closing $($l.ProcessName) (PID $($l.Id)), which restarts it"
+        } else {
+          [void]$closedLaunchers.Add($key)
         }
       }
       foreach ($t in $targets) {
@@ -384,6 +400,12 @@ const FORCE_BLOCK = `    $stoppedPaths = New-Object 'System.Collections.Generic.
       }
       Start-Sleep -Seconds 3
       $blockers = Get-Blockers $pkg.Dir
+      # Launchers can take several seconds to bring a closed program back (ASUS
+      # ArmourySocketServer took more than 3): look once more before calling it clear.
+      if ($blockers.Count -eq 0 -and $stoppedPaths.Count -gt 0) {
+        Start-Sleep -Seconds 8
+        $blockers = Get-Blockers $pkg.Dir
+      }
     }`;
 
 /** 'wait': poll until the user has closed the blockers or the shared deadline passes. */

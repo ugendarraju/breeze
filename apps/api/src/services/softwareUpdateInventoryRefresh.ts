@@ -76,7 +76,9 @@ export function scheduleInventoryRefreshAfterUpdate(deviceId: string): void {
 
 export const RESTART_NOTICE_TITLE = 'Restart to finish updates';
 /** Updates older than this never trigger a restart notice. */
-const RESTART_LOOKBACK_MS = 12 * 60 * 60_000;
+const RESTART_LOOKBACK_MS = 2 * 60 * 60_000;
+/** Tags our notices: notify_user title and body are erased once delivered. */
+export const RESTART_NOTICE_KIND = 'software_update_restart';
 const RESTART_NOTICE_DELIVER_WITHIN_MS = 60 * 60_000;
 
 /** The notice text for the packages that were updated. */
@@ -101,7 +103,9 @@ export function updatedNames(command: { type: string; status: string; payload: u
 /**
  * fork: once every software update queued for the device has finished, ask the
  * person at it to restart, naming what was updated since the last such notice.
- * Updates still pending or running hold the notice back, so a batch gets one.
+ * Updates still pending or running hold the notice back, so a batch gets one;
+ * any finished update (failed ones too) re-checks, so a failing sibling can't
+ * swallow it. Only updates from the last couple of hours count.
  */
 export function scheduleRestartNoticeAfterUpdate(deviceId: string): void {
   runAfterDbContextCommit('software.update.restart_notice', async () => {
@@ -126,7 +130,7 @@ export function scheduleRestartNoticeAfterUpdate(deviceId: string): void {
             eq(deviceCommands.deviceId, deviceId),
             eq(deviceCommands.type, CommandTypes.NOTIFY_USER),
             gte(deviceCommands.createdAt, since),
-            sql`${deviceCommands.payload}->>'title' = ${RESTART_NOTICE_TITLE}`
+            sql`${deviceCommands.payload}->>'kind' = ${RESTART_NOTICE_KIND}`
           ))
           .orderBy(desc(deviceCommands.createdAt))
           .limit(1);
@@ -144,7 +148,7 @@ export function scheduleRestartNoticeAfterUpdate(deviceId: string): void {
         const queued = await queueCommandForExecution(
           deviceId,
           CommandTypes.NOTIFY_USER,
-          { title: notice.title, body: notice.body, urgency: 'normal' },
+          { title: notice.title, body: notice.body, urgency: 'normal', kind: RESTART_NOTICE_KIND },
           { preferHeartbeat: false, offlinePolicy: { kind: 'queue', deliverWithinMs: RESTART_NOTICE_DELIVER_WITHIN_MS } }
         );
         if (!queued.command) console.warn('[softwareUpdate] restart notice not queued', { deviceId, error: queued.error });
