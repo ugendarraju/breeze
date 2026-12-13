@@ -27,6 +27,7 @@ export const PATH_FIELDS: Record<string, Classification> = {
   'file_operations.newPath': SAFE,
   'analyze_disk_usage.path': SAFE,
   'disk_cleanup.path': SAFE,
+  'create_network_share.path': SAFE,
   'remediate_sensitive_data.quarantineDir': SAFE,
   'ioc_hunt.paths': {
     kind: 'exempt',

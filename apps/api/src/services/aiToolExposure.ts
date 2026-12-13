@@ -144,6 +144,11 @@ export const AGENT_HUMAN_ONLY_TOOLS = new Set<string>([
   // Diagnostic read grants are bound to a human session or an MCP credential
   // (services/diagnosticAccess/grants.ts beneficiaryOf); an operator agent can
   // never request, hold, use or revoke one.
+  // Windows SMB shares (aiToolsNetworkShare.ts): opening a folder to the
+  // network is done when a person asks for it, in chat or Breeze Assist; an
+  // operator agent never proposes one (v1).
+  'create_network_share',
+  'remove_network_share',
   'request_diagnostic_access',
   'list_diagnostic_access_grants',
   'revoke_diagnostic_access',

@@ -60,6 +60,7 @@ export const WISP_NON_FOCAL_TOOLS: ReadonlySet<string> = new Set([
   'configure_network_baseline',
   'configure_vault',
   'create_incident',
+  'create_network_share',
   'create_operator_task', // W16 PR A (#6786): agent-human-only and never delegable, so a Wisp session never calls it
   'create_remote_session',
   'create_watch',
@@ -379,6 +380,7 @@ export const WISP_NON_FOCAL_TOOLS: ReadonlySet<string> = new Set([
   'remediate_vulnerability',
   'remember',
   'remove_configuration_policy_assignment',
+  'remove_network_share',
   'request_diagnostic_access',
   'request_elevation',
   'reset_monitor_escalation',

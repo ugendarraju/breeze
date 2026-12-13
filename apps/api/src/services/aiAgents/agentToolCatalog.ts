@@ -139,6 +139,10 @@ export const TOOL_CAPABILITY: Readonly<Record<string, AgentCapabilityId>> = {
   file_operations: 'files_disk',
   disk_cleanup: 'files_disk',
   analyze_disk_usage: 'files_disk',
+  // Mapped because every registered tool must be; unreachable for agents
+  // through AGENT_HUMAN_ONLY_TOOLS (sharing a folder is a person's request).
+  create_network_share: 'files_disk',
+  remove_network_share: 'files_disk',
   // Deliberately NOT added to any AGENT_KIND_PRESETS default (spec §9.3 item
   // 7): an operator turns this on per agent, on purpose. `triage` and
   // `helpdesk` ship with `disk_cleanup:execute` because a previewed,

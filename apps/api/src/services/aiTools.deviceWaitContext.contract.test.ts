@@ -61,6 +61,8 @@ const DEVICE_WAIT_TOOLS: Readonly<Record<string, WaitEntry>> = {
   // ---- self-managed: can exceed the production timeout --------------------
   run_script: { file: 'aiToolsScripts.ts', disposition: 'self-managed', maxWaitMs: 10 * 60_000 }, // 60 s × ≤10 devices
   take_screenshot: { file: 'aiToolsRemote.ts', disposition: 'self-managed', maxWaitMs: 120_000 },
+  create_network_share: { file: 'aiToolsNetworkShare.ts', disposition: 'self-managed', maxWaitMs: 90_000 },
+  remove_network_share: { file: 'aiToolsNetworkShare.ts', disposition: 'self-managed', maxWaitMs: 90_000 },
   analyze_screen: { file: 'aiToolsRemote.ts', disposition: 'self-managed', maxWaitMs: 120_000 },
   computer_control: { file: 'aiToolsRemote.ts', disposition: 'self-managed', maxWaitMs: 120_000 },
   network_discovery: { file: 'aiToolsNetwork.ts', disposition: 'self-managed', maxWaitMs: 120_000 },

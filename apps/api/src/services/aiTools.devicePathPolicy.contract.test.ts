@@ -79,6 +79,9 @@ function inputFor(tool: string, path: string): Record<string, unknown> {
     case 'disk_cleanup': return { deviceId: DEV, action: 'preview', path };
     case 'execute_command': return { deviceId: DEV, commandType: 'file_read', payload: { path } };
     case 'remediate_sensitive_data': return { findingIds: [FINDING], action: 'quarantine', quarantineDir: path };
+    // A share takes a folder, and ProgramData is refused by the share's own schema rule, so the
+    // system-path case uses an ordinary data folder.
+    case 'create_network_share': return { deviceId: DEV, path: path === SYSTEM ? 'D:\\Shared\\Logs' : path.replace(/\\[^\\]+\.docx$/, ''), shareName: 'test' };
     default: throw new Error(`no fixture for ${tool}`);
   }
 }
@@ -89,6 +92,7 @@ function offInputFor(tool: string): Record<string, unknown> {
     case 'request_diagnostic_access': return { deviceId: DEV, paths: [{ path: SYSTEM, recursive: false }], purpose: 'read the vendor log' };
     case 'diagnostic_list_directory': return { deviceId: DEV, path: SYSTEM };
     case 'diagnostic_read_file': return { deviceId: DEV, path: `${SYSTEM}\\app.log` };
+    case 'create_network_share': return { deviceId: DEV, path: 'D:\\Shared', shareName: 'test' };
     default: throw new Error(`no fixture for ${tool}`);
   }
 }
@@ -115,7 +119,7 @@ beforeEach(() => {
 
 describe('the policy table', () => {
   it('covers every non-exempt PATH_FIELDS tool and nothing else', () => {
-    expect(POLICY_TOOLS.sort()).toEqual(['analyze_disk_usage', 'disk_cleanup', 'execute_command', 'file_operations', 'remediate_sensitive_data']);
+    expect(POLICY_TOOLS.sort()).toEqual(['analyze_disk_usage', 'create_network_share', 'disk_cleanup', 'execute_command', 'file_operations', 'remediate_sensitive_data']);
     expect(safePathFieldsFor('file_operations').sort()).toEqual(['newPath', 'path']);
     expect(safePathFieldsFor('execute_command')).toEqual(['payload.path']);
     expect(safePathFieldsFor('request_diagnostic_access')).toEqual([]);

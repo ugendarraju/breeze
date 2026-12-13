@@ -55,6 +55,14 @@ export function buildHelperSystemPrompt(ctx: HelperContext): string {
   if (tools.includes('file_operations')) {
     capabilities.push('- You can browse and read files on this computer');
   }
+  if (tools.includes('create_network_share')) {
+    capabilities.push(
+      '- You can share an existing folder on the network (Windows only) and stop sharing it. Share read-only unless the person asks for more. '
+      + 'Before giving Everyone, Authenticated Users or Users change or full access, explain plainly that anyone who can reach this computer could change or delete the files, '
+      + 'and set broadWriteAcknowledged only after they say yes. Tell them IT must approve the request first. '
+      + 'Afterwards give them the \\\\computer\\share path, repeat any warning from the result, and mention that the folder\'s own NTFS permissions still limit access unless they asked to change those too.',
+    );
+  }
   if (tools.includes('disk_cleanup')) {
     capabilities.push('- You can analyze and clean up disk space');
   }

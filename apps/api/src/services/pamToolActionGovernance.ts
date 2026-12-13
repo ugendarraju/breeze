@@ -44,6 +44,29 @@ export interface ToolActionParams {
   riskTier: number;
   /** Helper identity — the device hostname. */
   subjectUsername: string;
+  /**
+   * What the call does, in words (the guardrail's approval description). It
+   * is appended to `reason`, the text the Privileged Access page shows, so
+   * the approver sees the action and its risk rather than only a tool name.
+   */
+  summary?: string;
+  /**
+   * The call must be decided by a person: an `auto_approve` rule leaves it
+   * pending instead (an `auto_deny` rule still denies it). Set for calls whose
+   * risk a broad tier rule was not written for, such as a network share that
+   * gives Everyone write access.
+   */
+  requireHumanDecision?: boolean;
+}
+
+const SUMMARY_MAX_CHARS = 600;
+
+/** The `reason` text stored on the elevation request and shown on /pam. */
+export function toolActionReason(params: Pick<ToolActionParams, 'toolName' | 'riskTier' | 'summary'>): string {
+  const base = `Breeze Assist requested AI tool '${params.toolName}' (tier ${params.riskTier})`;
+  const summary = params.summary?.trim();
+  if (!summary) return base;
+  return `${base}: ${summary.length > SUMMARY_MAX_CHARS ? `${summary.slice(0, SUMMARY_MAX_CHARS)}…` : summary}`;
 }
 
 type DbExecutor = Pick<typeof db, 'update'>;
@@ -123,7 +146,8 @@ async function decideInContext(params: ToolActionParams): Promise<ToolActionDeci
 
   // 'ignore' has no suppress semantics for a tool action (the action must be
   // decided one way or the other) — treat as no-match → pending.
-  const verdict = match && match.verdict !== 'ignore' ? match.verdict : null;
+  let verdict = match && match.verdict !== 'ignore' ? match.verdict : null;
+  if (verdict === 'auto_approve' && params.requireHumanDecision) verdict = null;
   const decision: ToolActionDecision =
     verdict === 'auto_approve' ? 'auto_approved' : verdict === 'auto_deny' ? 'denied' : 'pending';
 
@@ -143,7 +167,7 @@ async function decideInContext(params: ToolActionParams): Promise<ToolActionDeci
       flowType: 'ai_tool_action',
       subjectUserId: null,
       subjectUsername: params.subjectUsername,
-      reason: `Breeze Assist requested AI tool '${params.toolName}' (tier ${params.riskTier})`,
+      reason: toolActionReason(params),
       status: decision,
       requestedAt: now,
       approvedAt: decision === 'auto_approved' ? now : null,
@@ -157,7 +181,10 @@ async function decideInContext(params: ToolActionParams): Promise<ToolActionDeci
       toolName: params.toolName,
       actionDigest,
       riskTier: params.riskTier,
-      metadata: match ? { pam_rule_id: match.ruleId, pam_rule_name: match.ruleName } : {},
+      metadata: {
+        ...(match ? { pam_rule_id: match.ruleId, pam_rule_name: match.ruleName } : {}),
+        ...(params.requireHumanDecision ? { requires_human_decision: true } : {}),
+      },
     })
     .returning({ id: elevationRequests.id });
 

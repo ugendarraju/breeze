@@ -223,6 +223,8 @@ Assist uses a tiered tool whitelist that controls which AI tools are available. 
 | `manage_services` | -- | Yes | Yes |
 | `disk_cleanup` | -- | Yes | Yes |
 | `file_operations` | -- | Yes | Yes |
+| `create_network_share` | -- | Yes | Yes |
+| `remove_network_share` | -- | Yes | Yes |
 | `computer_control` | -- | -- | Yes |
 | `execute_command` | -- | -- | Yes |
 | `security_scan` | -- | -- | Yes |
@@ -239,6 +241,15 @@ Where [requests are available](#what-requests-need), every level also gets `prop
 The screen tools (`take_screenshot`, `analyze_screen` and `computer_control`) are refused on a device whose remote-access policy requires user consent.
 
 The default permission level is `basic`. Organizations can raise it via a configuration policy's **Breeze Assist** feature link, applied at the partner, organization, site, device-group, or device level (most specific wins). There is no way to set it directly through Assist configuration endpoint — `GET /helper/config` reports the resolved level but does not accept writes.
+
+### Network shares
+
+At **standard** and **extended**, Assist can share an existing folder on the network (`create_network_share`) and stop sharing it (`remove_network_share`). Both are Windows only and Tier 3, so every request waits for an administrator on the Privileged Access page. They are not offered at **basic**, which is read-only apart from tickets.
+
+- **Read-only by default.** With no permissions named, the share gives Everyone read access. Change or full access for Everyone, Authenticated Users or Users is refused until the person confirms the risk in the chat, and the approval card then says plainly that anyone who can reach the computer could change or delete the files. A PAM `auto_approve` rule never approves that case: it always waits for a person. An `auto_deny` rule still applies.
+- **Refused locations and names.** Drive roots, the Windows, Program Files and ProgramData folders, the profiles folder and each profile root, the recycle bin and System Volume Information are refused, both on the server and again on the device. So are links and junctions, Windows' own share names (`ADMIN$`, `C$`, `IPC$`, `print$`, `NETLOGON`, `SYSVOL`) and single-letter names. An existing share is never overwritten.
+- **NTFS permissions stay as they are** unless the person asks for them to match the share, so the folder's own permissions may still limit access.
+- The change runs as a fixed PowerShell script under SYSTEM, with every value passed as a script parameter. It needs no agent update. The command is recorded on the device's command history.
 
 ---
 
@@ -710,7 +721,7 @@ The response is an SSE stream. Events include:
 
 ### Tool Approval
 
-The end user does not approve tool calls from inside the Assist chat -- there is no endpoint for that. When the AI wants to run a Tier 2+ tool, it opens a PAM (Privileged Access Management) elevation request instead: the `approval_required` event above lets Assist UI show a "waiting for approval" state, and an administrator decides the request out-of-band via `POST /pam/elevation-requests/:id/respond` (or the PAM Requests tab in the dashboard). See [PAM](/security/pam/) for the full elevation-request lifecycle.
+The end user does not approve tool calls from inside the Assist chat -- there is no endpoint for that. When the AI wants to run a Tier 2+ tool, it opens a PAM (Privileged Access Management) elevation request instead: the `approval_required` event above lets Assist UI show a "waiting for approval" state, and an administrator decides the request out-of-band via `POST /pam/elevation-requests/:id/respond` (or the PAM Requests tab in the dashboard). See [PAM](/security/pam/) for the full elevation-request lifecycle. The request's reason includes the same description as the approval card, for example which folder a network share exposes, to whom, and the risk.
 
 ---
 

@@ -400,6 +400,9 @@ export const TOOL_TIERS = {
   file_operations: 1, // Base tier; write/delete/mkdir/rename escalated to 3 in guardrails
   analyze_disk_usage: 1,
   disk_cleanup: 1, // Base tier; execute escalated to 3 in guardrails
+  // Windows SMB shares (aiToolsNetworkShare.ts): always approval-gated.
+  create_network_share: 3,
+  remove_network_share: 3,
   system_cleanup: 1, // Base tier; run escalated to 3 in guardrails
   query_audit_log: 1,
   query_change_log: 1,
@@ -3598,6 +3601,20 @@ function declareBreezeSdkToolTemplates(): SdkTool[] {
         includeReasons: z.boolean().optional(),
       },
       makeHandler('disk_cleanup')
+    ),
+
+    tool(
+      'create_network_share',
+      registryDescription('create_network_share'),
+      inputShape('create_network_share'),
+      makeHandler('create_network_share')
+    ),
+
+    tool(
+      'remove_network_share',
+      registryDescription('remove_network_share'),
+      inputShape('remove_network_share'),
+      makeHandler('remove_network_share')
     ),
 
     tool(

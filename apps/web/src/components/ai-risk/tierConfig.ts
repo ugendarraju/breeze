@@ -508,6 +508,8 @@ export const TIER_DEFINITIONS: TierDefinition[] = [
       // Files, Disk & Registry
       { name: 'file_operations (read/write/delete/mkdir/rename)', description: 'Read or mutate files on device', category: 'Files, Disk & Registry' },
       { name: 'disk_cleanup (execute)', description: 'Execute disk cleanup', category: 'Files, Disk & Registry' },
+      { name: 'create_network_share', description: 'Share a folder on the network from a Windows device (Everyone or Users with write access needs a second approver)', category: 'Files, Disk & Registry' },
+      { name: 'remove_network_share', description: 'Stop sharing a folder on a Windows device', category: 'Files, Disk & Registry' },
       { name: 'system_cleanup (run)', description: 'Run OS-native cleaners (Windows Disk Cleanup/DISM, macOS snapshots/Homebrew, Linux caches/journal)', category: 'Files, Disk & Registry' },
       { name: 'system_cleanup (cancel)', description: 'Cancel a running native cleanup run', category: 'Files, Disk & Registry' },
       { name: 'registry_operations (set_value/create_key/delete_key)', description: 'Modify Windows registry', category: 'Files, Disk & Registry' },
@@ -717,6 +719,8 @@ export const RATE_LIMIT_CONFIGS: RateLimitConfig[] = [
   { toolName: 'file_operations', tier: 3, permission: 'devices.execute', category: 'Files, Disk & Registry' },
   { toolName: 'analyze_disk_usage', tier: 1, permission: 'devices.read', category: 'Files, Disk & Registry' },
   { toolName: 'disk_cleanup', tier: 3, permission: 'devices.execute', category: 'Files, Disk & Registry' },
+  { toolName: 'create_network_share', tier: 3, permission: 'devices.execute + scripts.execute', category: 'Files, Disk & Registry' },
+  { toolName: 'remove_network_share', tier: 3, permission: 'devices.execute + scripts.execute', category: 'Files, Disk & Registry' },
   { toolName: 'system_cleanup', tier: 3, permission: 'devices.execute', category: 'Files, Disk & Registry' },
   { toolName: 'registry_operations', tier: 2, permission: 'devices.execute', category: 'Files, Disk & Registry' },
   // Network & DNS
@@ -1174,6 +1178,8 @@ export const RBAC_MAPPINGS: Record<string, string | Record<string, string>> = {
   test_ticket_routing_rule: 'tickets.read',
   // Files & disk
   disk_cleanup: { preview: 'devices.read', execute: 'devices.execute' },
+  create_network_share: 'devices.execute',
+  remove_network_share: 'devices.execute',
   system_cleanup: { list: 'devices.execute', run: 'devices.execute', cancel: 'devices.execute', status: 'devices.read' },
   file_operations: { list: 'devices.read', read: 'devices.read', write: 'devices.execute', delete: 'devices.execute', mkdir: 'devices.execute', rename: 'devices.execute' },
   // Registry

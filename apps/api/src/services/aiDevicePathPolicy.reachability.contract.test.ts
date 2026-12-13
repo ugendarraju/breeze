@@ -37,7 +37,7 @@ const GOVERNED = new Set([
 describe('AI data policy: every governed tool dispatches through executeTool', () => {
   it('the governed set is what the spec names', () => {
     expect([...GOVERNED].sort()).toEqual([
-      'analyze_disk_usage', 'diagnostic_list_directory', 'diagnostic_read_file', 'disk_cleanup',
+      'analyze_disk_usage', 'create_network_share', 'diagnostic_list_directory', 'diagnostic_read_file', 'disk_cleanup',
       'execute_command', 'file_operations', 'remediate_sensitive_data', 'request_diagnostic_access',
     ]);
   });

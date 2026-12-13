@@ -34,6 +34,8 @@ import { PATH_FIELDS } from './aiToolPathFields';
 /** Tools refused outright under `off` (spec §2 "Behaviour by level"). */
 export const OFF_DENIED_TOOLS: ReadonlySet<string> = new Set([
   'file_operations',
+  // Sharing a folder exposes its files to the network.
+  'create_network_share',
   'request_diagnostic_access',
   'diagnostic_list_directory',
   'diagnostic_read_file',

@@ -30,6 +30,7 @@ import { db } from '../db';
 import {
   decideHelperToolAction,
   mirrorElevationDecisionToExecution,
+  toolActionReason,
 } from './pamToolActionGovernance';
 
 const params = {
@@ -221,6 +222,45 @@ describe('decideHelperToolAction', () => {
     expect(inserts[0]!.values.status).toBe('pending');
   });
 
+  it('requireHumanDecision: an auto_approve rule leaves the request pending for a person', async () => {
+    mockSelects(
+      [{ siteId: null, partnerId: null }],
+      [toolRule({ matchToolName: 'manage_services', verdict: 'auto_approve' })],
+    );
+    const inserts = mockInserts();
+    mockUpdate([]);
+
+    const decision = await decideHelperToolAction({ ...params, requireHumanDecision: true });
+
+    expect(decision).toBe('pending');
+    expect(inserts[0]!.values.status).toBe('pending');
+    expect(inserts[0]!.values.metadata).toMatchObject({ requires_human_decision: true });
+    expect(inserts.slice(1).map((i) => i.values.eventType)).toEqual(['requested']);
+    expect(db.update).not.toHaveBeenCalled();
+  });
+
+  it('requireHumanDecision: an auto_deny rule still denies', async () => {
+    mockSelects(
+      [{ siteId: null, partnerId: null }],
+      [toolRule({ matchToolName: 'manage_services', verdict: 'auto_deny' })],
+    );
+    mockInserts();
+    mockUpdate([{ id: 'exec-1' }]);
+
+    expect(await decideHelperToolAction({ ...params, requireHumanDecision: true })).toBe('denied');
+  });
+
+  it('the summary is appended to the reason the Privileged Access page shows', async () => {
+    mockSelects([{ siteId: null, partnerId: null }], []);
+    const inserts = mockInserts();
+
+    await decideHelperToolAction({ ...params, summary: 'Share folder "D:\\test" — Everyone: Full control. RISK: anyone can change or delete these files.' });
+
+    expect(inserts[0]!.values.reason).toBe(
+      "Breeze Assist requested AI tool 'manage_services' (tier 2): Share folder \"D:\\test\" — Everyone: Full control. RISK: anyone can change or delete these files.",
+    );
+  });
+
   it("'ignore' verdict → pending (no suppress semantics for tool actions)", async () => {
     mockSelects(
       [{ siteId: null, partnerId: null }],
@@ -278,6 +318,16 @@ describe('decideHelperToolAction', () => {
     mockUpdate([{ id: 'exec-1' }]);
 
     await expect(decideHelperToolAction(params)).resolves.toBe('auto_approved');
+  });
+});
+
+describe('toolActionReason', () => {
+  it('is the generic text without a summary and caps a long summary', () => {
+    expect(toolActionReason({ toolName: 'x', riskTier: 3 })).toBe("Breeze Assist requested AI tool 'x' (tier 3)");
+    expect(toolActionReason({ toolName: 'x', riskTier: 3, summary: '   ' })).toBe("Breeze Assist requested AI tool 'x' (tier 3)");
+    const long = toolActionReason({ toolName: 'x', riskTier: 3, summary: 'y'.repeat(1000) });
+    expect(long.endsWith('…')).toBe(true);
+    expect(long.length).toBeLessThan(700);
   });
 });
 

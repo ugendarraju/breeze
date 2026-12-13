@@ -107,6 +107,14 @@ import { CONFIG_FEATURE_TYPES } from './configFeatureTypes';
 import { aiPathRefusal } from './aiPathRestriction';
 import { CONTACT_ROLES } from './contacts/types';
 import { fixProblemSchema } from './fixMemory/problemSignature';
+import {
+  MAX_SHARE_PERMISSIONS,
+  NTFS_MODES,
+  SHARE_ACCESS_LEVELS,
+  SHARE_DESCRIPTION_MAX,
+  createShareInputRefusal,
+  shareNameRefusal,
+} from './networkShare/networkShareScript';
 
 // Reusable validators
 const uuid = z.string().guid();
@@ -1810,6 +1818,32 @@ export const toolInputSchemas: Record<string, z.ZodType> = {
     // #9853: delete only — bypass the agent trash. The handler refuses it on
     // any other action and on agents below the cleanupGuard version gate.
     permanent: z.boolean().optional(),
+  }),
+
+  // Windows SMB shares (aiToolsNetworkShare.ts). The share-only path rules,
+  // reserved names and the Everyone/Users write acknowledgement live in
+  // networkShare/networkShareScript.ts, shared with the card and the handler.
+  create_network_share: z.strictObject({
+    deviceId: uuid,
+    path: safePath,
+    shareName: z.string().min(1).max(80),
+    description: z.string().max(SHARE_DESCRIPTION_MAX).optional(),
+    permissions: z.array(z.strictObject({
+      principal: z.string().trim().min(1).max(81),
+      access: z.enum(SHARE_ACCESS_LEVELS),
+    })).min(1).max(MAX_SHARE_PERMISSIONS).optional(),
+    ntfs: z.enum(NTFS_MODES).optional(),
+    broadWriteAcknowledged: z.boolean().optional(),
+  }).superRefine((data, ctx) => {
+    const refusal = createShareInputRefusal(data);
+    if (refusal) ctx.addIssue({ code: 'custom', message: refusal });
+  }),
+  remove_network_share: z.strictObject({
+    deviceId: uuid,
+    shareName: z.string().min(1).max(80),
+  }).superRefine((data, ctx) => {
+    const refusal = shareNameRefusal(data.shareName);
+    if (refusal) ctx.addIssue({ code: 'custom', message: refusal });
   }),
 
   analyze_disk_usage: z.object({

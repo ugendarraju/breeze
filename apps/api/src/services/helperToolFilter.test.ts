@@ -76,8 +76,18 @@ describe('helper governed tool sets (finding A, Phase 1)', () => {
       'manage_services',
       'disk_cleanup',
       'file_operations',
+      'create_network_share',
+      'remove_network_share',
     ]) {
       expect(standard).toContain(t);
+    }
+  });
+
+  it('network share tools are standard and extended only, device-pinned', () => {
+    for (const t of ['create_network_share', 'remove_network_share']) {
+      expect(getHelperAllowedTools('basic')).not.toContain(t);
+      expect(getHelperAllowedTools('extended')).toContain(t);
+      expect(HELPER_TOOL_SCOPING[t]).toBe('deviceId');
     }
   });
 

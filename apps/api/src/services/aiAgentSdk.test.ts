@@ -4110,6 +4110,8 @@ describe('createSessionPreToolUse', () => {
         toolInput: { deviceId: 'forged' },
         riskTier: 2,
         subjectUsername: 'HOST-01',
+        summary: 'Take screenshot',
+        requireHumanDecision: false,
       });
 
       // SSE event marks the approval as admin-side, decided by someone else (#10416).

@@ -55,3 +55,16 @@ it('omits proposal instructions when requests are unavailable', () => {
   expect(prompt).not.toContain('propose_request');
   expect(prompt).not.toContain('wantsPerson');
 });
+
+describe('buildHelperSystemPrompt — network shares', () => {
+  it('tells the model how to handle shares at standard, and nothing at basic', () => {
+    const standard = buildHelperSystemPrompt({ ...BASE, permissionLevel: 'standard' });
+    expect(standard).toContain('share an existing folder on the network');
+    expect(standard).toContain('read-only unless the person asks for more');
+    expect(standard).toContain('set broadWriteAcknowledged only after they say yes');
+    expect(standard).toContain('IT must approve');
+    expect(standard).toContain('\\\\computer\\share path');
+    expect(standard).toContain('NTFS permissions still limit access');
+    expect(buildHelperSystemPrompt({ ...BASE, permissionLevel: 'basic' })).not.toContain('share an existing folder');
+  });
+});

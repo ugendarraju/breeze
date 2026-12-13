@@ -1363,6 +1363,11 @@ export const RAW_TEXT_FIELDS_BY_TOOL: Readonly<Record<string, ReadonlySet<string
   // OS and agent error text, which echoes device-chosen names.
   file_operations: new Set(['stdout', 'stderr', 'error']),
   execute_command: new Set(['stdout', 'stderr', 'error']),
+  // Windows SMB shares (aiToolsNetworkShare.ts): the OS error text and the
+  // other share names the device reported. Everything else is Breeze-authored
+  // or echoes validated input.
+  create_network_share: new Set(['deviceError', 'otherShares']),
+  remove_network_share: new Set(['deviceError']),
   registry_operations: new Set(['stdout', 'stderr', 'error']),
   manage_processes: new Set(['stdout', 'stderr', 'error']),
   manage_services: new Set(['stdout', 'stderr', 'error']),

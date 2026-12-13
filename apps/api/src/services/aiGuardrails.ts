@@ -55,6 +55,12 @@ import { IOC_HUNT_RUN_ACTION } from './iocHuntActions';
 import { PORTAL_TOOL_SENSITIVE_LABELS } from './portal/portalSensitiveParents';
 import { describeGroupSaveHeadline } from './deviceGroupRuleText';
 import { versionCreateChangesInstaller, versionUpdateChangesInstaller } from './softwareInstallerChange';
+import {
+  describeSharePermissions,
+  isBroadWriteShareRequest,
+  resolveSharePermissions,
+  shareRiskStatement,
+} from './networkShare/networkShareScript';
 
 // Re-exported so every existing importer of AGENT_HUMAN_ONLY_TOOLS keeps
 // working unchanged after the move to aiToolExposure.ts (W01 quorum
@@ -1216,6 +1222,9 @@ export const TIER3_SUPERVISED_TOOLS = new Set<string>([
   'manage_ticket_routing_rules',
   'network_discovery', 'remediate_sensitive_data',
   'remediate_software_violation', 'remediate_vulnerability',
+  // Stopping a Windows SMB share (aiToolsNetworkShare.ts): it can only take
+  // access away, and Windows' own shares are refused on the device.
+  'remove_network_share',
   'execute_playbook', 'execute_containment',
   // Backup triggers / agent maintenance — spec §3.2's explicit supervised list
   // ("backup triggers, ... agent upgrades").
@@ -1432,6 +1441,9 @@ export const TIER3_INPUT_AWARE_TOOLS: ReadonlySet<string> = new Set<string>([
   // Full-control W11 (#6781, W11-D4): base tier 3; its one action's scope comes from the asserted `ownerScope`
   // (resolveApprovalScope): supervised for an org-owned policy, four-eyes otherwise.
   'manage_compliance_policies',
+  // Windows SMB share (aiToolsNetworkShare.ts): four-eyes when Everyone,
+  // Authenticated Users or Users get change or full access, supervised otherwise.
+  'create_network_share',
 ]);
 
 /**
@@ -1477,6 +1489,8 @@ export const TIER_DECIDING_INPUT_KEYS: Readonly<Record<string, readonly string[]
   manage_compliance_policies: ['ownerScope'],
   // resolveApprovalScope: create with ownerScope === 'partner' is four-eyes (W11, #6781).
   manage_security_policies: ['ownerScope'],
+  // resolveApprovalScope: change/full for Everyone, Authenticated Users or Users is four-eyes.
+  create_network_share: ['permissions'],
 };
 
 /** The action selector, the input-aware keys, and the live-read flag, in that order. */
@@ -1606,6 +1620,12 @@ export function resolveApprovalScope(
     // authoring policy configuration, not an externally binding act. The
     // #5511 hpCmsl arm resolves here too, for the same reason.
     return 'supervised';
+  }
+  if (toolName === 'create_network_share') {
+    // Write access for (nearly) everyone on the network exposes the folder to
+    // change and deletion by anyone who can reach the computer. A list that
+    // cannot be read counts as broad.
+    return isBroadWriteShareRequest(toolName, input) ? 'four_eyes' : 'supervised';
   }
   if (toolName === 's1_isolate_device') {
     // isolate:false is containment RELEASE (reverses a prior mitigation —
@@ -2074,6 +2094,9 @@ export const TOOL_PERMISSIONS: Record<string, { resource: string; action: string
     cancel: { resource: 'devices', action: 'execute' },
     status: { resource: 'devices', action: 'read' },
   },
+  // Windows SMB shares run a script as SYSTEM (aiToolsNetworkShare.ts).
+  create_network_share: { resource: 'devices', action: 'execute' },
+  remove_network_share: { resource: 'devices', action: 'execute' },
   file_operations: {
     // Privileged-read rule: read/list require devices.execute (not devices.read). Reading an
     // arbitrary file off a root/LocalSystem agent is a privileged operation.
@@ -3078,6 +3101,9 @@ export /**
  */
 
 const TOOL_EXTRA_PERMISSIONS: Record<string, { resource: string; action: string }[]> = {
+  // Both dispatch a SYSTEM PowerShell script: the same grant as running a script.
+  create_network_share: [{ resource: 'scripts', action: 'execute' }],
+  remove_network_share: [{ resource: 'scripts', action: 'execute' }],
   // configure_defaults (MCP-OAUTH-11): primary organizations.write in
   // TOOL_PERMISSIONS, plus these — it also creates a default device group and a
   // baseline alert policy, so require devices.write AND alerts.write.
@@ -4935,6 +4961,41 @@ export function buildApprovalDescription(
       parts.push(`Network discovery scan`);
       if (input.subnet) parts.push(`on ${input.subnet}`);
       break;
+
+    // The approver must read which folder, under which name, for whom, and the risk in plain words.
+    case 'create_network_share': {
+      const name = nonEmptyText(input.shareName);
+      const path = nonEmptyText(input.path);
+      if (!name || !path) {
+        parts.push(humanizeToolAction(toolName, action));
+        break;
+      }
+      const resolved = resolveSharePermissions({ permissions: input.permissions, broadWriteAcknowledged: true });
+      parts.push(`Share folder "${w04Cap(path)}" on the network as "${w04Cap(name)}"`);
+      if (input.deviceId) parts.push(`on device ${String(input.deviceId).slice(0, 8)}...`);
+      if (resolved.ok) {
+        parts.push(`— ${describeSharePermissions(resolved.entries)}${resolved.defaulted ? ' (default)' : ''}.`);
+        const risk = shareRiskStatement(resolved.entries);
+        if (risk) parts.push(risk);
+      } else {
+        parts.push('— permissions could not be read.');
+      }
+      parts.push(input.ntfs === 'match_share'
+        ? 'The folder\'s NTFS permissions are also changed to match.'
+        : 'Folder NTFS permissions are not changed.');
+      break;
+    }
+    case 'remove_network_share': {
+      const name = nonEmptyText(input.shareName);
+      if (!name) {
+        parts.push(humanizeToolAction(toolName, action));
+        break;
+      }
+      parts.push(`Stop sharing "${w04Cap(name)}"`);
+      if (input.deviceId) parts.push(`on device ${String(input.deviceId).slice(0, 8)}...`);
+      parts.push('— the folder and its files are not changed.');
+      break;
+    }
 
     case 'take_screenshot':
       parts.push('Capture screenshot');

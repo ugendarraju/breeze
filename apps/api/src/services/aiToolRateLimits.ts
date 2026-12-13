@@ -63,6 +63,9 @@ export const TOOL_RATE_LIMITS: Record<string, { limit: number; windowSeconds: nu
   s1_threat_action: { limit: 5, windowSeconds: 600 },
   analyze_disk_usage: { limit: 10, windowSeconds: 300 },
   disk_cleanup: { limit: 3, windowSeconds: 600 },
+  // Windows SMB shares (aiToolsNetworkShare.ts): one approval per call; a handful is plenty.
+  create_network_share: { limit: 5, windowSeconds: 300 },
+  remove_network_share: { limit: 5, windowSeconds: 300 },
   // Per TOOL, not per action (checkToolRateLimit keys on the tool name), and
   // `run` returns immediately while the model polls `status` on this same
   // counter — spec §9.1's "2 per hour" would exhaust after the first poll and

@@ -47,6 +47,10 @@ const STANDARD_TOOLS = [
   'manage_services',
   'disk_cleanup',
   'file_operations',
+  // Windows SMB shares: always PAM-approved. Not in basic, which is read-only
+  // plus tickets — a share is a change that exposes data on the network.
+  'create_network_share',
+  'remove_network_share',
 ] as const;
 
 // standard + device-pinned destructive tools — always PAM-governed.
@@ -155,6 +159,8 @@ export const HELPER_TOOL_SCOPING: Record<string, 'deviceId' | 'deviceIds'> = {
   manage_services: 'deviceId',
   disk_cleanup: 'deviceId',
   file_operations: 'deviceId',
+  create_network_share: 'deviceId',
+  remove_network_share: 'deviceId',
   // Device-pinned destructive tools (`extended`, Phase 1 governed).
   computer_control: 'deviceId',
   execute_command: 'deviceId',

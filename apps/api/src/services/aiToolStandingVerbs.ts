@@ -80,6 +80,8 @@ export const STANDING_INSTRUCTION_VERB_MAP: Readonly<Record<string, VerbRule>> =
   file_operations: { ...CHANGE, byAction: { list: 'none', read: 'none' } },
   registry_operations: { ...CHANGE, byAction: { read_key: 'none', get_value: 'none' } },
   disk_cleanup: { ...CHANGE, byAction: { preview: 'none' } },
+  create_network_share: CHANGE,
+  remove_network_share: CHANGE,
   system_cleanup: { ...CHANGE, byAction: { list: 'none', status: 'none' } },
   apply_cis_remediation: CHANGE_MAY_REBOOT,
   manage_browser_policy: { ...CHANGE, byAction: { list: 'none' } },

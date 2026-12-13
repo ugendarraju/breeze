@@ -79,6 +79,7 @@ import { aiTools as registeredAiTools } from './aiToolNames';
 import { applyHelperDeviceScope } from './helperToolFilter';
 import { dispatchApprovalPushToTokens, getUserPushTokens } from './expoPush';
 import { decideHelperToolAction } from './pamToolActionGovernance';
+import { isBroadWriteShareRequest } from './networkShare/networkShareScript';
 import { loadSession, loadConnection } from './m365Helpers';
 import type { DelegantM365ConnectionRow } from '../db/schema/delegant';
 import {
@@ -2107,6 +2108,9 @@ function createGatedSessionPreToolUse(session: ActiveSession) {
             toolInput: input as Record<string, unknown>,
             riskTier: guardrailCheck.tier,
             subjectUsername: session.auth.user.name ?? 'helper',
+            // The approver on /pam reads what the call does and its risk.
+            summary: guardrailCheck.description,
+            requireHumanDecision: isBroadWriteShareRequest(stripMcpPrefix(toolName), input as Record<string, unknown>),
           });
 
           if (decision === 'denied') {
