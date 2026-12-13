@@ -57,6 +57,10 @@ type Sender func(ctx context.Context, events []Event) error
 // auth/rate limits): retrying it would fail forever.
 var ErrRejected = errors.New("tamper events rejected")
 
+// ErrServiceNotFound marks a service that is not installed (a watchdog-less
+// install); every other ReadDACL error is treated as transient.
+var ErrServiceNotFound = errors.New("service not installed")
+
 // MaxEventsPerSend matches the API's per-request limit.
 const MaxEventsPerSend = 20
 
@@ -132,6 +136,11 @@ func (g *Guard) Reconcile(enabled bool) []Event {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	// Re-check under the lock: BeginUninstall may have run while this call
+	// waited for it, and re-locking after its unlock would undo it.
+	if uninstalling.Load() {
+		return nil
+	}
 	st := loadState()
 	if enabled {
 		return g.lockLocked(st)
@@ -206,13 +215,19 @@ func (g *Guard) lockLocked(st persistedState) []Event {
 	return events
 }
 
+// unlockLocked undoes the lock. It always checks both DACLs, whatever the
+// state file says (a lost or unreadable state file must never leave a device
+// locked after the server turned protection off), and touches the Uninstall
+// entry only when this device was protected. A step that fails is retried
+// on the next tick; Enabled is cleared at once so reports stop.
 func (g *Guard) unlockLocked(st persistedState) {
-	if !st.Enabled && len(st.PreLock) == 0 {
-		return // never locked: nothing to undo
-	}
+	failed, unlocked := false, false
 	for _, svc := range Services {
 		cur, err := g.p.ReadDACL(svc)
 		if err != nil {
+			if !errors.Is(err, ErrServiceNotFound) {
+				failed = true
+			}
 			continue
 		}
 		// Only undo our own lock: a DACL someone else customised stays.
@@ -225,21 +240,42 @@ func (g *Guard) unlockLocked(st persistedState) {
 		}
 		if err := g.p.WriteDACL(svc, restore); err != nil {
 			log.Warn("tamper protection: failed to unlock service", "service", svc, "error", err.Error())
-			return // keep state so the next tick retries
+			failed = true
+			continue
 		}
+		unlocked = true
 		log.Info("tamper protection: service unlocked", "service", svc)
 	}
-	codes, _ := g.p.ProductCodes()
-	for _, pc := range codes {
-		if _, _, exists, err := g.p.UninstallFlags(pc); err == nil && exists {
+	wasProtected := st.Enabled || len(st.PreLock) > 0 || st.UnlockPending
+	if wasProtected || unlocked {
+		codes, err := g.p.ProductCodes()
+		if err != nil {
+			failed = true
+		}
+		for _, pc := range codes {
+			_, _, exists, err := g.p.UninstallFlags(pc)
+			if err != nil {
+				failed = true
+				continue
+			}
+			if !exists {
+				continue
+			}
 			if err := g.p.SetUninstallFlags(pc, false); err != nil {
 				log.Warn("tamper protection: failed to show uninstall", "productCode", pc, "error", err.Error())
+				failed = true
 			}
 		}
 	}
 	g.locked = map[string]bool{}
 	g.flagged = map[string]bool{}
-	saveState(persistedState{})
+	if failed {
+		saveState(persistedState{PreLock: st.PreLock, UnlockPending: true})
+		return
+	}
+	if wasProtected {
+		saveState(persistedState{})
+	}
 }
 
 func startTypeName(t uint32) string {
@@ -383,6 +419,8 @@ func (g *Guard) CheckPreviousRun(prev PreviousRun, curPID int, pidAlive func(int
 func BeginUninstall() {
 	ExpectStop(AgentService, "breeze_uninstall", UninstallExpectedStopTTL)
 	ExpectStop(WatchdogService, "breeze_uninstall", UninstallExpectedStopTTL)
+	// Set before the unlock so a drift tick cannot re-lock after it.
+	uninstalling.Store(true)
 	activeMu.Lock()
 	g := activeGuard
 	activeMu.Unlock()
@@ -391,7 +429,6 @@ func BeginUninstall() {
 		g.unlockLocked(loadState())
 		g.mu.Unlock()
 	}
-	uninstalling.Store(true)
 }
 
 // EndUninstall is called when a Breeze-initiated uninstall did not hand off;
@@ -399,9 +436,17 @@ func BeginUninstall() {
 func EndUninstall() { uninstalling.Store(false) }
 
 // NoteAgentGoneByWatchdog is called by the watchdog when it finds the agent
-// process gone. It spools process_killed unless Breeze stopped the agent
-// itself; the restarted agent's CheckPreviousRun then skips its own report.
-func NoteAgentGoneByWatchdog(p Platform, pid int) {
+// process gone. status is the agent.state status the watchdog read this tick:
+// every graceful stop (SCM Stop, Shutdown, Breeze's own update or restart)
+// writes "stopping" before the process exits, and the agent has already
+// consumed its expected-stop marker by then, so only a process that died
+// while "running" or "starting" counts as a kill. It spools process_killed
+// unless Breeze stopped the agent itself; the restarted agent's
+// CheckPreviousRun then skips its own report.
+func NoteAgentGoneByWatchdog(p Platform, pid int, status string) {
+	if status != "running" && status != "starting" {
+		return
+	}
 	if !platformSupported || !Enabled() || p.ShuttingDown() || expectedStopPending(AgentService) {
 		return
 	}

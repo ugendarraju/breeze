@@ -84,6 +84,9 @@ const (
 type persistedState struct {
 	Enabled bool              `json:"enabled"`
 	PreLock map[string]string `json:"preLock,omitempty"`
+	// UnlockPending is set when an unlock did not finish; the next tick
+	// retries it.
+	UnlockPending bool `json:"unlockPending,omitempty"`
 }
 
 func path(name string) string { return filepath.Join(dirFn(), name) }

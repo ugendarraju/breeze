@@ -32,7 +32,7 @@ func newFake() *fakePlatform {
 func (f *fakePlatform) ReadDACL(s string) (string, error) {
 	d, ok := f.dacl[s]
 	if !ok {
-		return "", errors.New("no such service")
+		return "", ErrServiceNotFound
 	}
 	return d, nil
 }
@@ -283,7 +283,7 @@ func TestWatchdogNoteDedupesWithAgent(t *testing.T) {
 	f := newFake()
 	g := New(f, nil)
 	g.Reconcile(true)
-	NoteAgentGoneByWatchdog(f, 100)
+	NoteAgentGoneByWatchdog(f, 100, "running")
 	prev := PreviousRun{Status: "running", PID: 100, Timestamp: time.Now().Add(-time.Minute)}
 	if g.CheckPreviousRun(prev, 200, func(int) bool { return false }, time.Now().Add(-time.Hour)) {
 		t.Fatal("agent re-reported the watchdog's observation")
@@ -352,5 +352,87 @@ func TestRejectedBatchIsDropped(t *testing.T) {
 	g.Flush(context.Background())
 	if len(PendingEvents()) != 0 {
 		t.Fatal("a rejected batch must not jam the spool")
+	}
+}
+
+// A graceful stop (self-update, restart, Breeze's Services tool, shutdown)
+// writes "stopping" and the agent consumes its marker on the SCM Stop; the
+// watchdog then finds the PID gone and must not call it a kill.
+func TestWatchdogIgnoresGracefulStop(t *testing.T) {
+	useTempDir(t)
+	f := newFake()
+	g := New(f, nil)
+	g.Reconcile(true)
+	ExpectStop(AgentService, "agent_update", DefaultExpectedStopTTL)
+	if g.NoteServiceStop() {
+		t.Fatal("expected stop reported")
+	}
+	for _, st := range []string{"stopping", "stopped"} {
+		NoteAgentGoneByWatchdog(f, 100, st)
+	}
+	if n := len(PendingEvents()); n != 0 {
+		t.Fatalf("graceful stop reported as a kill: %v", kinds(PendingEvents()))
+	}
+	NoteAgentGoneByWatchdog(f, 100, "running")
+	if got := kinds(PendingEvents()); len(got) != 1 || got[0] != KindProcessKilled {
+		t.Fatalf("kill while running not reported: %v", got)
+	}
+}
+
+// A lost state file must not leave a locked device locked after the server
+// turned protection off.
+func TestUnlockWithoutStateFileStillUnlocks(t *testing.T) {
+	useTempDir(t)
+	f := newFake()
+	g := New(f, nil)
+	g.Reconcile(true)
+	saveState(persistedState{}) // state file lost or reset
+	g2 := New(f, nil)
+	g2.Reconcile(false)
+	for _, s := range Services {
+		if !SameDACL(f.dacl[s], DefaultServiceSDDL) {
+			t.Fatalf("%s left locked: %s", s, f.dacl[s])
+		}
+	}
+	if f.flags["{PC}"] != [2]bool{false, false} {
+		t.Fatal("uninstall flags not cleared after unlocking a DACL")
+	}
+}
+
+type failingWritePlatform struct {
+	*fakePlatform
+	failWrites bool
+}
+
+func (f *failingWritePlatform) WriteDACL(s, d string) error {
+	if f.failWrites {
+		return errors.New("access denied")
+	}
+	return f.fakePlatform.WriteDACL(s, d)
+}
+
+// A failed unlock stops reports at once and is retried on the next tick.
+func TestFailedUnlockIsRetried(t *testing.T) {
+	useTempDir(t)
+	f := &failingWritePlatform{fakePlatform: newFake()}
+	g := New(f, nil)
+	g.Reconcile(true)
+	f.failWrites = true
+	g.Reconcile(false)
+	if Enabled() {
+		t.Fatal("reports must stop as soon as the server turns protection off")
+	}
+	if !SameDACL(f.dacl[AgentService], ProtectedServiceSDDL) {
+		t.Fatal("test setup: write should have failed")
+	}
+	f.failWrites = false
+	g.Reconcile(false)
+	for _, s := range Services {
+		if !SameDACL(f.dacl[s], DefaultServiceSDDL) {
+			t.Fatalf("%s not unlocked on retry: %s", s, f.dacl[s])
+		}
+	}
+	if loadState().UnlockPending {
+		t.Fatal("pending flag not cleared after a successful retry")
 	}
 }

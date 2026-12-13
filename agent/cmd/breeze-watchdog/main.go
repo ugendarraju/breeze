@@ -803,7 +803,13 @@ func runWatchdog(stopCh <-chan struct{}, powerCh <-chan powerNotice) {
 					journal.Log(watchdog.LevelWarn, "check.process_gone", map[string]any{"pid": pid})
 					// fork: tamper protection reports a killed agent (no-op
 					// unless this device is protected; Windows only).
-					tamperguard.NoteAgentGoneByWatchdog(tamperguard.NewPlatform(), pid)
+					// Only a process that died while "running"/"starting"
+					// counts; a graceful stop writes "stopping" first.
+					agentStatus := ""
+					if agentState != nil {
+						agentStatus = agentState.Status
+					}
+					tamperguard.NoteAgentGoneByWatchdog(tamperguard.NewPlatform(), pid, agentStatus)
 					noteAgentUnhealthy()
 				}
 			}

@@ -37,6 +37,9 @@ func NewPlatform() Platform { return &WindowsPlatform{} }
 func (p *WindowsPlatform) ReadDACL(service string) (string, error) {
 	sd, err := windows.GetNamedSecurityInfo(service, windows.SE_SERVICE, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
+		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+			return "", fmt.Errorf("%w: %s", ErrServiceNotFound, service)
+		}
 		return "", fmt.Errorf("read %s security: %w", service, err)
 	}
 	return sd.String(), nil
