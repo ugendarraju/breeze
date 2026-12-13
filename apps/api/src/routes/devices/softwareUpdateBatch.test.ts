@@ -437,6 +437,14 @@ describe('POST /devices/:id/software/update-gate/:commandId/cancel', () => {
     expect(h.queue).not.toHaveBeenCalled();
   });
 
+  it('sends the agent the lowercase gate id even when the URL has it in uppercase', async () => {
+    const LETTERS = 'abcdef12-2222-4333-8444-abcdefabcdef';
+    inventory((call) => (call === 0 ? [{ id: LETTERS, status: 'sent' }] : []));
+    h.queue.mockResolvedValue({ command: { id: 'cancel-1' } });
+    await cancel(LETTERS.toUpperCase());
+    expect(h.queue).toHaveBeenCalledWith('device-1', 'software_update_gate_cancel', { gateCommandId: LETTERS }, expect.anything());
+  });
+
   it('asks the agent to cancel when the gate was claimed between the read and the cancel', async () => {
     inventory((call) => (call === 0 ? [{ id: GATE, status: 'pending' }] : []));
     h.cancel.mockResolvedValue([]);

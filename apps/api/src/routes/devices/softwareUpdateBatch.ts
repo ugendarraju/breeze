@@ -374,7 +374,8 @@ softwareUpdateBatchRoutes.post(
   async (c) => {
     const auth = c.get('auth');
     const deviceId = c.req.param('id')!;
-    const gateCommandId = c.req.param('commandId')!;
+    // Lowercase: the agent and the dispatch skip compare the id exactly.
+    const gateCommandId = c.req.param('commandId')!.toLowerCase();
     if (!z.string().uuid().safeParse(gateCommandId).success) return c.json({ error: 'Invalid command id' }, 400);
     const device = await getDeviceWithOrgCheck(deviceId, auth);
     if (!device) return c.json({ error: 'Device not found' }, 404);
