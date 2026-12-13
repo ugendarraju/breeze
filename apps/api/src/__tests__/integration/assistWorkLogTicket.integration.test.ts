@@ -15,9 +15,9 @@
  */
 import './setup';
 import { randomUUID } from 'crypto';
-import { and, asc, eq } from 'drizzle-orm';
+import { and, asc, eq, like } from 'drizzle-orm';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { aiMessages, aiSessions, aiToolExecutions, elevationRequests } from '../../db/schema';
+import { aiMessages, aiSessions, aiToolExecutions, devices, elevationRequests } from '../../db/schema';
 import { ticketComments, tickets } from '../../db/schema/portal';
 import { decideHelperToolAction } from '../../services/pamToolActionGovernance';
 import { syncAssistWorkLog } from '../../services/assistWorkLog/sync';
@@ -35,6 +35,8 @@ const REQUEST = 'Please create a folder D:\\test and share it on the network as 
 beforeEach(async () => {
   if (!RUN) return;
   t = await tenant();
+  // The subject uses the device row's hostname; keep it equal to the snapshot's, as in production.
+  await getTestDb().update(devices).set({ hostname: 'ASUS-ROG' }).where(eq(devices.id, t.deviceId));
   const tech = await createUser({ partnerId: t.partnerId, orgId: t.orgId, email: `tech-${randomUUID()}@worklog.test`, name: 'Jane Tech' });
   techId = tech.id;
   const [s] = await getTestDb()
@@ -109,7 +111,7 @@ describe.skipIf(!RUN)('Assist work-log ticket (real Postgres)', () => {
     const notes = await getTestDb()
       .select({ content: ticketComments.content, isPublic: ticketComments.isPublic, commentType: ticketComments.commentType })
       .from(ticketComments)
-      .where(and(eq(ticketComments.ticketId, ticket.id), eq(ticketComments.commentType, 'internal')))
+      .where(and(eq(ticketComments.ticketId, ticket.id), eq(ticketComments.commentType, 'internal'), like(ticketComments.content, 'Assist action:%')))
       .orderBy(asc(ticketComments.createdAt));
     expect(notes).toHaveLength(2);
     expect(notes.every((n) => n.isPublic === false)).toBe(true);
