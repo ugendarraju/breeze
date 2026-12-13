@@ -58,7 +58,9 @@ func TestPlan(t *testing.T) {
 		{name: "ask clipped to warning", ledger: testLedger(nil), now: deadline.Add(-9 * time.Minute), sess: sessBusy, want: actAsk, askMax: 4 * time.Minute},
 		{name: "no ask with under a minute before warning", ledger: testLedger(nil), now: deadline.Add(-5*time.Minute - 30*time.Second), sess: sessBusy, want: actWait},
 		{name: "deadline goes", ledger: testLedger(func(l *Ledger) { l.Warned = true }), now: deadline, sess: sessBusy, want: actGo, reason: ReasonDeadline},
-		{name: "past deadline goes even unwarned", ledger: testLedger(nil), now: deadline.Add(time.Hour), sess: sessUnknown, want: actGo, reason: ReasonDeadline},
+		{name: "past deadline warns first", ledger: testLedger(nil), now: deadline.Add(time.Hour), sess: sessUnknown, want: actWarn},
+		{name: "late warning holds the run 5 minutes", ledger: testLedger(func(l *Ledger) { l.Warned = true; l.WarnedAt = deadline.Add(time.Hour) }), now: deadline.Add(time.Hour + 4*time.Minute), sess: sessBusy, want: actWait},
+		{name: "late warning then goes", ledger: testLedger(func(l *Ledger) { l.Warned = true; l.WarnedAt = deadline.Add(time.Hour) }), now: deadline.Add(time.Hour + 5*time.Minute), sess: sessBusy, want: actGo, reason: ReasonDeadline},
 		{name: "decided re-sends", ledger: testLedger(func(l *Ledger) { l.Reason = ReasonCloseNow }), now: t0, sess: sessBusy, want: actGo, reason: ReasonCloseNow},
 	}
 	for _, tc := range cases {

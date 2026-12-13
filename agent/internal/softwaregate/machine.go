@@ -104,17 +104,30 @@ type action struct {
 func (l *Ledger) deadline() time.Time { return l.Payload.DeadlineAt }
 func (l *Ledger) warnAt() time.Time   { return l.deadline().Add(-warnBefore) }
 
+// goAt is when the deadline run may start: the deadline, but never sooner than
+// warnBefore after the warning actually went out. A gate re-armed or woken
+// after its deadline (agent down, laptop asleep, command delivered late) warns
+// first and closes apps 5 minutes later, never at once.
+func (l *Ledger) goAt() time.Time {
+	if !l.WarnedAt.IsZero() {
+		if g := l.WarnedAt.Add(warnBefore); g.After(l.deadline()) {
+			return g
+		}
+	}
+	return l.deadline()
+}
+
 // plan decides the next step for l at now. Pure: the runner performs the
 // action and calls plan again.
 func plan(l *Ledger, now time.Time, sess sessionView) action {
 	if l.Reason != "" {
 		return action{kind: actGo, reason: l.Reason}
 	}
-	if !now.Before(l.deadline()) {
-		return action{kind: actGo, reason: ReasonDeadline}
-	}
 	if !l.Warned && !now.Before(l.warnAt()) {
 		return action{kind: actWarn}
+	}
+	if l.Warned && !now.Before(l.goAt()) {
+		return action{kind: actGo, reason: ReasonDeadline}
 	}
 	// "Nobody signed in" comes only from the session list, never from a
 	// prompt that reached nobody (a signed-in user without a helper).
@@ -152,7 +165,7 @@ func (l *Ledger) shouldAsk(now time.Time) bool {
 // runner also re-checks the session list every tick).
 func nextWake(l *Ledger, now time.Time, tick time.Duration) time.Time {
 	wake := now.Add(tick)
-	for _, t := range []time.Time{l.deadline(), l.NextAskAt, l.RetryAskAt} {
+	for _, t := range []time.Time{l.goAt(), l.NextAskAt, l.RetryAskAt} {
 		if !t.IsZero() && t.After(now) && t.Before(wake) {
 			wake = t
 		}

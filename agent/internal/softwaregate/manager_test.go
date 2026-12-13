@@ -425,13 +425,14 @@ func TestGate_StopKeepsLedgerAndRearmResumes(t *testing.T) {
 	}
 }
 
-func TestGate_RearmPastDeadlineGoesAtOnce(t *testing.T) {
+func TestGate_RearmPastDeadlineWarnsThenGoes(t *testing.T) {
 	h := newHarness(t)
 	l := newLedger("cmd-1", "agent-1", testPayload(), t0)
 	if err := saveLedger(h.path, l); err != nil {
 		t.Fatal(err)
 	}
-	h.clock.t = t0.Add(9 * time.Hour)
+	rearmAt := t0.Add(9 * time.Hour)
+	h.clock.t = rearmAt
 	m := h.manager()
 	m.Rearm()
 	if r := h.next(); r.stdout != `{"gate":"go","reason":"deadline"}` {
@@ -439,6 +440,12 @@ func TestGate_RearmPastDeadlineGoesAtOnce(t *testing.T) {
 	}
 	if h.askCount() != 0 {
 		t.Fatal("asked after the deadline")
+	}
+	if len(h.notices) != 1 {
+		t.Fatalf("notices = %q, want the 5-minute warning first", h.notices)
+	}
+	if got := h.clock.Now(); got.Before(rearmAt.Add(warnBefore)) {
+		t.Fatalf("went at %v, less than 5 minutes after the late warning", got)
 	}
 }
 

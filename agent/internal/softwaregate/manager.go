@@ -285,6 +285,7 @@ func (m *Manager) loop(r *run) {
 				m.d.Notify(WarningTitle, warningBody(r.l.Payload))
 			}
 			r.l.Warned = true
+			r.l.WarnedAt = now
 			m.persist(r)
 		case actAsk:
 			kind, ok := m.ask(r, now, act.askTimeout)

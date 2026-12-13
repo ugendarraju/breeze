@@ -40,6 +40,9 @@ type Ledger struct {
 	// retried then without spending a postponement.
 	RetryAskAt time.Time `json:"retryAskAt,omitempty"`
 	Warned     bool      `json:"warned,omitempty"`
+	// WarnedAt is when the 5-minute warning went out; the deadline run waits
+	// at least that long after it (Ledger.goAt).
+	WarnedAt time.Time `json:"warnedAt,omitempty"`
 	// Reason is set once the gate has decided to go. It is saved BEFORE the
 	// result is handed off, so a crash in between re-sends the same answer
 	// rather than asking the user again.
