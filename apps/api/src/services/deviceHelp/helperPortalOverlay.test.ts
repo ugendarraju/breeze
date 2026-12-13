@@ -42,6 +42,8 @@ describe('withDeviceHelpPortal (fork)', () => {
     stateMock.mockResolvedValue({ version: 1, enabled: true });
     expect((await withDeviceHelpPortal(DEVICE, BASE)).showDeviceInfo).toBe(false);
     expect(BASE.showDeviceInfo).toBe(true); // input not mutated
+    expect((await withDeviceHelpPortal(DEVICE, BASE)).showRequestSupport).toBe(false); // "Send a request" duplicates "Open Support Ticket"
+    expect(BASE.showRequestSupport).toBe(true);
   });
 
   it('brands the tray HelpPoint by default', async () => {

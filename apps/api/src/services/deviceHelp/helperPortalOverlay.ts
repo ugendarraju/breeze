@@ -19,7 +19,8 @@ export const FORK_HELPER_BRANDING_DEFAULTS: BrandingValues = {
 
 export function withForkBrandingDefaults(settings: HelperSettings): HelperSettings {
   // fork: no "This computer" tray item; it opened the same window as "Open HelpPoint Assist".
-  const trimmed = { ...settings, showDeviceInfo: false };
+  // fork: no "Send a request" item either; "Open Support Ticket" is our one way to ask for help.
+  const trimmed = { ...settings, showDeviceInfo: false, showRequestSupport: false };
   const current = settings.branding;
   if (current?.state === 'set') {
     return { ...trimmed, branding: { ...current, values: { ...FORK_HELPER_BRANDING_DEFAULTS, ...current.values } } };
