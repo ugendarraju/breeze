@@ -90,6 +90,12 @@ var watchdogSupervisorCtl watchdogServiceController = windowsSCMController{}
 // (A2 — TypeTamperAlert wiring will read this).
 var watchdogSupervisorRestartCount atomic.Int64
 
+// watchdogObserver is told when the supervisor restarted a stopped or paused
+// watchdog (fork: tamper protection reports it unless Breeze stopped it).
+type watchdogObserver struct{ fn func(state string) }
+
+var watchdogRestartObserver atomic.Pointer[watchdogObserver]
+
 // startWatchdogSupervisor launches a goroutine that periodically verifies
 // the BreezeWatchdog Windows service is running, restarting it if found
 // stopped or paused. Cancel ctx to stop the goroutine.
@@ -125,6 +131,9 @@ func runWatchdogSupervisor(ctx context.Context, ctl watchdogServiceController, i
 
 	consecutiveFailures := 0
 	currentInterval := interval
+	// The first probe runs at agent start-up, when a boot can still have the
+	// watchdog waiting its turn to start: a restart then is not reported.
+	firstProbe := true
 
 	checkAndMaybeRestart := func() {
 		if err := ctx.Err(); err != nil {
@@ -175,6 +184,13 @@ func runWatchdogSupervisor(ctx context.Context, ctl watchdogServiceController, i
 				return
 			}
 			watchdogSupervisorRestartCount.Add(1)
+			if o := watchdogRestartObserver.Load(); o != nil && !firstProbe {
+				stateName := "stopped"
+				if state == svc.Paused {
+					stateName = "paused"
+				}
+				o.fn(stateName)
+			}
 			log.Info("watchdog supervisor: restart issued",
 				"totalRestarts", watchdogSupervisorRestartCount.Load())
 			consecutiveFailures = 0
@@ -196,6 +212,7 @@ func runWatchdogSupervisor(ctx context.Context, ctl watchdogServiceController, i
 	// interval to react to a watchdog that was already down at agent
 	// startup.
 	checkAndMaybeRestart()
+	firstProbe = false
 
 	for {
 		select {

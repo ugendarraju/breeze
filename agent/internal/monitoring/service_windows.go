@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/breeze-rmm/agent/internal/svcquery"
+	"github.com/breeze-rmm/agent/internal/tamperguard"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 )
@@ -49,6 +50,7 @@ func restartService(name string) error {
 	defer s.Close()
 
 	// Stop the service (ignore error if already stopped)
+	tamperguard.ExpectStop(name, "breeze_monitor_remediation", tamperguard.DefaultExpectedStopTTL) // a technician-driven stop is not tampering
 	status, err := s.Control(svc.Stop)
 	if err != nil {
 		// Already stopped is fine

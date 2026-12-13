@@ -90,6 +90,8 @@ const EXPECTED: Record<string, Classification> = {
   'PUT /:id/workloads': 'deny',
   'POST /:id/logs': 'deny',
   'POST /:id/boot-performance': 'deny',
+  // fork: tamper protection is never on for a parked device.
+  'POST /:id/tamper-events': 'deny',
   // #10190 W03: a parked device draws no prompts under an MSP identity.
   'GET /:id/prompt-identity/logo': 'deny',
   'GET /:id/prompt-identity/tray-icon': 'deny',

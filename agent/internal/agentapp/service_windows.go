@@ -251,6 +251,9 @@ func runServiceLoop(comps *agentComponents, r <-chan svc.ChangeRequest, changes 
 			changes <- cr.CurrentStatus
 		case svc.Stop, svc.Shutdown:
 			log.Info("SCM requested stop")
+			if cr.Cmd == svc.Stop {
+				noteTamperStop(comps) // fork: system shutdown is never tampering
+			}
 			changes <- svc.Status{State: svc.StopPending}
 			shutdownAgent(comps)
 			return false, 0

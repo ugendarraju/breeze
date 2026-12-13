@@ -21,6 +21,7 @@ import (
 	"github.com/breeze-rmm/agent/internal/remote/tools"
 	"github.com/breeze-rmm/agent/internal/securefs"
 	"github.com/breeze-rmm/agent/internal/selfuninstall"
+	"github.com/breeze-rmm/agent/internal/tamperguard"
 )
 
 func init() {
@@ -92,6 +93,10 @@ func handleSelfUninstall(h *Heartbeat, cmd Command) tools.CommandResult {
 	// From here until a failed hand-off, the user-helper logon task repair
 	// (#12580) must not put back what the teardown removes.
 	selfUninstallInProgress.Store(true)
+	// fork: tamper protection. Breeze's own uninstall is never tampering:
+	// mark both services' stops expected and undo the lock and the hidden
+	// Uninstall button first. EndUninstall below if the hand-off fails.
+	tamperguard.BeginUninstall()
 
 	removeConfig := tools.GetPayloadBool(cmd.Payload, "removeConfig", true)
 
@@ -102,6 +107,7 @@ func handleSelfUninstall(h *Heartbeat, cmd Command) tools.CommandResult {
 	if err := releaseIsolationForUninstallFn(h); err != nil {
 		admissionDone()
 		selfUninstallInProgress.Store(false)
+		tamperguard.EndUninstall()
 		return tools.NewErrorResult(fmt.Errorf("self-uninstall refused: isolation release could not be confirmed; agent service remains installed: %w", err), time.Since(start).Milliseconds())
 	}
 
@@ -109,6 +115,7 @@ func handleSelfUninstall(h *Heartbeat, cmd Command) tools.CommandResult {
 	if err != nil {
 		admissionDone()
 		selfUninstallInProgress.Store(false)
+		tamperguard.EndUninstall()
 		log.Error("self-uninstall preparation failed — teardown NOT handed off, agent service remains installed",
 			"error", err.Error(),
 		)

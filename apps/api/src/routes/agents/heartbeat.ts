@@ -160,6 +160,7 @@ import {
 } from '../../services/agentIdentityAssertion';
 import { normalizeRebindProtocolVersion } from '../../services/deviceReattach/protocol';
 import { rebindDirectiveForBeat } from '../../services/deviceReattach/rebindDirective';
+import { isTamperProtectionEnabled } from '../../services/tamperProtectionGate';
 
 /**
  * #1121 — pure collapse detector for the watchdogState tolerance gap.
@@ -3553,6 +3554,8 @@ heartbeatRoutes.post('/:id/heartbeat', bodyLimit({ maxSize: 5 * 1024 * 1024, onE
     ...(identityAssertion ? { identityAssertion } : {}),
     ...(rebind ? { rebind } : {}),
     ...(settingsDecision.retainState ? { retainState: settingsDecision.retainState } : {}),
+    // fork: tamper protection v1 rollout gate (BREEZE_TAMPER_PROTECTION_DEVICE_IDS).
+    tamperProtection: isTamperProtectionEnabled(scoped.deviceId),
   });
 });
 

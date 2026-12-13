@@ -43,3 +43,9 @@ func relatedProducts(upgradeCodes []string) ([]string, error) {
 	}
 	return products, nil
 }
+
+// InstalledAgentProducts returns the ProductCodes of the installed agent MSI
+// editions (fork: used by tamper protection to find the Uninstall entry).
+func InstalledAgentProducts() ([]string, error) {
+	return relatedProducts(AgentUpgradeCodes)
+}

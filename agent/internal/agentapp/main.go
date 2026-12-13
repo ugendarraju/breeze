@@ -41,6 +41,7 @@ import (
 	"github.com/breeze-rmm/agent/internal/securefs"
 	"github.com/breeze-rmm/agent/internal/sessionbroker"
 	"github.com/breeze-rmm/agent/internal/state"
+	"github.com/breeze-rmm/agent/internal/tamperguard"
 	"github.com/breeze-rmm/agent/internal/unifi"
 	"github.com/breeze-rmm/agent/internal/userhelper"
 	"github.com/breeze-rmm/agent/internal/websocket"
@@ -530,6 +531,11 @@ type agentComponents struct {
 	// workspaceIndexDone closes after crawls and watchers have fully exited.
 	// nil when workspaceIndexCancel is nil.
 	workspaceIndexDone <-chan struct{}
+
+	// fork: tamper protection drift tick (Windows service only; nil
+	// elsewhere). tamperGuard also classifies SCM Stop controls.
+	tamperGuard  *tamperguard.Guard
+	tamperCancel context.CancelFunc
 }
 
 // shutdownAgent gracefully stops all agent components.
@@ -553,6 +559,9 @@ func shutdownAgent(comps *agentComponents) {
 	// subsystem before telling the watchdog this is an intentional stop.
 	if comps.supervisorCancel != nil {
 		comps.supervisorCancel()
+	}
+	if comps.tamperCancel != nil {
+		comps.tamperCancel()
 	}
 
 	// Write stopping state so the watchdog knows shutdown is intentional.
@@ -585,6 +594,13 @@ func shutdownAgent(comps *agentComponents) {
 				})
 			})
 		}
+	}
+
+	// fork: send a tamper report spooled for this stop (noteTamperStop),
+	// after the stopping state and the watchdog notify, while the transport
+	// is still up. Nothing pending means no request.
+	if comps.tamperGuard != nil {
+		clock.runCtx("tamper report", tamperReportBudget, 0, comps.tamperGuard.Flush)
 	}
 
 	// The optional, platform/config-dependent component stops share a
@@ -798,6 +814,9 @@ func startAgent(cfg *config.Config) (*agentComponents, error) {
 	// supervise (and eventually force-kill) the wrong process, and would
 	// report the real agent as gone the moment the support client exits.
 	startupStatePath := state.PathInDir(config.ConfigDir())
+	if cfg.IsService && !cfg.SupportMode {
+		checkPreviousRunForTamper(startupStatePath) // fork: before the write below
+	}
 	if !cfg.SupportMode {
 		if err := state.Write(startupStatePath, &state.AgentState{
 			Status:    state.StatusStarting,
@@ -1206,6 +1225,11 @@ func startAgent(cfg *config.Config) (*agentComponents, error) {
 		supervisorCancel = supCancel
 		supervisorDone = startWatchdogSupervisor(supCtx)
 	}
+	var tamperGuard *tamperguard.Guard
+	var tamperCancel context.CancelFunc
+	if cfg.IsService && !cfg.SupportMode {
+		tamperGuard, tamperCancel = startTamperGuard(hb)
+	}
 
 	return &agentComponents{
 		hb:                   hb,
@@ -1219,6 +1243,8 @@ func startAgent(cfg *config.Config) (*agentComponents, error) {
 		unifiDone:            unifiDone,
 		workspaceIndexCancel: workspaceIndexCancel,
 		workspaceIndexDone:   workspaceIndexDone,
+		tamperGuard:          tamperGuard,
+		tamperCancel:         tamperCancel,
 	}, nil
 }
 

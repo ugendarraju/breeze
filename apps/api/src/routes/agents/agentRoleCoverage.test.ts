@@ -10,6 +10,7 @@ const MAIN_AGENT_ONLY_TELEMETRY_ROUTES = [
   // that registers one (routes/agents/index.ts).
   new URL('./logs.ts', import.meta.url),
   new URL('./wingetBootstrap.ts', import.meta.url),
+  new URL('./tamperEvents.ts', import.meta.url),
 ];
 
 describe('main-agent-only telemetry route invariant', () => {

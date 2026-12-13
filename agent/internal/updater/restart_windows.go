@@ -12,6 +12,7 @@ import (
 
 	"github.com/breeze-rmm/agent/internal/procspawn"
 	"github.com/breeze-rmm/agent/internal/psscript"
+	"github.com/breeze-rmm/agent/internal/tamperguard"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
@@ -39,6 +40,7 @@ func deferRollbackSwapToRestart() bool { return true }
 // Restart restarts the Windows service via SCM.
 // Used for non-update restarts where no binary swap is needed.
 func Restart() error {
+	expectAgentStop("agent_restart")
 	m, err := mgr.Connect()
 	if err != nil {
 		return fmt.Errorf("failed to connect to SCM: %w", err)
@@ -292,6 +294,7 @@ func buildRestartScript(opts restartScriptOptions) string {
 // loop (issue #816); for backup, so breeze-backup stays in lockstep with the
 // agent version it's slaved to.
 func RestartWithHelper(agent BinaryPair, userHelper *BinaryPair, backup *BinaryPair) error {
+	expectAgentStop("agent_update")
 	script := buildRestartScript(restartScriptOptions{
 		Agent:      agent,
 		UserHelper: userHelper,
@@ -356,6 +359,9 @@ func startWindowsRollbackHelper(journalPath string, journal rollbackSwapJournal,
 	if err != nil {
 		return err
 	}
+	// The rollback helper stops the watchdog as well as the agent.
+	expectAgentStop("agent_rollback")
+	tamperguard.ExpectStop(tamperguard.WatchdogService, "agent_rollback", tamperguard.DefaultExpectedStopTTL)
 	script, err := buildWindowsRollbackScript(windowsRollbackScriptOptions{JournalPath: journalPath, Journal: journal, Operation: operation, BackupDigests: digests})
 	if err != nil {
 		return err
@@ -401,6 +407,7 @@ func RestartSelf() error {
 }
 
 func startDetachedServiceRestart(tempPattern string) error {
+	expectAgentStop("agent_restart")
 	script := "Start-Sleep -Seconds 2\r\nRestart-Service -Name '" + serviceName + "' -Force\r\nRemove-Item -Path $PSCommandPath -Force -ErrorAction SilentlyContinue"
 	scriptPath, err := psscript.CreateTemp(tempPattern, script)
 	if err != nil {
@@ -456,3 +463,9 @@ func replaceRollbackFile(stagedPath, livePath string) error {
 // MoveFileEx with MOVEFILE_WRITE_THROUGH already flushes the rename on
 // Windows. Directory handles cannot be portably flushed with os.File.Sync.
 func syncRollbackDir(_ string) error { return nil }
+
+// expectAgentStop tells tamper protection that the coming stop of the agent
+// service is Breeze's own (update, restart, rollback), so it is not reported.
+func expectAgentStop(reason string) {
+	tamperguard.ExpectStop(serviceName, reason, tamperguard.DefaultExpectedStopTTL)
+}

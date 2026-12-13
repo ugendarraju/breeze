@@ -418,6 +418,7 @@ type HeartbeatResponse struct {
 	ConfirmTokenRotation   bool                   `json:"confirmTokenRotation,omitempty"`
 	HelperEnabled          bool                   `json:"helperEnabled,omitempty"`
 	UacInterceptionEnabled *bool                  `json:"uacInterceptionEnabled,omitempty"`
+	TamperProtection       *bool                  `json:"tamperProtection,omitempty"` // fork: tamper_protection.go
 	HelperSettings         *HelperSettings        `json:"helperSettings,omitempty"`
 	HelperUpgradeTo        string                 `json:"helperUpgradeTo,omitempty"`
 	WatchdogUpgradeTo      string                 `json:"watchdogUpgradeTo,omitempty"`
@@ -6405,6 +6406,7 @@ func (h *Heartbeat) processHeartbeatResponse(response *HeartbeatResponse) {
 		defer h.observeParkedBeat(false)
 	}
 	h.reconcileContainment(response.Containment)
+	applyTamperProtection(response)
 	// First: a scope change purges the old MSP's prompt list entries and
 	// replaces the identity before anything else in this response can create
 	// or replay a prompt (spec §3.6).

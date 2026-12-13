@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/breeze-rmm/agent/internal/serviceinstall"
+	"github.com/breeze-rmm/agent/internal/tamperguard"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 )
@@ -54,6 +55,7 @@ func (h *Heartbeat) installAndRestartWatchdog(targetVersion string) error {
 
 	// Stop the service so the .exe is unlocked (ignore the control error — it
 	// may already be stopped), then wait for it to actually reach Stopped.
+	tamperguard.ExpectStop(tamperguard.WatchdogService, "watchdog_upgrade", tamperguard.DefaultExpectedStopTTL)
 	_, _ = s.Control(svc.Stop)
 	deadline := time.Now().Add(15 * time.Second)
 	stopped := false

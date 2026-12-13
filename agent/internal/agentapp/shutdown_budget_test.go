@@ -38,7 +38,7 @@ func unitTimeoutStopSec(t *testing.T) time.Duration {
 // component sub-budget (which caps all four optional component stops however
 // many apply), the watchdog notify, and every ungated core stage.
 func nominalStageBudgets() time.Duration {
-	return componentStopBudget + watchdogNotifyBudget +
+	return componentStopBudget + watchdogNotifyBudget + tamperReportBudget +
 		drainStageBudget + websocketStopBudget + heartbeatStopBudget
 }
 
