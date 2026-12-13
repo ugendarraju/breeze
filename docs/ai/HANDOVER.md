@@ -14,6 +14,10 @@ _Last updated: 2026-12-13._
   as device PC-01 (Cubestack site) with 7-Zip 23.01 installed for update tests; dev root cert trusted in it.
 
 ## Open items (most urgent first)
+- 2026-12-13 Agent tamper protection v1 BUILT on branch `feature/tamper-protection` (not pushed, not deployed, not
+  tested on a real machine yet). Runbook + SYSTEM recovery script: docs/runbooks/tamper-protection.md. Next: VM test
+  on PC-01 (needs: API deployed to the dev server, `BREEZE_TAMPER_PROTECTION_DEVICE_IDS=<PC-01 device id>`, a fork
+  agent build on PC-01). First VM step: `sc.exe sdshow BreezeAgent` / `BreezeWatchdog` to confirm the default DACL.
 - 2026-12-13 Software-tab updates on the laptop (agent 0.132.103): Linphone 6.2.4 -> 6.2.5 PASSED; OBS 32.1.1 ->
   33.0.3 PASSED with Close & update after five API fixes (see BUGS.md: a 32-bit ASUS process held OBS's ProgramData
   hook DLL and its launcher relaunched it). After an update run, the user now gets "please restart" once no update
