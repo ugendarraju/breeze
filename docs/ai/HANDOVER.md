@@ -14,10 +14,18 @@ _Last updated: 2026-12-13._
   as device PC-01 (Cubestack site) with 7-Zip 23.01 installed for update tests; dev root cert trusted in it.
 
 ## Open items (most urgent first)
-- 2026-12-13 Agent tamper protection v1 BUILT on branch `feature/tamper-protection` (not pushed, not deployed, not
-  tested on a real machine yet). Runbook + SYSTEM recovery script: docs/runbooks/tamper-protection.md. Next: VM test
-  on PC-01 (needs: API deployed to the dev server, `BREEZE_TAMPER_PROTECTION_DEVICE_IDS=<PC-01 device id>`, a fork
-  agent build on PC-01). First VM step: `sc.exe sdshow BreezeAgent` / `BreezeWatchdog` to confirm the default DACL.
+- 2026-12-13 (late) fork-dev d4e98f28a6 = update prompt wave 1 + tamper protection + Assist work-log ticket +
+  Assist network share tools, merged via `integrate/wave1`, pushed and the API redeployed on the dev VM.
+  `BREEZE_TAMPER_PROTECTION_DEVICE_IDS` = PC-01 only (server .env; backup in ~/backups/env.before-tamper.*).
+  BLOCKED: agent 0.132.104 (needed for the lock, the Ask prompt and deferred results) is not published: the publish
+  needs the owner's go-ahead because it goes to every device (no per-device rollout).
+  Next once published: PC-01 tests (sc stop / Stop-Service denied for admin, taskkill -> restart + alert, Uninstall
+  hidden, Ask user & update, Assist create_network_share -> work-log ticket -> remove the share), then laptop
+  low-risk checks (Ask on a closed app, restart notice, tray menu, work-log ticket). Self-update under the lock
+  needs a later 0.132.105. Runbook + SYSTEM recovery script: docs/runbooks/tamper-protection.md.
+  Verification: API typecheck PASS, astro check PASS, Go builds (win/linux/darwin) PASS; remaining local test
+  failures also fail on 2e3d177702 (CRLF/Windows host) except agentToolCatalog x3 (create_support_ticket, BUGS).
+  Not run: integration/RLS suites (no Docker here), go test -race (no gcc). Research: docs/research/end-user-assist-requests.md.
 - 2026-12-13 Software-tab updates on the laptop (agent 0.132.103): Linphone 6.2.4 -> 6.2.5 PASSED; OBS 32.1.1 ->
   33.0.3 PASSED with Close & update after five API fixes (see BUGS.md: a 32-bit ASUS process held OBS's ProgramData
   hook DLL and its launcher relaunched it). After an update run, the user now gets "please restart" once no update
