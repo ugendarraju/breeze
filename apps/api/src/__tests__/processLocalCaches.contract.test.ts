@@ -110,6 +110,8 @@ const CACHES: Record<string, Classification> = {
   'apps/api/src/services/attestation/playIntegrity.ts#cachedAccessToken': { kind: 'process-local', reason: TOKEN },
   'apps/api/src/services/attestation/playIntegrity.ts#cachedServiceAccount': { kind: 'process-local', reason: ENV },
   'apps/api/src/services/attestation/playIntegrity.ts#cachedServiceAccountRaw': { kind: 'process-local', reason: ENV },
+  'apps/api/src/services/tamperProtectionGate.ts#cachedRaw': { kind: 'process-local', reason: ENV },
+  'apps/api/src/services/tamperProtectionGate.ts#cachedIds': { kind: 'process-local', reason: ENV },
   'apps/api/src/services/attestation/androidKeyAttestation.ts#cachedRootSpkis': { kind: 'process-local', reason: 'Google attestation root SPKIs parsed from in-code PEMs' },
   'apps/api/src/middleware/bearerTokenAuth.ts#cachedJwks': { kind: 'process-local', reason: JWKS },
   'apps/api/src/services/cfAccessJwt.ts#cachedJwks': { kind: 'process-local', reason: JWKS },
