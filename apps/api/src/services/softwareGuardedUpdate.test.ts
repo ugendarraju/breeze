@@ -103,6 +103,17 @@ describe('buildGuardedUpdateScript', () => {
     }
   });
 
+  // fork: ASUS ArmourySocketServer relaunched asus_framework (holding OBS's hook DLL)
+  // within a second of each close, so force mode never got past it.
+  it('force mode also closes the launcher of a blocker that comes back, never a service or Windows', () => {
+    const force = buildGuardedUpdateScript([OBS], 'force');
+    expect(force).toContain('if (-not $bp -or -not $stoppedPaths.Contains($bp)) { continue }');
+    expect(force).toContain('$l = Get-Launcher $b.Id');
+    expect(force).toContain('Get-CimInstance Win32_Service -Filter "ProcessId=$($par.ProcessId)"');
+    expect(force).toContain('$par.SessionId -eq 0');
+    expect(buildGuardedUpdateScript([OBS], 'wait')).not.toContain('Get-Launcher $b.Id');
+  });
+
   // fork: OBS's installer also checks %ProgramData%\\obs-studio-hook\\graphics-hook*.dll.
   it('also watches ProgramData folders named after the install folder', () => {
     const script = buildDetectScript([OBS]);
@@ -179,7 +190,7 @@ describe('buildGuardedUpdateScript', () => {
 
   it('force mode closes the whole blocking app and re-checks, up to 3 rounds', () => {
     const script = buildGuardedUpdateScript([OBS], 'force');
-    expect(script).toContain('for ($round = 1; $round -le 3 -and $blockers.Count -gt 0; $round++)');
+    expect(script).toContain('for ($round = 1; $round -le 4 -and $blockers.Count -gt 0; $round++)');
     expect(script).toContain('if ($pp -and ($paths -contains $pp)) { $targets += $p }');
     expect(script).toContain('-not $_.StartsWith($env:SystemRoot');
     expect(buildGuardedUpdateScript([OBS], 'wait')).not.toContain('$round');

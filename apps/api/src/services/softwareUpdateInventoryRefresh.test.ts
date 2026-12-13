@@ -67,3 +67,23 @@ describe('scheduleInventoryRefreshAfterUpdate', () => {
     await expect(h.deferred[0]!()).resolves.toBeUndefined();
   });
 });
+
+describe('restart notice', () => {
+  it('names what was updated, once each, and asks for a restart', async () => {
+    const { buildRestartNotice } = await import('./softwareUpdateInventoryRefresh');
+    expect(buildRestartNotice(['OBS Studio']).body).toBe('OBS Studio was updated. Please save your work and restart your computer to finish.');
+    expect(buildRestartNotice(['A', 'B', 'A']).body).toMatch(/^A, B were updated\./);
+    expect(buildRestartNotice(['A', 'B', 'C', 'D', 'E']).body).toMatch(/^A, B, C and 2 more were updated\./);
+  });
+
+  it('counts only packages that were really updated', async () => {
+    const { updatedNames } = await import('./softwareUpdateInventoryRefresh');
+    const stdout = [
+      'BREEZE_SOFTWARE_UPDATE {"phase":"update","packageId":"a","name":"App A","outcome":"updated","exitCode":0,"programs":[]}',
+      'BREEZE_SOFTWARE_UPDATE {"phase":"update","packageId":"b","name":"App B","outcome":"blocked","exitCode":null,"programs":["X"]}',
+    ].join('\n');
+    expect(updatedNames({ type: 'script', status: 'failed', payload: { scriptId: 'software_update_guarded' }, result: { stdout } })).toEqual(['App A']);
+    expect(updatedNames({ type: 'software_update', status: 'completed', payload: { name: 'Zoom' }, result: {} })).toEqual(['Zoom']);
+    expect(updatedNames({ type: 'software_update', status: 'failed', payload: { name: 'Zoom' }, result: {} })).toEqual([]);
+  });
+});

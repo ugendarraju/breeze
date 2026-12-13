@@ -291,6 +291,25 @@ function Get-Blockers([string]$dir) {
   return ,$found
 }
 
+# The program that started this one, if it is safe to close: not Windows, a service,
+# Explorer or Breeze itself. Child processes of the same program are skipped over.
+function Get-Launcher([int]$id) {
+  $cur = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction SilentlyContinue
+  for ($i = 0; $i -lt 8 -and $cur; $i++) {
+    $par = Get-CimInstance Win32_Process -Filter "ProcessId=$($cur.ParentProcessId)" -ErrorAction SilentlyContinue
+    if (-not $par) { return $null }
+    # A reused PID belongs to a newer process, not the real parent.
+    if ($par.CreationDate -gt $cur.CreationDate) { return $null }
+    if ($par.ExecutablePath -and $cur.ExecutablePath -and $par.ExecutablePath -eq $cur.ExecutablePath) { $cur = $par; continue }
+    $name = [IO.Path]::GetFileNameWithoutExtension([string]$par.Name)
+    if ($skip.Contains([int]$par.ProcessId) -or ($protected -contains $name) -or $par.SessionId -eq 0) { return $null }
+    if (-not $par.ExecutablePath -or $par.ExecutablePath.StartsWith($env:SystemRoot, [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    if (Get-CimInstance Win32_Service -Filter "ProcessId=$($par.ProcessId)" -ErrorAction SilentlyContinue) { return $null }
+    return (Get-Process -Id $par.ProcessId -ErrorAction SilentlyContinue)
+  }
+  return $null
+}
+
 function Get-Labels($procs) {
   $labels = @()
   foreach ($p in $procs) {
@@ -328,7 +347,8 @@ exit 0
  * (Chrome reloads OBS's virtual camera). Up to 3 rounds; Windows' own executables are
  * never widened to all their instances.
  */
-const FORCE_BLOCK = `    for ($round = 1; $round -le 3 -and $blockers.Count -gt 0; $round++) {
+const FORCE_BLOCK = `    $stoppedPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    for ($round = 1; $round -le 4 -and $blockers.Count -gt 0; $round++) {
       $paths = @($blockers | ForEach-Object { try { $_.Path } catch { $null } } | Where-Object { $_ -and -not $_.StartsWith($env:SystemRoot, [StringComparison]::OrdinalIgnoreCase) } | Sort-Object -Unique)
       $targets = @($blockers)
       if ($paths.Count -gt 0) {
@@ -339,9 +359,24 @@ const FORCE_BLOCK = `    for ($round = 1; $round -le 3 -and $blockers.Count -gt 
           if ($pp -and ($paths -contains $pp)) { $targets += $p }
         }
       }
+      # A blocker that is back after being closed has a launcher restarting it
+      # (ASUS ArmourySocketServer relaunched asus_framework within a second): close that too.
+      foreach ($b in @($targets)) {
+        $bp = $null
+        try { $bp = $b.Path } catch {}
+        if (-not $bp -or -not $stoppedPaths.Contains($bp)) { continue }
+        $l = Get-Launcher $b.Id
+        if ($l -and -not ($targets | Where-Object { $_.Id -eq $l.Id })) {
+          $targets += $l
+          Write-Output "$($b.ProcessName) came back after being closed; also closing $($l.ProcessName) (PID $($l.Id)), which restarts it"
+        }
+      }
       foreach ($t in $targets) {
+        $tp = $null
+        try { $tp = $t.Path } catch {}
         try {
           Stop-Process -Id $t.Id -Force -ErrorAction Stop
+          if ($tp) { [void]$stoppedPaths.Add($tp) }
           Write-Output "Stopped $($t.ProcessName) (PID $($t.Id)) for $($pkg.Name)"
         } catch {
           Write-Output "Could not stop $($t.ProcessName) (PID $($t.Id)): $($_.Exception.Message)"
