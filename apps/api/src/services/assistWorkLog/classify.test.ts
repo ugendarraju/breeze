@@ -13,6 +13,9 @@ describe('isAssistWorkLogAction', () => {
     // A tool added after this list was written is logged by default.
     ['manage_network_shares', { action: 'create', name: 'test', path: 'D:\\test' }],
     ['some_future_tool', {}],
+    ['create_network_share', { deviceId: 'device-1', path: 'D:\\test', shareName: 'test' }],
+    ['remove_network_share', { deviceId: 'device-1', shareName: 'test' }],
+    ['mcp__breeze__create_network_share', { deviceId: 'device-1', path: 'D:\\test', shareName: 'test' }],
   ])('logs %s %j', (tool, input) => {
     expect(isAssistWorkLogAction(tool, input)).toBe(true);
   });

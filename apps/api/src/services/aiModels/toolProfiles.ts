@@ -197,7 +197,7 @@ export const STALE_WINDOW_AUTO_FLOOR: Readonly<Record<ProfiledSurface, Constrain
 export type ProfilePrefixTokens = Readonly<Record<ProfiledSurface, Readonly<Record<'minimal' | 'standard' | 'full', number | null>>>>;
 export const PROFILE_PREFIX_TOKENS: ProfilePrefixTokens = Object.freeze({
   chat: { minimal: 3344, standard: 11037, full: 128300 },
-  helper: { minimal: 3325, standard: 5136, full: 8562 }, // fork: re-measured 2026-12-11 with create_support_ticket
+  helper: { minimal: 3550, standard: 5361, full: 10160 }, // fork: re-measured 2026-12-13 with create_support_ticket, propose_request and the network share tools
   script_builder: { minimal: 3419, standard: 4238, full: 6372 },
   // Re-measured 2026-12-04 (#13236 W1): the whole-catalog grant
   // (`agent-full-whole-catalog`) is now one of the variants; its `full` is the largest.
