@@ -2111,6 +2111,7 @@ function createGatedSessionPreToolUse(session: ActiveSession) {
 
           if (decision === 'denied') {
             helperOutcome = 'not_approved';
+            queueAssistWorkLog(session);
             return { allowed: false, error: 'This action was denied by organization policy' };
           }
 
@@ -2160,6 +2161,7 @@ function createGatedSessionPreToolUse(session: ActiveSession) {
             captureException(err instanceof Error ? err : new Error(String(err)));
             console.error('[AI-SDK] Failed to close out settled helper approval record:', helperExec.id, err);
           }
+          queueAssistWorkLog(session);
           return {
             allowed: false,
             error: 'Tool execution was rejected or timed out awaiting administrator approval',
@@ -4172,6 +4174,19 @@ async function topologyPostToolUse(session: ActiveSession, toolName: string, inp
   }
 }
 
+/**
+ * fork: record a Breeze Assist session's device changes on its work-log ticket
+ * (services/assistWorkLog). Helper sessions only. Fire-and-forget and loaded
+ * lazily: it can never block, fail or slow a turn.
+ */
+function queueAssistWorkLog(session: ActiveSession): void {
+  if (!session.auth.helperDeviceId) return;
+  const sessionId = session.breezeSessionId;
+  void import('./assistWorkLog/sync')
+    .then((m) => m.queueAssistWorkLogSync(sessionId))
+    .catch((err) => captureException(err instanceof Error ? err : new Error(String(err))));
+}
+
 export function createSessionPostToolUse(session: ActiveSession): PostToolUseCallback {
   return async (toolName, input, output, isError, durationMs, sealed, handoff, sdkToolUseId) => {
     // #11989: take this call's approval record before any early return, so a
@@ -4557,6 +4572,10 @@ export function createSessionPostToolUse(session: ActiveSession): PostToolUseCal
         }
       }
     }
+
+    // 2b-ii. fork: Assist work-log ticket — a helper call PAM let run is now
+    // closed; log it on the session's ticket (fire-and-forget).
+    if (executingRow && !refusalLedgered) queueAssistWorkLog(session);
 
     // 2c. Auto-flag session on tool failure (first failure only). A
     // correctable input refusal is held until the turn ends and dropped if the
