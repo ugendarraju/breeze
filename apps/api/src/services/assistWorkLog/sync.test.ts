@@ -12,6 +12,7 @@ const h = vi.hoisted(() => ({
   addComment: vi.fn(),
   changeStatus: vi.fn(),
   captureException: vi.fn(),
+  savepoints: 0,
   sessionRow: (() => ({})) as () => Record<string, unknown>,
 }));
 
@@ -46,6 +47,7 @@ vi.mock('../../db', () => {
       }),
     },
     runOutsideDbContext: (fn: () => unknown) => fn(),
+    withDbTransaction: (fn: () => Promise<unknown>) => { h.savepoints += 1; return fn(); },
     withSystemDbAccessContext: async (fn: () => Promise<unknown>) => {
       try {
         return await fn();
@@ -105,7 +107,7 @@ beforeEach(() => {
   h.locks.clear();
   h.release = [];
   session = {
-    id: 'sess-1', deviceId: 'dev-1', title: 'Create a shared folder',
+    id: 'sess-1', orgId: 'org-1', deviceId: 'dev-1', title: 'Create a shared folder',
     contextSnapshot: { source: 'helper', hostname: 'ASUS-ROG', helperUser: 'Asha Rao', clientTools: [{ name: 'x' }] },
   };
   ticket = null;
@@ -114,7 +116,7 @@ beforeEach(() => {
   h.rows.set(tickets, []);
   setExecutions([]);
   h.createTicket.mockReset().mockImplementation(async () => {
-    ticket = { id: 'ticket-1', status: 'new', deletedAt: null, mergedIntoTicketId: null };
+    ticket = { id: 'ticket-1', orgId: 'org-1', status: 'new', deletedAt: null, mergedIntoTicketId: null };
     h.rows.set(tickets, [ticket]);
     return { ok: true, ticketId: 'ticket-1', orgId: 'org-1', ticketNumber: 'T-1' };
   });
@@ -123,6 +125,7 @@ beforeEach(() => {
     if (ticket) ticket.status = target.status;
   });
   h.captureException.mockReset();
+  h.savepoints = 0;
 });
 
 describe('syncAssistWorkLog', () => {
@@ -219,6 +222,40 @@ describe('turn-end status', () => {
     setExecutions([exec('d1', { status: 'rejected', elevationStatus: 'denied', elevationDeniedByName: 'Jane Tech', denialReason: 'No shares' })]);
     expect(await syncAssistWorkLog('sess-1', { settle: true })).toMatchObject({ status: 'open' });
     expect(h.addComment.mock.calls[0]![1].content).toContain('Denied by Jane Tech. Reason: No shares');
+  });
+
+  it('resolution note lists only the turn that resolved it', async () => {
+    setExecutions([exec('e1', { status: 'failed', errorMessage: 'Access is denied' })]);
+    expect(await syncAssistWorkLog('sess-1', { settle: true })).toMatchObject({ status: 'open' });
+    setExecutions([exec('e1', { status: 'failed', errorMessage: 'Access is denied' }), exec('e2', { toolInput: { action: 'mkdir', path: 'D:\\retry' } })]);
+    expect(await syncAssistWorkLog('sess-1', { settle: true })).toMatchObject({ status: 'resolved' });
+    const note = (h.changeStatus.mock.calls.at(-1)![2] as { resolutionNote: string }).resolutionNote;
+    expect(note).toContain('1 action for Asha Rao in its last turn');
+    expect(note.match(/^- /gm)).toHaveLength(1);
+  });
+
+  it('a refused status change keeps the notes and the ticket, and retries next settle', async () => {
+    setExecutions([exec('e1')]);
+    h.changeStatus.mockRejectedValueOnce(new Error('Ticket was modified concurrently'));
+    const first = await syncAssistWorkLog('sess-1', { settle: true });
+    expect(first).toMatchObject({ kind: 'synced', ticketId: 'ticket-1', created: true, appended: 1 });
+    expect(first).not.toHaveProperty('status');
+    expect(h.savepoints).toBe(1);
+    expect(h.captureException).toHaveBeenCalledTimes(1);
+    expect((session.contextSnapshot as Row).assistWorkLog).toMatchObject({ ticketId: 'ticket-1', settledCount: 0 });
+
+    expect(await syncAssistWorkLog('sess-1', { settle: true })).toMatchObject({ status: 'resolved', appended: 0 });
+    expect(h.createTicket).toHaveBeenCalledTimes(1);
+  });
+
+  it('starts a new ticket when the old one was moved to another organization', async () => {
+    setExecutions([exec('e1')]);
+    await syncAssistWorkLog('sess-1');
+    ticket!.orgId = 'org-other';
+    h.createTicket.mockResolvedValueOnce({ ok: true, ticketId: 'ticket-2', orgId: 'org-1', ticketNumber: 'T-2' });
+    setExecutions([exec('e1'), exec('e2')]);
+    expect(await syncAssistWorkLog('sess-1')).toMatchObject({ ticketId: 'ticket-2', created: true, appended: 1 });
+    expect(h.addComment.mock.calls.at(-1)![0]).toBe('ticket-2');
   });
 
   it('settle swallows and reports failures', async () => {

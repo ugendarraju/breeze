@@ -47,6 +47,44 @@ describe('redaction and caps', () => {
     expect(text).toContain('"action":"write"');
   });
 
+  it('keeps every parameter after a redacted one', () => {
+    const text = formatToolInput({ command: 'password=Hunter2xx', path: 'D:\\test', name: 'test' });
+    expect(text).not.toContain('Hunter2xx');
+    expect(text).toContain('"path":"D:\\\\test"');
+    expect(text).toContain('"name":"test"');
+    expect(() => JSON.parse(text)).not.toThrow();
+  });
+
+  it.each([
+    ['net user bob Secret123! /add', 'Secret123!'],
+    ["New-LocalUser -Name bob -Password (ConvertTo-SecureString 'Hunter2xx' -AsPlainText -Force)", 'Hunter2xx'],
+    ['ConvertTo-SecureString -String "Hunter2xx" -AsPlainText -Force', 'Hunter2xx'],
+    ['cmdkey /add:srv /user:bob /pass:Hunter2xx', 'Hunter2xx'],
+    ['net use Z: \\\\srv\\share Hunter2xx /user:bob', 'Hunter2xx'],
+    ["$cred = 'Hunter2xx'; Do-Thing", 'Hunter2xx'],
+    ["$password = 'Hunter2xx'", 'Hunter2xx'],
+    ['Set-Thing -Password Hunter2xx -Name x', 'Hunter2xx'],
+    ['tool --password Hunter2xx --user bob', 'Hunter2xx'],
+    ['schtasks /create /tn x /ru bob /rp Hunter2xx', 'Hunter2xx'],
+  ])('scrubs the credential in %s', (command, secret) => {
+    const text = formatToolInput({ commandType: 'script', script: command });
+    expect(text).not.toContain(secret);
+    expect(text).toContain('[REDACTED]');
+  });
+
+  it('leaves the D:\\test share command readable', () => {
+    const text = formatToolInput({ script: "New-SmbShare -Name test -Path 'D:\\test' -FullAccess 'Everyone'" });
+    expect(text).toContain('New-SmbShare -Name test -Path');
+    expect(text).not.toContain('[REDACTED]');
+  });
+
+  it('scrubs credentials the person typed in chat', () => {
+    const text = formatUserRequest('my password is Hunter2xx and the wifi key: abcd1234, please map the drive')!;
+    expect(text).not.toContain('Hunter2xx');
+    expect(text).not.toContain('abcd1234');
+    expect(text).toContain('please map the drive');
+  });
+
   it('caps each parameter value and the whole parameter text', () => {
     const one = formatToolInput({ script: 'x'.repeat(5000) });
     expect(one.length).toBeLessThan(400);
@@ -97,6 +135,18 @@ describe('formatApproval', () => {
     expect(formatApproval(entry({ status: 'rejected', elevationStatus: 'expired', elevationApproverName: null })))
       .toBe('Not approved: timed out waiting for approval.');
   });
+
+  it('gives the close-out reason when the chat stopped waiting', () => {
+    expect(formatApproval(entry({ status: 'rejected', elevationStatus: 'pending', elevationApproverName: null, errorMessage: 'The chat was stopped' })))
+      .toBe('Not approved: The chat was stopped');
+  });
+
+  it('does not call an approved-but-stopped action a timeout', () => {
+    expect(formatApproval(entry({ status: 'rejected', elevationStatus: 'approved', errorMessage: 'Approved, but the turn stopped before it ran' })))
+      .toBe('Approved by Jane Tech on 2026-12-13 10:02 UTC, but it did not run: Approved, but the turn stopped before it ran');
+    expect(formatApproval(entry({ status: 'rejected', elevationStatus: 'auto_approved', elevationApproverName: null, ruleName: 'Allow folders' })))
+      .toBe('Approved automatically by PAM rule "Allow folders" on 2026-12-13 10:02 UTC, but it did not run: the chat had stopped waiting.');
+  });
 });
 
 describe('formatWorkLogNote', () => {
@@ -120,9 +170,9 @@ describe('formatWorkLogNote', () => {
     expect(entryOutcome({ status: 'rejected' })).toBe('not_run');
   });
 
-  it('builds a resolution note listing every action', () => {
+  it('builds a resolution note listing the turn\'s actions', () => {
     const note = formatResolutionNote(['file_operations (mkdir)', 'execute_command (script)'], 'Asha');
-    expect(note).toContain('2 actions for Asha');
+    expect(note).toContain('2 actions for Asha in its last turn');
     expect(note).toContain('- execute_command (script)');
   });
 });

@@ -20,7 +20,7 @@
  */
 import { and, asc, desc, eq, inArray, lte, sql } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
-import { db, runOutsideDbContext, withSystemDbAccessContext } from '../../db';
+import { db, runOutsideDbContext, withDbTransaction, withSystemDbAccessContext } from '../../db';
 import { aiMessages, aiSessions, aiToolExecutions } from '../../db/schema/ai';
 import { elevationRequests } from '../../db/schema/elevations';
 import { tickets } from '../../db/schema/portal';
@@ -49,6 +49,8 @@ export interface LoggedAction {
 
 export interface AssistWorkLogState {
   ticketId?: string;
+  /** The org the ticket was created in: a ticket moved out of it is not written to again. */
+  ticketOrgId?: string;
   /** Ticketing is off for the org: stop trying for the rest of the session. */
   ticketingOff?: boolean;
   logged?: LoggedAction[];
@@ -73,6 +75,7 @@ function readState(snapshot: Record<string, unknown> | null): AssistWorkLogState
     : [];
   return {
     ...(typeof value.ticketId === 'string' ? { ticketId: value.ticketId } : {}),
+    ...(typeof value.ticketOrgId === 'string' ? { ticketOrgId: value.ticketOrgId } : {}),
     ...(value.ticketingOff === true ? { ticketingOff: true } : {}),
     logged,
     settledCount: typeof value.settledCount === 'number' ? value.settledCount : 0,
@@ -152,16 +155,20 @@ function summaryOf(title: string | null, firstMessage: string | null): string {
   return text.length > SUMMARY_MAX_CHARS ? `${text.slice(0, SUMMARY_MAX_CHARS - 3)}...` : text;
 }
 
-/** A ticket the log can still write to: present, not deleted, not merged away. */
-async function usableTicket(ticketId: string | undefined): Promise<{ id: string; status: TicketStatus } | null> {
+/**
+ * A ticket the log can still write to: present, not deleted, not merged away,
+ * and still in the organization it was created in (a ticket moved to another
+ * customer must not keep receiving notes about this computer).
+ */
+async function usableTicket(ticketId: string | undefined, orgId: string | undefined): Promise<{ id: string; orgId: string; status: TicketStatus } | null> {
   if (!ticketId) return null;
   const [row] = await db
-    .select({ id: tickets.id, status: tickets.status, deletedAt: tickets.deletedAt, mergedIntoTicketId: tickets.mergedIntoTicketId })
+    .select({ id: tickets.id, orgId: tickets.orgId, status: tickets.status, deletedAt: tickets.deletedAt, mergedIntoTicketId: tickets.mergedIntoTicketId })
     .from(tickets)
     .where(eq(tickets.id, ticketId))
     .limit(1);
-  if (!row || row.deletedAt || row.mergedIntoTicketId) return null;
-  return { id: row.id, status: row.status as TicketStatus };
+  if (!row || row.deletedAt || row.mergedIntoTicketId || (orgId && row.orgId !== orgId)) return null;
+  return { id: row.id, orgId: row.orgId, status: row.status as TicketStatus };
 }
 
 /**
@@ -197,7 +204,7 @@ export async function syncAssistWorkLog(sessionId: string, opts: { settle?: bool
     if (fresh.length > 0 && room <= 0) return { kind: 'skipped', reason: 'limit_reached' };
     const toLog = fresh.slice(0, Math.max(room, 0));
 
-    let ticket = await usableTicket(state.ticketId);
+    let ticket = await usableTicket(state.ticketId, state.ticketOrgId);
     if (toLog.length === 0 && (!opts.settle || !ticket)) return { kind: 'skipped', reason: 'nothing_to_log' };
 
     const requesterName = typeof snapshot.helperUser === 'string' && snapshot.helperUser.trim()
@@ -219,7 +226,7 @@ export async function syncAssistWorkLog(sessionId: string, opts: { settle?: bool
         return { kind: 'skipped', reason: 'device_unavailable' };
       }
       // A merged or deleted ticket is replaced; its notes stay where they were.
-      ticket = { id: result.ticketId, status: 'new' };
+      ticket = { id: result.ticketId, orgId: result.orgId, status: 'new' };
       created = true;
     }
 
@@ -253,24 +260,40 @@ export async function syncAssistWorkLog(sessionId: string, opts: { settle?: bool
     // a turn whose actions all succeeded resolves the ticket, a turn with a
     // failure or refusal (re)opens it, and a turn that changed nothing leaves
     // a status a technician set alone.
+    //
+    // The status change runs in its own savepoint with the catch outside it
+    // (CLAUDE.md withDbTransaction rule): a refused transition or a concurrent
+    // technician edit must not roll back the notes and the new ticket above.
+    // The turn stays unsettled, so the next settle tries again.
     let settledCount = Math.min(state.settledCount ?? 0, logged.length);
     let status: TicketStatus | undefined;
     if (opts.settle && logged.length > settledCount) {
       const turnActions = logged.slice(settledCount);
       const allSucceeded = turnActions.every((a) => a.outcome === 'succeeded');
-      if (allSucceeded && OPEN_STATUSES.has(ticket.status)) {
-        await changeTicketStatus(ticket.id, { status: 'resolved' }, {
-          resolutionNote: formatResolutionNote(logged.map((a) => a.label), requesterName),
-        }, ASSIST_ACTOR);
-        status = 'resolved';
-      } else if (!allSucceeded && (ticket.status === 'new' || ticket.status === 'resolved')) {
-        await changeTicketStatus(ticket.id, { status: 'open' }, {}, ASSIST_ACTOR);
-        status = 'open';
+      const currentStatus = ticket.status;
+      const target: TicketStatus | undefined = allSucceeded
+        ? (OPEN_STATUSES.has(currentStatus) ? 'resolved' : undefined)
+        : (currentStatus === 'new' || currentStatus === 'resolved' ? 'open' : undefined);
+      try {
+        if (target) {
+          const ticketId = ticket.id;
+          await withDbTransaction(() => changeTicketStatus(
+            ticketId,
+            { status: target },
+            target === 'resolved'
+              ? { resolutionNote: formatResolutionNote(turnActions.map((a) => a.label), requesterName) }
+              : {},
+            ASSIST_ACTOR,
+          ));
+          status = target;
+        }
+        settledCount = logged.length;
+      } catch (err) {
+        report(err, sessionId);
       }
-      settledCount = logged.length;
     }
 
-    await writeState(sessionId, { ticketId: ticket.id, logged, settledCount });
+    await writeState(sessionId, { ticketId: ticket.id, ticketOrgId: ticket.orgId, logged, settledCount });
     return { kind: 'synced', ticketId: ticket.id, created, appended: toLog.length, ...(status ? { status } : {}) };
   }, 'assist-worklog'));
 }

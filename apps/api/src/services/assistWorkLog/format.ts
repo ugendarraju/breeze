@@ -49,6 +49,40 @@ export function entryOutcome(entry: Pick<WorkLogEntry, 'status'>): WorkLogOutcom
   return 'not_run';
 }
 
+/**
+ * Credentials typed into a command line or a chat message, which the shared
+ * key-based redactors do not see (they catch `password=...` and keyed JSON).
+ * The Assist share/user flows invite exactly these: `net user bob Pw1 /add`,
+ * `-Password (ConvertTo-SecureString 'Pw1' -AsPlainText)`, `cmdkey /pass:Pw1`,
+ * `net use Z: \\srv\share Pw1 /user:bob`, "my password is Pw1".
+ */
+const COMMAND_SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
+  // ConvertTo-SecureString 'x' / -String "x"
+  [/(ConvertTo-SecureString\s+(?:-String\s+)?)(['"])[^'"]*\2/gi, '$1$2[REDACTED]$2'],
+  // -Password x, --password x, -Pwd 'x', -Token x (a literal, not a ( or $ expression)
+  [/((?:^|[\s;(])--?(?:password|passwd|pwd|pass|secret|token|apikey|api-key|accesskey|secretkey)(?:\s+|[=:]))(['"]?)(?![($])[^\s'"]+\2/gi, '$1$2[REDACTED]$2'],
+  // /pass:x, /password:x, /pwd:x, /p:x (cmdkey and friends)
+  [/((?:^|\s)\/(?:pass|password|pwd|p):)(\S+)/gi, '$1[REDACTED]'],
+  // schtasks /rp x
+  [/((?:^|\s)\/rp\s+)(?!\/)(\S+)/gi, '$1[REDACTED]'],
+  // net user <name> <password> (not * or a /switch)
+  [/(\bnet1?\s+user\s+(?:"[^"]+"|\S+)\s+)(?![/*])("[^"]*"|\S+)/gi, '$1[REDACTED]'],
+  // net use [drive:] \\server\share <password>
+  [/(\bnet1?\s+use\s+(?:\S+:\s+)?\\\\\S+\s+)(?![/*])("[^"]*"|\S+)/gi, '$1[REDACTED]'],
+  // $password = 'x' / $secret="x" / $cred = 'x'
+  [/(\$\w*(?:pass|pwd|secret|token|key|cred)\w*\s*=\s*)(['"])[^'"]*\2/gi, '$1$2[REDACTED]$2'],
+  // "my password is x", "PIN: 1234", "the wifi key is x"
+  [/(\b(?:password|passcode|passphrase|pin|pwd|key)\s*(?:is|was|:|=)\s*)(['"]?)[^\s'"]+\2/gi, '$1$2[REDACTED]$2'],
+];
+
+/** Every free-text value that goes on the ticket passes through here. */
+export function scrubText(text: string): string {
+  return COMMAND_SECRET_PATTERNS.reduce(
+    (current, [pattern, replacement]) => current.replace(pattern, replacement),
+    redactAiToolOutputText(text),
+  );
+}
+
 function truncate(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
@@ -62,11 +96,12 @@ function formatWhen(at: Date | null): string {
 export function formatUserRequest(text: string | null): string | null {
   const trimmed = text?.trim();
   if (!trimmed) return null;
-  return truncate(redactAiToolOutputText(trimmed), USER_REQUEST_MAX_CHARS);
+  return truncate(scrubText(trimmed), USER_REQUEST_MAX_CHARS);
 }
 
+/** Scrub and cap each string leaf: never the joined JSON, where a text match runs past its value. */
 function capValues(value: unknown, depth = 0): unknown {
-  if (typeof value === 'string') return truncate(value, PARAM_VALUE_MAX_CHARS);
+  if (typeof value === 'string') return truncate(scrubText(value), PARAM_VALUE_MAX_CHARS);
   if (value === null || typeof value !== 'object') return value;
   if (depth >= 4) return '[nested value omitted]';
   if (Array.isArray(value)) return value.slice(0, 20).map((v) => capValues(v, depth + 1));
@@ -76,7 +111,7 @@ function capValues(value: unknown, depth = 0): unknown {
 /** The tool parameters: deep-redacted, every value capped, the whole capped. */
 export function formatToolInput(input: unknown): string {
   const redacted = capValues(redactPersistedToolInput(input ?? {}));
-  return truncate(redactAiToolOutputText(JSON.stringify(redacted) ?? '{}'), PARAMS_MAX_CHARS);
+  return truncate(JSON.stringify(redacted) ?? '{}', PARAMS_MAX_CHARS);
 }
 
 function dropBinary(value: unknown, depth = 0): unknown {
@@ -102,24 +137,30 @@ export function formatToolOutput(output: unknown): string | null {
   }
   text = text.trim();
   if (!text || text === '{}') return null;
-  return truncate(redactAiToolOutputText(text), OUTPUT_MAX_CHARS);
+  return truncate(scrubText(text), OUTPUT_MAX_CHARS);
 }
 
 /** Who let the action run, and when; or why it did not run. */
 export function formatApproval(entry: WorkLogEntry): string {
+  const approver = entry.elevationApproverName ?? entry.executionApproverName;
+  const at = entry.elevationApprovedAt ?? entry.executionApprovedAt;
   if (entry.status === 'rejected') {
     if (entry.elevationStatus === 'denied') {
       const by = entry.elevationDeniedByName
         ? `by ${entry.elevationDeniedByName}`
         : entry.ruleName ? `by PAM rule "${entry.ruleName}"` : 'by organization policy';
-      const reason = entry.denialReason ? ` Reason: ${truncate(redactAiToolOutputText(entry.denialReason), 300)}` : '';
+      const reason = entry.denialReason ? ` Reason: ${truncate(scrubText(entry.denialReason), 300)}` : '';
       return `Denied ${by}.${reason}`;
     }
     if (entry.elevationStatus === 'withdrawn') return 'Declined by the person on the computer.';
-    return 'Not approved: timed out waiting for approval.';
+    // The row's close-out message says why (a stop, a new message, the turn ended, a timeout).
+    const why = entry.errorMessage ? truncate(scrubText(entry.errorMessage), 300) : null;
+    if (entry.elevationStatus === 'approved' || entry.elevationStatus === 'auto_approved') {
+      const by = approver ? ` by ${approver}` : entry.ruleName ? ` automatically by PAM rule "${entry.ruleName}"` : '';
+      return `Approved${by} ${formatWhen(at)}, but it did not run: ${why ?? 'the chat had stopped waiting.'}`;
+    }
+    return why ? `Not approved: ${why}` : 'Not approved: timed out waiting for approval.';
   }
-  const approver = entry.elevationApproverName ?? entry.executionApproverName;
-  const at = entry.elevationApprovedAt ?? entry.executionApprovedAt;
   if (approver) return `Approved by ${approver} ${formatWhen(at)}.`;
   if (entry.ruleName) return `Approved automatically by PAM rule "${entry.ruleName}" ${formatWhen(at)}.`;
   return `Approved ${formatWhen(at)} (approver not recorded).`;
@@ -153,7 +194,7 @@ export function formatWorkLogNote(entry: WorkLogEntry, requesterName: string): s
     formatResult(entry),
   ];
   if (entry.status === 'failed' && entry.errorMessage) {
-    lines.push(`Error: ${truncate(redactAiToolOutputText(entry.errorMessage), OUTPUT_MAX_CHARS)}`);
+    lines.push(`Error: ${truncate(scrubText(entry.errorMessage), OUTPUT_MAX_CHARS)}`);
   } else if (entry.status === 'completed') {
     const output = formatToolOutput(entry.toolOutput);
     if (output) lines.push(`Output: ${output}`);
@@ -162,14 +203,14 @@ export function formatWorkLogNote(entry: WorkLogEntry, requesterName: string): s
   return lines.join('\n');
 }
 
-/** The note a resolve needs: what the session did, one line per action. */
+/** The note a resolve needs: what the turn that resolved it did, one line per action. */
 export function formatResolutionNote(labels: readonly string[], requesterName: string): string {
   const shown = labels.slice(0, 20);
   return [
-    `HelpPoint Assist completed ${labels.length} action${labels.length === 1 ? '' : 's'} for ${requesterName}, all successfully:`,
+    `HelpPoint Assist completed ${labels.length} action${labels.length === 1 ? '' : 's'} for ${requesterName} in its last turn, all successfully:`,
     ...shown.map((l) => `- ${l}`),
     ...(labels.length > shown.length ? [`- and ${labels.length - shown.length} more`] : []),
-    'Details are in the internal notes on this ticket.',
+    'Every action of this session, including any that failed or did not run, is in the internal notes on this ticket.',
   ].join('\n');
 }
 
