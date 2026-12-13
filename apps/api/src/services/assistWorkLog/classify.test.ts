@@ -10,6 +10,9 @@ describe('isAssistWorkLogAction', () => {
     ['manage_services', { action: 'restart', serviceName: 'Spooler' }],
     ['disk_cleanup', { action: 'execute' }],
     ['mcp__breeze__file_operations', { action: 'mkdir', path: 'D:\\test' }],
+    // A tool added after this list was written is logged by default.
+    ['manage_network_shares', { action: 'create', name: 'test', path: 'D:\\test' }],
+    ['some_future_tool', {}],
   ])('logs %s %j', (tool, input) => {
     expect(isAssistWorkLogAction(tool, input)).toBe(true);
   });
@@ -24,6 +27,7 @@ describe('isAssistWorkLogAction', () => {
     ['computer_control', { action: 'screenshot' }],
     ['create_support_ticket', { summary: 'Printer', details: 'broken' }],
     ['take_screenshot', {}],
+    ['analyze_screen', {}],
     ['mcp__breeze__create_support_ticket', {}],
   ])('does not log the read %s %j', (tool, input) => {
     expect(isAssistWorkLogAction(tool, input)).toBe(false);

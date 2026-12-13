@@ -22,6 +22,7 @@ import { and, asc, desc, eq, inArray, lte, sql } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import { db, runOutsideDbContext, withDbTransaction, withSystemDbAccessContext } from '../../db';
 import { aiMessages, aiSessions, aiToolExecutions } from '../../db/schema/ai';
+import { devices } from '../../db/schema/devices';
 import { elevationRequests } from '../../db/schema/elevations';
 import { tickets } from '../../db/schema/portal';
 import { users } from '../../db/schema/users';
@@ -33,6 +34,7 @@ import {
   entryOutcome,
   formatResolutionNote,
   formatWorkLogNote,
+  scrubText,
   workLogActionLabel,
   type WorkLogEntry,
   type WorkLogOutcome,
@@ -49,8 +51,6 @@ export interface LoggedAction {
 
 export interface AssistWorkLogState {
   ticketId?: string;
-  /** The org the ticket was created in: a ticket moved out of it is not written to again. */
-  ticketOrgId?: string;
   /** Ticketing is off for the org: stop trying for the rest of the session. */
   ticketingOff?: boolean;
   logged?: LoggedAction[];
@@ -75,7 +75,6 @@ function readState(snapshot: Record<string, unknown> | null): AssistWorkLogState
     : [];
   return {
     ...(typeof value.ticketId === 'string' ? { ticketId: value.ticketId } : {}),
-    ...(typeof value.ticketOrgId === 'string' ? { ticketOrgId: value.ticketOrgId } : {}),
     ...(value.ticketingOff === true ? { ticketingOff: true } : {}),
     logged,
     settledCount: typeof value.settledCount === 'number' ? value.settledCount : 0,
@@ -150,24 +149,28 @@ async function readFirstUserMessage(sessionId: string): Promise<string | null> {
   return row?.content ?? null;
 }
 
+/** The ticket subject's summary. The title is the person's first message, so it is scrubbed like every note. */
 function summaryOf(title: string | null, firstMessage: string | null): string {
-  const text = (title?.trim() || firstMessage?.split(/\r?\n/).find((l) => l.trim())?.trim() || 'Changes made by HelpPoint Assist');
+  const text = scrubText(title?.trim() || firstMessage?.split(/\r?\n/).find((l) => l.trim())?.trim() || 'Changes made by HelpPoint Assist');
   return text.length > SUMMARY_MAX_CHARS ? `${text.slice(0, SUMMARY_MAX_CHARS - 3)}...` : text;
 }
 
 /**
  * A ticket the log can still write to: present, not deleted, not merged away,
- * and still in the organization it was created in (a ticket moved to another
- * customer must not keep receiving notes about this computer).
+ * and in the organization the computer belongs to now (a ticket moved to
+ * another customer, or a computer moved away from the ticket's customer, must
+ * not keep receiving notes about this computer). Compared with the device's
+ * current org rather than the org at creation, so an org merge that moves both
+ * keeps the one ticket.
  */
-async function usableTicket(ticketId: string | undefined, orgId: string | undefined): Promise<{ id: string; orgId: string; status: TicketStatus } | null> {
-  if (!ticketId) return null;
+async function usableTicket(ticketId: string | undefined, deviceOrgId: string | undefined): Promise<{ id: string; orgId: string; status: TicketStatus } | null> {
+  if (!ticketId || !deviceOrgId) return null;
   const [row] = await db
     .select({ id: tickets.id, orgId: tickets.orgId, status: tickets.status, deletedAt: tickets.deletedAt, mergedIntoTicketId: tickets.mergedIntoTicketId })
     .from(tickets)
     .where(eq(tickets.id, ticketId))
     .limit(1);
-  if (!row || row.deletedAt || row.mergedIntoTicketId || (orgId && row.orgId !== orgId)) return null;
+  if (!row || row.deletedAt || row.mergedIntoTicketId || row.orgId !== deviceOrgId) return null;
   return { id: row.id, orgId: row.orgId, status: row.status as TicketStatus };
 }
 
@@ -204,7 +207,8 @@ export async function syncAssistWorkLog(sessionId: string, opts: { settle?: bool
     if (fresh.length > 0 && room <= 0) return { kind: 'skipped', reason: 'limit_reached' };
     const toLog = fresh.slice(0, Math.max(room, 0));
 
-    let ticket = await usableTicket(state.ticketId, state.ticketOrgId);
+    const [device] = await db.select({ orgId: devices.orgId }).from(devices).where(eq(devices.id, session.deviceId)).limit(1);
+    let ticket = await usableTicket(state.ticketId, device?.orgId);
     if (toLog.length === 0 && (!opts.settle || !ticket)) return { kind: 'skipped', reason: 'nothing_to_log' };
 
     const requesterName = typeof snapshot.helperUser === 'string' && snapshot.helperUser.trim()
@@ -293,7 +297,7 @@ export async function syncAssistWorkLog(sessionId: string, opts: { settle?: bool
       }
     }
 
-    await writeState(sessionId, { ticketId: ticket.id, ticketOrgId: ticket.orgId, logged, settledCount });
+    await writeState(sessionId, { ticketId: ticket.id, logged, settledCount });
     return { kind: 'synced', ticketId: ticket.id, created, appended: toLog.length, ...(status ? { status } : {}) };
   }, 'assist-worklog'));
 }

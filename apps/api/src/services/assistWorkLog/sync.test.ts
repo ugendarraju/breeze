@@ -65,6 +65,7 @@ vi.mock('../deviceHelp/helpTicket', () => ({
 vi.mock('../sentry', () => ({ captureException: h.captureException }));
 
 import { aiMessages, aiSessions, aiToolExecutions } from '../../db/schema/ai';
+import { devices } from '../../db/schema/devices';
 import { tickets } from '../../db/schema/portal';
 import { settleAssistWorkLog, syncAssistWorkLog } from './sync';
 
@@ -114,6 +115,7 @@ beforeEach(() => {
   h.rows.set(aiSessions, [session]);
   h.rows.set(aiMessages, [{ content: 'Create D:\\test and share it as "test"' }]);
   h.rows.set(tickets, []);
+  h.rows.set(devices, [{ orgId: 'org-1' }]);
   setExecutions([]);
   h.createTicket.mockReset().mockImplementation(async () => {
     ticket = { id: 'ticket-1', orgId: 'org-1', status: 'new', deletedAt: null, mergedIntoTicketId: null };
@@ -256,6 +258,25 @@ describe('turn-end status', () => {
     setExecutions([exec('e1'), exec('e2')]);
     expect(await syncAssistWorkLog('sess-1')).toMatchObject({ ticketId: 'ticket-2', created: true, appended: 1 });
     expect(h.addComment.mock.calls.at(-1)![0]).toBe('ticket-2');
+  });
+
+  it('keeps the one ticket when an org merge moves the computer and the ticket together', async () => {
+    setExecutions([exec('e1')]);
+    await syncAssistWorkLog('sess-1');
+    ticket!.orgId = 'org-merged';
+    h.rows.set(devices, [{ orgId: 'org-merged' }]);
+    setExecutions([exec('e1'), exec('e2')]);
+    expect(await syncAssistWorkLog('sess-1')).toMatchObject({ ticketId: 'ticket-1', created: false, appended: 1 });
+    expect(h.createTicket).toHaveBeenCalledTimes(1);
+  });
+
+  it('scrubs a credential the person typed into the first message out of the ticket subject', async () => {
+    session.title = 'my password is Hunter2xx, map the drive';
+    setExecutions([exec('e1')]);
+    await syncAssistWorkLog('sess-1');
+    const summary = (h.createTicket.mock.calls[0]![1] as { summary: string }).summary;
+    expect(summary).not.toContain('Hunter2xx');
+    expect(summary).toContain('map the drive');
   });
 
   it('settle swallows and reports failures', async () => {
