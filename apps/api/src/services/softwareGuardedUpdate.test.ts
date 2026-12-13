@@ -99,8 +99,14 @@ describe('buildGuardedUpdateScript', () => {
   it('detects modules loaded by 32-bit processes too', () => {
     for (const script of [buildGuardedUpdateScript([OBS], 'wait'), buildDetectScript([OBS])]) {
       expect(script).toContain('EnumProcessModulesEx(h, mods, (uint)(IntPtr.Size * mods.Length), out needed, 0x03)');
-      expect(script).toContain('[BreezeRm]::LoadsUnder($proc.Id, $prefix)');
+      expect(script).toContain('[BreezeRm]::LoadsUnder($proc.Id, [string[]]$prefixes)');
     }
+  });
+
+  // fork: OBS's installer also checks %ProgramData%\\obs-studio-hook\\graphics-hook*.dll.
+  it('also watches ProgramData folders named after the install folder', () => {
+    const script = buildDetectScript([OBS]);
+    expect(script).toContain('$prefixes += (Join-Path $env:ProgramData $leaf)');
   });
 
   it('on a failed install, force mode closes new blockers and retries once; wait mode reports them as blocking', () => {

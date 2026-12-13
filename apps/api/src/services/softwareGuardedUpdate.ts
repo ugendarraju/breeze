@@ -220,7 +220,7 @@ public static class BreezeRm {
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
   [DllImport("psapi.dll")] static extern bool EnumProcessModulesEx(IntPtr h, [Out] IntPtr[] mods, uint cb, out uint needed, uint filter);
   [DllImport("psapi.dll", CharSet = CharSet.Unicode)] static extern uint GetModuleFileNameExW(IntPtr h, IntPtr mod, System.Text.StringBuilder name, uint size);
-  public static bool LoadsUnder(int pid, string prefix) {
+  public static bool LoadsUnder(int pid, string[] prefixes) {
     IntPtr h = OpenProcess(0x0410, false, pid);
     if (h == IntPtr.Zero) return false;
     try {
@@ -236,7 +236,9 @@ public static class BreezeRm {
       var sb = new System.Text.StringBuilder(1024);
       for (int i = 0; i < n; i++) {
         sb.Length = 0;
-        if (GetModuleFileNameExW(h, mods[i], sb, (uint)sb.Capacity) > 0 && sb.ToString().StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return true;
+        if (GetModuleFileNameExW(h, mods[i], sb, (uint)sb.Capacity) == 0) continue;
+        var name = sb.ToString();
+        foreach (var prefix in prefixes) { if (name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return true; }
       }
     } finally { CloseHandle(h); }
     return false;
@@ -250,17 +252,25 @@ function Get-Blockers([string]$dir) {
   $found = @()
   if (-not $dir) { return ,$found }
   $prefix = $dir + '\\'
+  # Installers also check copies they keep outside the install folder: OBS's
+  # installer refuses (exit 6) while any process has %ProgramData%\\obs-studio-hook\\
+  # graphics-hook*.dll loaded. So also watch ProgramData folders named after the
+  # install folder (no trailing separator: "obs-studio" covers "obs-studio-hook").
+  $prefixes = @($prefix)
+  $leaf = Split-Path -Leaf $dir
+  if ($env:ProgramData -and $leaf.Length -ge 3) { $prefixes += (Join-Path $env:ProgramData $leaf) }
   foreach ($proc in Get-Process) {
     if ($skip.Contains($proc.Id) -or ($protected -contains $proc.ProcessName)) { continue }
     $hit = $false
     try { if ($proc.Path -and $proc.Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $hit = $true } } catch {}
     if (-not $hit -and $rmReady) {
-      try { if ([BreezeRm]::LoadsUnder($proc.Id, $prefix)) { $hit = $true } } catch {}
+      try { if ([BreezeRm]::LoadsUnder($proc.Id, [string[]]$prefixes)) { $hit = $true } } catch {}
     }
     if (-not $hit -and -not $rmReady) {
       try {
         foreach ($m in $proc.Modules) {
-          if ($m.FileName -and $m.FileName.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $hit = $true; break }
+          foreach ($p in $prefixes) { if ($m.FileName -and $m.FileName.StartsWith($p, [StringComparison]::OrdinalIgnoreCase)) { $hit = $true } }
+          if ($hit) { break }
         }
       } catch {}
     }
