@@ -17,10 +17,14 @@ _Last updated: 2026-12-13._
 - 2026-12-13 (late) fork-dev d4e98f28a6 = update prompt wave 1 + tamper protection + Assist work-log ticket +
   Assist network share tools, merged via `integrate/wave1`, pushed and the API redeployed on the dev VM.
   `BREEZE_TAMPER_PROTECTION_DEVICE_IDS` = PC-01 only (server .env; backup in ~/backups/env.before-tamper.*).
-  BLOCKED: agent 0.132.104 (needed for the lock, the Ask prompt and deferred results) is not published: the publish
-  needs the owner's go-ahead because it goes to every device (no per-device rollout).
-  Next once published: PC-01 tests (sc stop / Stop-Service denied for admin, taskkill -> restart + alert, Uninstall
-  hidden, Ask user & update, Assist create_network_share -> work-log ticket -> remove the share), then laptop
+  Agent 0.132.104 published (owner approved) and running on PC-01 and the laptop; no false tamper alert from the update.
+  PC-01 tamper lock PASSED (TEMP script run as PC-01\Admin elevated via a temporary scheduled task, because Breeze
+  runAs=elevated is SYSTEM on Windows): BA rights on BreezeAgent/BreezeWatchdog = CCLCSWRPLORC; sc stop, Stop-Service,
+  sc config start=disabled and sc delete all 'Access is denied'; both stayed Running/Auto; marker file present.
+  Gaps seen: an admin can still write into Program Files\Breeze (v1 locks services, not files); PC-01 has no Breeze
+  uninstall entry (installed by PowerShell command), so the hidden-Uninstall check needs an MSI-installed machine.
+  TEMP script 'TEMP test - tamper lock as elevated admin (PC-01)' is still in the library: delete after asking.
+  Next: PC-01 taskkill -> restart + alert, Ask user & update, Assist create_network_share -> work-log ticket -> remove the share), then laptop
   low-risk checks (Ask on a closed app, restart notice, tray menu, work-log ticket). Self-update under the lock
   needs a later 0.132.105. Runbook + SYSTEM recovery script: docs/runbooks/tamper-protection.md.
   Verification: API typecheck PASS, astro check PASS, Go builds (win/linux/darwin) PASS; remaining local test
