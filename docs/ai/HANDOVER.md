@@ -2,7 +2,7 @@
 
 Update at the end of every working session. Detailed per-session hand-overs with infra details: `internal/`.
 
-_Last updated: 2026-12-12._
+_Last updated: 2026-12-13._
 
 ## Live / current state
 - Dev VM runs branch `fork-dev`, natively (systemd breeze-api/web/portal; Docker only for postgres/redis/mailpit).
@@ -14,6 +14,18 @@ _Last updated: 2026-12-12._
   as device PC-01 (Cubestack site) with 7-Zip 23.01 installed for update tests; dev root cert trusted in it.
 
 ## Open items (most urgent first)
+- 2026-12-13 Software-tab updates on the laptop (agent 0.132.103): Linphone 6.2.4 -> 6.2.5 PASSED; OBS 32.1.1 ->
+  33.0.3 PASSED with Close & update after five API fixes (see BUGS.md: a 32-bit ASUS process held OBS's ProgramData
+  hook DLL and its launcher relaunched it). After an update run, the user now gets "please restart" once no update
+  is pending (kind=software_update_restart). ASUS ArmourySocketServer was closed on the laptop by that run; ASUS
+  starts it again at next sign-in.
+  Next, in order: (a) end-user update prompt (close now / postpone until idle / deadline), design shown to the owner
+  before code; (b) App catalog v1 (DECISIONS 2026-12-13), which also covers blockers that are Windows services
+  (Breeze deliberately never stops services; those end as "Not updated, still open: X"); (c) remaining laptop
+  tests: Git (Inno), Cloudflare WARP (MSI), .NET Desktop Runtime (Burn), then an uninstall retest; ask before
+  MongoDB, PostgreSQL, WSL, Node or Python. Not covered by the guard yet: scheduled patching (install_patches) and
+  plain queued updates (queuePlain). Temporary read-only script "TEMP diag - OBS file holders (read-only)" still
+  exists on the dev server; delete it.
 0. Win11 VM install test (2026-12-12): PASSED with the PowerShell command (Add device -> CLI Commands -> Windows).
    The VM (PC-01) enrolled on fork agent 0.132.102, pinned the deploy key at enrollment, and the agent installed the
    watchdog from our server by itself (the installer's own watchdog step 404s: it looks for a GitHub release manifest).
