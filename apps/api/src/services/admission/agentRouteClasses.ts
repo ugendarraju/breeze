@@ -94,6 +94,8 @@ export const AGENT_ROUTE_ADMISSION_CLASSES: Readonly<Record<string, RouteClass>>
   'PUT /:id/wake-status': 'standard',
   'PUT /:id/peripherals/events': 'standard',
   'POST /:id/boot-performance': 'standard',
+  // fork: tamper protection v1 reports.
+  'POST /:id/tamper-events': 'standard',
   'POST /:id/reliability': 'standard',
   'POST /:id/topology/adjacency': 'standard',
   // Periodic workload report (added after the plan baseline); no agent sender yet.

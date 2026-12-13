@@ -30,6 +30,7 @@ import { workloadsRoutes } from './workloads';
 import { logsRoutes } from './logs';
 import { mtlsRoutes } from './mtls';
 import { bootPerformanceRoutes } from './bootPerformance';
+import { tamperEventsRoutes } from './tamperEvents';
 import { reliabilityRoutes } from './reliability';
 import { changesRoutes } from './changes';
 import { peripheralRoutes } from './peripherals';
@@ -137,6 +138,10 @@ agentRoutes.route('/', wingetBootstrapRoutes);
 agentRoutes.route('/', agentStorageSessionRoutes);
 // #10190 W03: the MSP logo for device prompts (read-only, self-managed context).
 agentRoutes.route('/', promptIdentityLogoRoutes);
+
+// fork: tamper protection v1 reports (wildcard requireAgentRole, so mounted
+// after every route the watchdog token uses).
+agentRoutes.route('/', tamperEventsRoutes);
 
 // This router has a wildcard main-agent role guard. Mount last so it cannot
 // restrict watchdog command polling or other earlier credential routes.

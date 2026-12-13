@@ -75,6 +75,8 @@ const WRITE_ROUTES_WITHOUT_PERMISSION_GATE: Record<string, string> = {
   'POST /api/v1/agents/:id/assist-credentials/revoke': 'device credential: the current main-agent credential is checked under the device lock and revocation is scoped to that device and issuance',
   // routes/agents/bootPerformance.ts
   'POST /api/v1/agents/:id/boot-performance': 'device credential: agentAuthMiddleware (agent bearer token), device-scoped',
+  // routes/agents/tamperEvents.ts (fork)
+  'POST /api/v1/agents/:id/tamper-events': 'device credential: agentAuthMiddleware (agent bearer token) + requireAgentRole, device and org from the agent context',
   // routes/agents/changes.ts
   'PUT /api/v1/agents/:id/changes': 'device credential: agentAuthMiddleware (agent bearer token), device-scoped',
   // routes/agents/commands.ts

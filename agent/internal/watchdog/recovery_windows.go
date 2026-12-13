@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/breeze-rmm/agent/internal/tamperguard"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
@@ -217,6 +218,8 @@ func configuredExecutablePath(command string) (string, error) {
 }
 
 func (b *windowsServiceBackend) Stop() error {
+	// Tamper protection: the watchdog's own recovery stop is not tampering.
+	tamperguard.ExpectStop(b.name, "watchdog_recovery", tamperguard.DefaultExpectedStopTTL)
 	if _, err := b.svc.Control(svc.Stop); err != nil {
 		return fmt.Errorf("stop service %q: %w", b.name, err)
 	}
@@ -345,6 +348,9 @@ func (p *windowsProcess) Alive() (bool, error) {
 }
 
 func (p *windowsProcess) Terminate() error {
+	// The watched process is the agent; its restarted self must not report
+	// this kill (tamperguard.CheckPreviousRun consumes the marker).
+	tamperguard.ExpectStop(tamperguard.AgentService, "watchdog_recovery", tamperguard.DefaultExpectedStopTTL)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 

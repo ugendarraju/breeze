@@ -21,6 +21,7 @@ import (
 	"github.com/breeze-rmm/agent/internal/secmem"
 	"github.com/breeze-rmm/agent/internal/securefs"
 	"github.com/breeze-rmm/agent/internal/state"
+	"github.com/breeze-rmm/agent/internal/tamperguard"
 	"github.com/breeze-rmm/agent/internal/updater"
 	"github.com/breeze-rmm/agent/internal/watchdog"
 	"github.com/spf13/cobra"
@@ -800,6 +801,9 @@ func runWatchdog(stopCh <-chan struct{}, powerCh <-chan powerNotice) {
 				result := healthChecker.CheckProcess(pid)
 				if result == watchdog.CheckProcessGone {
 					journal.Log(watchdog.LevelWarn, "check.process_gone", map[string]any{"pid": pid})
+					// fork: tamper protection reports a killed agent (no-op
+					// unless this device is protected; Windows only).
+					tamperguard.NoteAgentGoneByWatchdog(tamperguard.NewPlatform(), pid)
 					noteAgentUnhealthy()
 				}
 			}

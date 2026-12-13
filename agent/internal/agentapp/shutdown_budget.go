@@ -64,6 +64,12 @@ const (
 	// written is the durable signal the watchdog reconciles against.
 	watchdogNotifyBudget = 1 * time.Second
 
+	// tamperReportBudget bounds the one-attempt POST of a tamper report
+	// (fork: tamper protection) for a Stop that was not Breeze's own. The
+	// event is already spooled on disk, so a send cut short is retried by the
+	// next run; only an uninstall that deletes the agent loses it.
+	tamperReportBudget = 2 * time.Second
+
 	// Core teardown stages. The ORDER these are invoked in is load-bearing:
 	// drain must stay ahead of the two transport stops, because draining
 	// after the websocket and heartbeat are torn down would strand whatever

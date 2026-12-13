@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/breeze-rmm/agent/internal/tamperguard"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 )
@@ -145,6 +146,7 @@ func stopServiceOS(name string) error {
 	}
 	defer s.Close()
 
+	tamperguard.ExpectStop(name, "breeze_services_tool", tamperguard.DefaultExpectedStopTTL) // a technician-driven stop is not tampering
 	status, err := s.Control(svc.Stop)
 	if err != nil {
 		return fmt.Errorf("failed to stop service: %w", err)
