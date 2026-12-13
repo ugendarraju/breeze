@@ -220,6 +220,10 @@ describe('device scripts', () => {
       expect(script).toContain('BREEZE_SHARE_RESULT');
     });
 
+    it(`${name}: pure ASCII (Windows PowerShell 5.1 misreads a BOM-less non-ASCII file)`, () => {
+      expect(/^[\x09\x0A\x0D\x20-\x7E]*$/.test(script)).toBe(true);
+    });
+
     it(`${name}: trips none of the agent's script safety patterns`, () => {
       const hits = AGENT_SECURITY_PATTERNS.filter((re) => re.test(script)).map(String);
       expect(hits).toEqual([]);

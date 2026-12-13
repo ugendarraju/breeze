@@ -120,6 +120,8 @@ const DELIBERATELY_UNPINNED: Record<string, string> = {
     ['edr_endpoint_action', 'edr_endpoint_action:unisolate'],
     'EXTERNAL: isolation state lives in the EDR vendor console. The local rows are inventory mirrors (edr_endpoints is rewritten by every inventory sync; devices by every heartbeat), so pinning either would fail closed on routine syncs. Release re-resolves the device link under live RLS, org reach and the site rule, and refuses an action already applied (#8167).',
   ),
+  create_network_share:
+    'EXTERNAL: the share is created on the live Windows device by a fixed SYSTEM script. Nothing in our DB is the write target; only a broad change/full request is four_eyes, and the folder, share name and every principal with its access level travel in the intent input the approver reviews. The script refuses to overwrite an existing share at execution.',
   computer_control:
     'EXTERNAL: synchronous input injection against the live device via the Go agent. Nothing in our DB is the write target and there is no persisted state to hash.',
   ...sharedReason(
