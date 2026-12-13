@@ -586,6 +586,9 @@ const EXEMPT: Record<string, string> = {
   'services/wisp/checkInRuns.ts': "Wisp run check-ins W07 (#11496): reads the ONE device a check-in's context names, by id, only to learn whether it was deleted; admits one org-level assessment run through enqueueAssessment (org in the live GrantCeiling, which excludes hidden orgs); selects no device targets and dispatches nothing to a device",
   'services/managedDeviceScope.ts': 'report population (#11562): builds the managed-device predicate (org, non-ephemeral, notParkedDeviceCondition, not decommissioned) callers apply; selects nothing itself',
   'jobs/historyRetention/patchAndPosture.ts': 'retention, not target selection (#4342 W5): reads devices.pending_reboot only to KEEP a patch result row; dispatches nothing to a device',
+  'services/assistWorkLog/sync.ts': 'Assist work log (fork): reads the org of the ONE device an Assist session names, to keep the ticket in that org; selects no targets and dispatches nothing',
+  'services/softwareUpdateGate.ts': 'software update Ask (fork): follows up the ONE device that answered its own gate prompt; selects no targets, and dispatchScriptToDevice refuses a parked device (isParkedDevice)',
+  'services/tamperAlerts.ts': 'tamper protection (fork): reads the hostname of the ONE device that reported tampering; selects no targets. The tamper-events route denies parked devices (parkedRouteClassification.test.ts)',
 };
 
 describe('contract: background selectors leave parked devices out', () => {
