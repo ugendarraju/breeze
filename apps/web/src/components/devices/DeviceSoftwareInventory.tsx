@@ -404,9 +404,9 @@ export default function DeviceSoftwareInventory({ deviceId, timezone, osType }: 
             fetchWithAuth(`/devices/${deviceId}/software/update-gate/${gateCommandId}/cancel`, { method: 'POST' }),
           errorFallback: fallback,
           successMessage: (data) =>
-            t(data.delivery === 'cancelled_in_place'
-              ? 'deviceSoftwareInventory.guarded.askCancelled'
-              : 'deviceSoftwareInventory.guarded.askCancelQueued'),
+            data.delivery === 'cancelled_in_place'
+              ? t('deviceSoftwareInventory.guarded.askCancelled')
+              : t('deviceSoftwareInventory.guarded.askCancelQueued'),
         });
       } catch (err) {
         if (err instanceof ActionError && err.status === 401) return;
