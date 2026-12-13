@@ -2662,6 +2662,7 @@
       "alreadyRunning": "An update for this app is already in progress.",
       "asking": "Asking the person at the device to close {{programs}}. {{names}} will update by {{time}} at the latest.",
       "statusAwaitingUser": "Waiting for user · updates by {{time}}",
+      "statusViaAgentUnsupported": "The agent is too old to ask the user; updating the usual way",
       "cancelAsk": "Cancel",
       "cancelAskTitle": "Stop asking the user. Nothing is updated.",
       "askCancelled": "Stopped asking the user. Nothing was updated.",

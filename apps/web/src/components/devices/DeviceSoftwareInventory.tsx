@@ -107,6 +107,8 @@ type PackageStatus = {
   updatedAt: string;
   /** 'awaiting_user' only: the latest time the update runs. */
   deadlineAt?: string;
+  /** A run a gate let through: why ('agent_unsupported' = the agent could not ask the user). */
+  via?: string;
 };
 const IN_PROGRESS: ReadonlySet<UpdateState> = new Set(['queued', 'running']);
 const STATUS_POLL_MS = 5_000;
@@ -214,6 +216,10 @@ function UpdateStatusLine({
       tone: 'text-destructive',
     },
   }[status.state];
+  // An agent too old to ask: the update runs the usual way; say so while it does.
+  if (status.via === 'agent_unsupported' && (status.state === 'queued' || status.state === 'running')) {
+    view.text = t('deviceSoftwareInventory.guarded.statusViaAgentUnsupported');
+  }
   return (
     <div
       data-testid={`software-update-status-${status.packageId}`}
@@ -983,6 +989,8 @@ export default function DeviceSoftwareInventory({ deviceId, timezone, osType }: 
                   const outcome = uninstalls[uninstallKey(item.name, item.rawVersion)];
                   const uninstallRunning = outcome?.state === 'running';
                   const anyPending = pendingAction !== undefined || uninstallRunning;
+                  // fork: while a gate asks the user, another update would run twice; Cancel first.
+                  const awaitingUser = item.updateStatus?.state === 'awaiting_user';
                   return (
                     <tr key={item.id} className="text-sm hover:bg-muted/30">
                       <td className="w-10 px-4 py-3">
@@ -1061,7 +1069,7 @@ export default function DeviceSoftwareInventory({ deviceId, timezone, osType }: 
                           <button
                             type="button"
                             data-testid={`software-update-${item.id}`}
-                            disabled={!item.capabilities.update.allowed || anyPending}
+                            disabled={!item.capabilities.update.allowed || anyPending || awaitingUser}
                             title={item.capabilities.update.reason ?? t('deviceSoftwareInventory.updateTitle')}
                             onClick={() =>
                               isWindowsDevice
@@ -1084,7 +1092,7 @@ export default function DeviceSoftwareInventory({ deviceId, timezone, osType }: 
                             <button
                               type="button"
                               data-testid={`software-close-update-${item.id}`}
-                              disabled={anyPending}
+                              disabled={anyPending || awaitingUser}
                               title={t('deviceSoftwareInventory.closeUpdate.title')}
                               onClick={() =>
                                 setCloseConfirm({ rowId: item.id, name: item.name, packageId: item.updatePackageId })
@@ -1103,7 +1111,7 @@ export default function DeviceSoftwareInventory({ deviceId, timezone, osType }: 
                             <button
                               type="button"
                               data-testid={`software-ask-update-${item.id}`}
-                              disabled={anyPending}
+                              disabled={anyPending || awaitingUser}
                               title={t('deviceSoftwareInventory.askUpdate.title')}
                               onClick={() => void queueWindowsUpdates([item], 'ask')}
                               className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"

@@ -2662,6 +2662,7 @@
       "alreadyRunning": "Já há uma atualização em andamento para este app.",
       "asking": "Pedindo à pessoa no dispositivo que feche {{programs}}. {{names}} será atualizado até as {{time}}, no máximo.",
       "statusAwaitingUser": "Aguardando o usuário · atualiza até as {{time}}",
+      "statusViaAgentUnsupported": "O agente é antigo demais para perguntar ao usuário; atualizando da forma habitual",
       "cancelAsk": "Cancelar",
       "cancelAskTitle": "Parar de perguntar ao usuário. Nada é atualizado.",
       "askCancelled": "Parou de perguntar ao usuário. Nada foi atualizado.",

@@ -2662,6 +2662,7 @@
       "alreadyRunning": "È già in corso un aggiornamento per questa app.",
       "asking": "Si chiede alla persona al dispositivo di chiudere {{programs}}. {{names}} verrà aggiornato entro le {{time}}.",
       "statusAwaitingUser": "In attesa dell'utente · aggiornamento entro le {{time}}",
+      "statusViaAgentUnsupported": "L'agente è troppo vecchio per chiedere all'utente; aggiornamento nel modo consueto",
       "cancelAsk": "Annulla",
       "cancelAskTitle": "Smetti di chiedere all'utente. Non viene aggiornato nulla.",
       "askCancelled": "Non si chiede più all'utente. Non è stato aggiornato nulla.",

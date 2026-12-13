@@ -132,7 +132,11 @@ export function scheduleGateUpdateDispatch(params: {
       }
       const header = gateHeaderLine(gateCommandId);
       // Throws on an invalid id or unsafe folder: the stored row is the only input.
-      const content = buildGuardedUpdateScript(packages, followUp.mode, { graceful: followUp.graceful, gateCommandId });
+      const content = buildGuardedUpdateScript(packages, followUp.mode, {
+        graceful: followUp.graceful,
+        gateCommandId,
+        gateReason: followUp.reason,
+      });
 
       const { dispatchScriptToDevice } = await import('./scriptDispatch');
       const { deliverDeferredDispatch } = await import('./scriptDeferredDelivery');

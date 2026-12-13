@@ -7,6 +7,7 @@ import {
   folderFromUninstallString,
   gatePackagesFrom,
   GRACEFUL_CLOSE_SECONDS,
+  parseGateHeader,
   parseMarkers,
   parsePackagesHeader,
   summarizeUpdateError,
@@ -274,6 +275,21 @@ describe('buildGuardedUpdateScript graceful close', () => {
     expect(script).toContain(`# BREEZE_GATE ${GATE_ID}`);
     expect(parsePackagesHeader(script)).toEqual([{ packageId: OBS.packageId, name: OBS.name }]);
     expect(() => buildGuardedUpdateScript([OBS], 'force', { gateCommandId: "x'; Stop-Computer; '" })).toThrow();
+  });
+
+  it('carries the gate reason (an enum) in the header, and refuses anything else there', () => {
+    const script = buildGuardedUpdateScript([OBS], 'wait', { gateCommandId: GATE_ID, gateReason: 'agent_unsupported' });
+    expect(script).toContain(`# BREEZE_GATE ${GATE_ID} agent_unsupported`);
+    expect(parseGateHeader(script)).toEqual({ gateCommandId: GATE_ID, reason: 'agent_unsupported' });
+    expect(parseGateHeader(buildGuardedUpdateScript([OBS], 'force', { gateCommandId: GATE_ID }))).toEqual({ gateCommandId: GATE_ID, reason: null });
+    expect(parseGateHeader(buildGuardedUpdateScript([OBS], 'wait'))).toBeNull();
+    expect(() => buildGuardedUpdateScript([OBS], 'wait', { gateCommandId: GATE_ID, gateReason: 'idle; rm' })).toThrow();
+  });
+
+  it('marks the statuses of a gate-triggered run with the reason it ran', () => {
+    const content = buildGuardedUpdateScript([OBS], 'wait', { gateCommandId: GATE_ID, gateReason: 'agent_unsupported' });
+    const statuses = deriveUpdateStatuses([{ id: 's', type: 'script', status: 'sent', createdAt: '2026-11-15T06:00:00Z', completedAt: null, payload: { scriptId: 'software_update_guarded', content }, result: null }]);
+    expect(statuses).toEqual([expect.objectContaining({ packageId: OBS.packageId, state: 'running', via: 'agent_unsupported' })]);
   });
 });
 

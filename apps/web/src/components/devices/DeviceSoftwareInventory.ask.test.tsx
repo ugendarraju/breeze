@@ -116,6 +116,10 @@ describe('DeviceSoftwareInventory Ask user & update', () => {
 
     const status = await screen.findByTestId('software-update-status-OBSProject.OBSStudio');
     expect(status.textContent).toMatch(/Waiting for user · updates by 6:00\s?pm/i);
+    // Another update now would run twice once the user answers: cancel first.
+    expect(screen.getByTestId('software-update-sw-obs')).toBeDisabled();
+    expect(screen.getByTestId('software-close-update-sw-obs')).toBeDisabled();
+    expect(screen.getByTestId('software-ask-update-sw-obs')).toBeDisabled();
 
     fireEvent.click(screen.getByTestId('software-cancel-ask-OBSProject.OBSStudio'));
     await waitFor(() => {
@@ -126,6 +130,21 @@ describe('DeviceSoftwareInventory Ask user & update', () => {
         expect.objectContaining({ type: 'success', message: 'The device will stop asking the user.' })
       );
     });
+  });
+
+  it('says when the agent was too old to ask and the update runs the usual way', async () => {
+    route({
+      statuses: [
+        {
+          packageId: 'OBSProject.OBSStudio', name: 'OBS Studio', state: 'running', message: null, programs: [],
+          commandId: 'script-1', updatedAt: '2026-12-13T10:00:00.000Z', via: 'agent_unsupported',
+        },
+      ],
+    });
+    render(<DeviceSoftwareInventory deviceId={deviceId} osType="windows" timezone="UTC" />);
+    const status = await screen.findByTestId('software-update-status-OBSProject.OBSStudio');
+    expect(status.textContent).toContain('The agent is too old to ask the user; updating the usual way');
+    expect(screen.queryByTestId('software-cancel-ask-OBSProject.OBSStudio')).toBeNull();
   });
 
   it('toasts the server error when the cancel fails', async () => {

@@ -2662,6 +2662,7 @@
       "alreadyRunning": "Bu uygulama için zaten bir güncelleme sürüyor.",
       "asking": "Cihazdaki kişiden {{programs}} uygulamalarını kapatması isteniyor. {{names}} en geç {{time}} itibarıyla güncellenecek.",
       "statusAwaitingUser": "Kullanıcı bekleniyor · en geç {{time}} güncellenir",
+      "statusViaAgentUnsupported": "Aracı kullanıcıya soramayacak kadar eski; olağan şekilde güncelleniyor",
       "cancelAsk": "İptal",
       "cancelAskTitle": "Kullanıcıya sormayı bırak. Hiçbir şey güncellenmez.",
       "askCancelled": "Kullanıcıya sorulmuyor. Hiçbir şey güncellenmedi.",

@@ -462,15 +462,29 @@ export interface GuardedUpdateOptions {
   graceful?: boolean;
   /** The software_update_gate command this run answers (a header line, for dedupe). */
   gateCommandId?: string;
+  /** Why the gate let the update run (an enum value, e.g. 'idle' or 'agent_unsupported'). */
+  gateReason?: string;
 }
 
 const GATE_HEADER = 'BREEZE_GATE';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const GATE_REASON_RE = /^[a-z_]{1,40}$/;
 
-/** The header line naming the gate a gate-triggered run answers. */
-export function gateHeaderLine(gateCommandId: string): string {
+/**
+ * The header line naming the gate a gate-triggered run answers, optionally
+ * followed by the reason. Dedupe matches on the id prefix, without the reason.
+ */
+export function gateHeaderLine(gateCommandId: string, reason?: string): string {
   if (!UUID_RE.test(gateCommandId)) throw new Error('invalid gate command id');
-  return `# ${GATE_HEADER} ${gateCommandId.toLowerCase()}`;
+  if (reason !== undefined && !GATE_REASON_RE.test(reason)) throw new Error('invalid gate reason');
+  return `# ${GATE_HEADER} ${gateCommandId.toLowerCase()}${reason ? ` ${reason}` : ''}`;
+}
+
+/** The gate id and reason from a gate-triggered update script, or null. */
+export function parseGateHeader(content: string | null | undefined): { gateCommandId: string; reason: string | null } | null {
+  const match = /^# BREEZE_GATE ([0-9a-f-]{36})(?: ([a-z_]{1,40}))?\r?$/m.exec(content ?? '');
+  if (!match || !UUID_RE.test(match[1]!)) return null;
+  return { gateCommandId: match[1]!, reason: match[2] ?? null };
 }
 
 /** Update: unblocked packages first, then wait for (or force-stop) blockers and update the rest. */
@@ -479,7 +493,7 @@ export function buildGuardedUpdateScript(packages: GuardedPackage[], mode: Updat
   const block = mode === 'force' ? forceBlock(graceful) : WAIT_BLOCK;
   return `# Breeze: guarded software update (server-generated, mode: ${mode}${graceful ? ', graceful close' : ''})
 ${packagesHeader(packages)}
-${options.gateCommandId ? `${gateHeaderLine(options.gateCommandId)}\n` : ''}${packagesBlock(packages)}
+${options.gateCommandId ? `${gateHeaderLine(options.gateCommandId, options.gateReason)}\n` : ''}${packagesBlock(packages)}
 # mode: ${mode}
 $waitSeconds = ${BLOCKER_WAIT_SECONDS}
 ${COMMON}${graceful ? `$graceSeconds = ${GRACEFUL_CLOSE_SECONDS}
@@ -763,6 +777,8 @@ export interface PackageUpdateStatus {
   updatedAt: string;
   /** 'awaiting_user' only: when the update runs at the latest (ISO-8601). */
   deadlineAt?: string;
+  /** A gate-triggered run: why the gate let it run (close_now, idle, deadline, nobody_signed_in, agent_unsupported). */
+  via?: string;
 }
 
 /** An update command row as read from device_commands (software_update or the guarded script). */
@@ -844,10 +860,12 @@ export function deriveUpdateStatuses(rowsNewestFirst: UpdateCommandRow[]): Packa
     const markers = parseMarkers(typeof result.stdout === 'string' ? result.stdout : null).update;
     const outcomeById = new Map(markers.map((m) => [m.packageId.toLowerCase(), m]));
     const packages = listed.length > 0 ? listed : markers.map((m) => ({ packageId: m.packageId, name: m.name }));
+    const gateReason = parseGateHeader(typeof payload.content === 'string' ? payload.content : null)?.reason;
+    const via = gateReason ? { via: gateReason } : {};
     for (const pkg of packages) {
       const marker = outcomeById.get(pkg.packageId.toLowerCase());
       if (phase === 'queued' || phase === 'running') {
-        put({ ...pkg, state: phase, message: null, programs: [], commandId: row.id, updatedAt });
+        put({ ...pkg, state: phase, message: null, programs: [], commandId: row.id, updatedAt, ...via });
       } else if (marker) {
         const state: UpdateState = marker.outcome === 'updated' ? 'succeeded' : marker.outcome;
         put({
@@ -859,10 +877,11 @@ export function deriveUpdateStatuses(rowsNewestFirst: UpdateCommandRow[]): Packa
           programs: marker.programs,
           commandId: row.id,
           updatedAt,
+          ...via,
         });
       } else {
         // The script ended without reporting this package (timeout, crash).
-        put({ ...pkg, state: 'failed', message: summarizeUpdateError(errorText), programs: [], commandId: row.id, updatedAt });
+        put({ ...pkg, state: 'failed', message: summarizeUpdateError(errorText), programs: [], commandId: row.id, updatedAt, ...via });
       }
     }
   }
