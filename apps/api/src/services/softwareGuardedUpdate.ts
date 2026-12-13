@@ -279,16 +279,35 @@ exit 0
 `;
 }
 
-/** 'force': stop every blocker (the technician confirmed). Only emitted in force mode. */
-const FORCE_BLOCK = `    foreach ($t in $blockers) {
-      try {
-        Stop-Process -Id $t.Id -Force -ErrorAction Stop
-        Write-Output "Stopped $($t.ProcessName) (PID $($t.Id)) for $($pkg.Name)"
-      } catch {
-        Write-Output "Could not stop $($t.ProcessName) (PID $($t.Id)): $($_.Exception.Message)"
+/**
+ * 'force': stop every blocker (the technician confirmed). Only emitted in force mode.
+ * Closes the whole app (every process with a blocker's executable path), not just the
+ * process holding the file: multi-process apps respawn a killed helper within seconds
+ * (Chrome reloads OBS's virtual camera). Up to 3 rounds; Windows' own executables are
+ * never widened to all their instances.
+ */
+const FORCE_BLOCK = `    for ($round = 1; $round -le 3 -and $blockers.Count -gt 0; $round++) {
+      $paths = @($blockers | ForEach-Object { try { $_.Path } catch { $null } } | Where-Object { $_ -and -not $_.StartsWith($env:SystemRoot, [StringComparison]::OrdinalIgnoreCase) } | Sort-Object -Unique)
+      $targets = @($blockers)
+      if ($paths.Count -gt 0) {
+        foreach ($p in Get-Process) {
+          if ($skip.Contains($p.Id) -or ($protected -contains $p.ProcessName) -or ($targets | Where-Object { $_.Id -eq $p.Id })) { continue }
+          $pp = $null
+          try { $pp = $p.Path } catch {}
+          if ($pp -and ($paths -contains $pp)) { $targets += $p }
+        }
       }
-    }
-    Start-Sleep -Seconds 3`;
+      foreach ($t in $targets) {
+        try {
+          Stop-Process -Id $t.Id -Force -ErrorAction Stop
+          Write-Output "Stopped $($t.ProcessName) (PID $($t.Id)) for $($pkg.Name)"
+        } catch {
+          Write-Output "Could not stop $($t.ProcessName) (PID $($t.Id)): $($_.Exception.Message)"
+        }
+      }
+      Start-Sleep -Seconds 3
+      $blockers = Get-Blockers $pkg.Dir
+    }`;
 
 /** 'wait': poll until the user has closed the blockers or the shared deadline passes. */
 const WAIT_BLOCK = `    $names = (Get-Labels $blockers) -join ', '

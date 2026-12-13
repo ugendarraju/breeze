@@ -153,6 +153,14 @@ describe('buildGuardedUpdateScript', () => {
     expect(script).not.toContain('\\\\');
   });
 
+  it('force mode closes the whole blocking app and re-checks, up to 3 rounds', () => {
+    const script = buildGuardedUpdateScript([OBS], 'force');
+    expect(script).toContain('for ($round = 1; $round -le 3 -and $blockers.Count -gt 0; $round++)');
+    expect(script).toContain('if ($pp -and ($paths -contains $pp)) { $targets += $p }');
+    expect(script).toContain('-not $_.StartsWith($env:SystemRoot');
+    expect(buildGuardedUpdateScript([OBS], 'wait')).not.toContain('$round');
+  });
+
   it('never stops itself, its parents, or core Windows processes', () => {
     const script = buildGuardedUpdateScript([OBS], 'force');
     expect(script).toContain('$skip.Contains($proc.Id)');
