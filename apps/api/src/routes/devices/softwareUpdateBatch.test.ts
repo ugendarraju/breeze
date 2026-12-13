@@ -281,6 +281,32 @@ describe('POST /devices/:id/software/update-batch', () => {
       expect(h.queue).not.toHaveBeenCalled();
     });
 
+    it('a new Ask replaces a waiting prompt for the same package; one for other packages is left alone', async () => {
+      const OLD = '11111111-2222-4333-8444-555555555555';
+      const OTHER = '22222222-2222-4333-8444-555555555555';
+      // Calls: inventory (OBS), then the open-gate lookup.
+      inventory((call) => (call === 0
+        ? FOLDERS['OBS Studio']!
+        : call === 1
+          ? [
+              { id: OLD, status: 'pending', payload: { packages: [{ packageId: 'obsproject.obsstudio', name: 'OBS Studio' }] } },
+              { id: OTHER, status: 'sent', payload: { packages: [{ packageId: 'Zoom.Zoom', name: 'Zoom' }] } },
+            ]
+          : []));
+      h.cancel.mockResolvedValue([{ id: OLD }]);
+      h.waitForResult.mockResolvedValue(detectOutput({ 'OBSProject.OBSStudio': ['Google Chrome'] }));
+      h.queue.mockResolvedValue({ command: { id: 'gate-2' } });
+
+      const body = await (await post({ items: [{ name: 'OBS Studio' }], mode: 'ask' })).json();
+
+      expect(body).toMatchObject({ delivery: 'ask', commandId: 'gate-2' });
+      expect(h.cancel).toHaveBeenCalledTimes(1);
+      expect(h.queue.mock.calls.map((c) => c[1])).toEqual(['software_update_gate']);
+      expect(h.audit).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+        details: expect.objectContaining({ withdrawnGates: [OLD] }),
+      }));
+    });
+
     it('reports a gate that could not be queued', async () => {
       h.waitForResult.mockResolvedValue(detectOutput({ 'OBSProject.OBSStudio': ['Google Chrome'] }));
       h.queue.mockResolvedValue({ error: 'trust denied' });
@@ -293,6 +319,33 @@ describe('POST /devices/:id/software/update-batch', () => {
   it('is Windows-only', async () => {
     h.getDevice.mockResolvedValue({ ...DEVICE, osType: 'macos' });
     expect((await post({ items: [{ name: 'Firefox' }] })).status).toBe(422);
+  });
+});
+
+describe('Close & update with a prompt waiting', () => {
+  it('asks the agent to cancel the delivered prompt before force-updating, so it cannot fire again later', async () => {
+    const GATE = '33333333-2222-4333-8444-555555555555';
+    inventory((call) => (call === 0
+      ? FOLDERS['OBS Studio']!
+      : call === 1
+        ? [{ id: GATE, status: 'sent', payload: { packages: [{ packageId: 'OBSProject.OBSStudio', name: 'OBS Studio' }] } }]
+        : []));
+    h.waitForResult.mockResolvedValue(detectOutput({ 'OBSProject.OBSStudio': ['Google Chrome'] }));
+    h.queue.mockImplementation(async (_d: string, type: string) => ({ command: { id: type === 'software_update_gate_cancel' ? 'cancel-9' : 'notify-1' } }));
+
+    const body = await (await post({ items: [{ name: 'OBS Studio' }], mode: 'force' })).json();
+
+    expect(body).toMatchObject({ delivery: 'script' });
+    expect(h.queue.mock.calls[0]!.slice(0, 3)).toEqual(['device-1', 'software_update_gate_cancel', { gateCommandId: GATE }]);
+    expect(h.dispatch.mock.calls[1]![0].source.content).toContain('mode: force');
+  });
+
+  it('plain Update leaves a waiting prompt alone', async () => {
+    h.waitForResult.mockResolvedValue(detectOutput({ 'OBSProject.OBSStudio': [] }));
+    await post({ items: [{ name: 'OBS Studio' }] });
+    expect(h.queue.mock.calls.map((c) => c[1])).toEqual(['notify_user']);
+    // Only the inventory lookup: no open-gate query in wait mode.
+    expect(h.select).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -689,9 +689,10 @@ export default function DeviceSoftwareInventory({ deviceId, timezone, osType }: 
     });
   }, [rows, debouncedSearch, publisherFilter, typeFilter, updatesOnly]);
 
-  // fork: bulk update. Only rows whose Update button is enabled can be selected.
+  // fork: bulk update. Only rows whose Update button is enabled can be selected
+  // (not a row whose update prompt is still waiting on the user).
   const updatableIds = useMemo(
-    () => new Set(rows.filter((r) => r.capabilities.update.allowed).map((r) => r.id)),
+    () => new Set(rows.filter((r) => r.capabilities.update.allowed && r.updateStatus?.state !== 'awaiting_user').map((r) => r.id)),
     [rows],
   );
   const selectedUpdatable = useMemo(

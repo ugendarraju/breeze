@@ -120,6 +120,8 @@ describe('DeviceSoftwareInventory Ask user & update', () => {
     expect(screen.getByTestId('software-update-sw-obs')).toBeDisabled();
     expect(screen.getByTestId('software-close-update-sw-obs')).toBeDisabled();
     expect(screen.getByTestId('software-ask-update-sw-obs')).toBeDisabled();
+    // ...and bulk update cannot pick the row either.
+    expect(screen.queryByTestId('software-select-sw-obs')).toBeNull();
 
     fireEvent.click(screen.getByTestId('software-cancel-ask-OBSProject.OBSStudio'));
     await waitFor(() => {

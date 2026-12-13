@@ -49,6 +49,7 @@ import {
   buildGuardedUpdateScript,
   buildUserNotification,
   deriveUpdateStatuses,
+  gatePackagesFrom,
   parseMarkers,
   resolveAppFolder,
   updateTimeoutSeconds,
@@ -122,6 +123,8 @@ softwareUpdateBatchRoutes.post(
       );
     }
 
+    // Open prompts this request withdrew (Close & update / a new Ask), for the audit.
+    let withdrawnGates: string[] = [];
     const audit = (details: Record<string, unknown>) =>
       writeRouteAudit(c, {
         orgId: device.orgId,
@@ -129,7 +132,13 @@ softwareUpdateBatchRoutes.post(
         resourceType: 'device',
         resourceId: deviceId,
         resourceName: device.hostname,
-        details: { mode: requestedMode, packages: targets.map((t) => t.packageId), skipped: skipped.map((s) => s.name), ...details },
+        details: {
+          mode: requestedMode,
+          packages: targets.map((t) => t.packageId),
+          skipped: skipped.map((s) => s.name),
+          ...(withdrawnGates.length > 0 ? { withdrawnGates } : {}),
+          ...details,
+        },
       });
 
     // Plain queued software_update per package: no detection, no notice.
@@ -215,6 +224,13 @@ softwareUpdateBatchRoutes.post(
     const blockers = targets
       .map((t) => ({ name: t.name, packageId: t.packageId, programs: programsById.get(t.packageId) ?? [] }))
       .filter((b) => b.programs.length > 0);
+
+    // Close & update cancels a waiting prompt for these packages first, and a
+    // new Ask replaces it (design: "A second batch"). Otherwise the old gate
+    // would still fire later and close apps again for a finished update.
+    if (requestedMode === 'force' || requestedMode === 'ask') {
+      withdrawnGates = await withdrawOverlappingGates(deviceId, targets.map((t) => t.packageId), auth.user.id, device.orgId);
+    }
 
     // 3'. 'ask' with programs to close: one gate for the whole batch, no notice
     // (the agent's own prompt tells the user). The update follows the answer.
@@ -371,44 +387,96 @@ softwareUpdateBatchRoutes.post(
         details: { gateCommandId, ...details },
       });
 
-    // Not delivered yet: cancel the row itself, so it is never delivered.
-    if (gate.status === 'pending') {
-      const cancelled = await cancelDeviceCommands({
-        result: { status: 'cancelled', reason: 'user_cancelled', cancelledBy: auth.user.id },
-        where: and(
-          eq(deviceCommands.id, gateCommandId),
-          eq(deviceCommands.deviceId, deviceId),
-          eq(deviceCommands.status, 'pending')
-        )!,
-      });
-      if (cancelled.length > 0) {
-        audit({ delivery: 'cancelled_in_place' });
-        return c.json({ success: true, delivery: 'cancelled_in_place' });
-      }
-      // Claimed in the meantime: the agent has it, so ask it to cancel.
+    const outcome = await withdrawGate(deviceId, gateCommandId, gate.status, auth.user.id, device.orgId);
+    if ('error' in outcome) {
+      return c.json({ error: outcome.error ?? 'Could not cancel the update prompt.', code: 'GATE_CANCEL_NOT_QUEUED' }, 400);
     }
-
-    const [existing] = await db
-      .select({ id: deviceCommands.id })
-      .from(deviceCommands)
-      .where(and(
-        eq(deviceCommands.deviceId, deviceId),
-        eq(deviceCommands.type, CommandTypes.SOFTWARE_UPDATE_GATE_CANCEL),
-        sql`${deviceCommands.payload}->>'gateCommandId' = ${gateCommandId}`
-      ))
-      .limit(1);
-    if (existing) return c.json({ success: true, delivery: 'queued', commandId: existing.id });
-
-    const queued = await withDbTransaction(() =>
-      queueCommandForExecution(deviceId, CommandTypes.SOFTWARE_UPDATE_GATE_CANCEL, { gateCommandId }, {
-        userId: auth.user.id,
-        expectedOrgId: device.orgId,
-        preferHeartbeat: false,
-        offlinePolicy: { kind: 'queue', deliverWithinMs: GATE_DEADLINE_MS },
-      })
-    );
-    if (!queued.command) return c.json({ error: queued.error ?? 'Could not cancel the update prompt.', code: 'GATE_CANCEL_NOT_QUEUED' }, 400);
-    audit({ delivery: 'queued', commandId: queued.command.id });
-    return c.json({ success: true, delivery: 'queued', commandId: queued.command.id });
+    if (outcome.created) audit(outcome.delivery === 'queued' ? { delivery: 'queued', commandId: outcome.commandId } : { delivery: outcome.delivery });
+    return c.json(outcome.delivery === 'queued'
+      ? { success: true, delivery: 'queued', commandId: outcome.commandId }
+      : { success: true, delivery: outcome.delivery });
   }
 );
+
+type WithdrawOutcome =
+  | { delivery: 'cancelled_in_place'; created: true }
+  | { delivery: 'queued'; commandId: string; created: boolean }
+  | { error: string | undefined };
+
+/**
+ * Withdraw one open gate: an undelivered one is cancelled in place (never
+ * delivered); a delivered one gets a `software_update_gate_cancel` (reused if
+ * one is already queued). The gate's result handler skips a gate that has a
+ * cancel row, so the update it would trigger is never sent.
+ */
+async function withdrawGate(
+  deviceId: string,
+  gateCommandId: string,
+  status: string,
+  userId: string,
+  orgId: string
+): Promise<WithdrawOutcome> {
+  if (status === 'pending') {
+    const cancelled = await cancelDeviceCommands({
+      result: { status: 'cancelled', reason: 'user_cancelled', cancelledBy: userId },
+      where: and(
+        eq(deviceCommands.id, gateCommandId),
+        eq(deviceCommands.deviceId, deviceId),
+        eq(deviceCommands.status, 'pending')
+      )!,
+    });
+    if (cancelled.length > 0) return { delivery: 'cancelled_in_place', created: true };
+    // Claimed in the meantime: the agent has it, so ask it to cancel.
+  }
+
+  const [existing] = await db
+    .select({ id: deviceCommands.id })
+    .from(deviceCommands)
+    .where(and(
+      eq(deviceCommands.deviceId, deviceId),
+      eq(deviceCommands.type, CommandTypes.SOFTWARE_UPDATE_GATE_CANCEL),
+      sql`${deviceCommands.payload}->>'gateCommandId' = ${gateCommandId}`
+    ))
+    .limit(1);
+  if (existing) return { delivery: 'queued', commandId: existing.id, created: false };
+
+  const queued = await withDbTransaction(() =>
+    queueCommandForExecution(deviceId, CommandTypes.SOFTWARE_UPDATE_GATE_CANCEL, { gateCommandId }, {
+      userId,
+      expectedOrgId: orgId,
+      preferHeartbeat: false,
+      offlinePolicy: { kind: 'queue', deliverWithinMs: GATE_DEADLINE_MS },
+    })
+  );
+  if (!queued.command) return { error: queued.error };
+  return { delivery: 'queued', commandId: queued.command.id, created: true };
+}
+
+/**
+ * Withdraw every open gate on the device that covers one of these packages.
+ * Returns the ids withdrawn. A gate that cannot be withdrawn is logged and
+ * left; its result handler still re-checks for a cancel before updating.
+ */
+async function withdrawOverlappingGates(deviceId: string, packageIds: string[], userId: string, orgId: string): Promise<string[]> {
+  const wanted = new Set(packageIds.map((id) => id.toLowerCase()));
+  const open = await db
+    .select({ id: deviceCommands.id, status: deviceCommands.status, payload: deviceCommands.payload })
+    .from(deviceCommands)
+    .where(and(
+      eq(deviceCommands.deviceId, deviceId),
+      eq(deviceCommands.type, CommandTypes.SOFTWARE_UPDATE_GATE),
+      inArray(deviceCommands.status, ['pending', 'sent'])
+    ))
+    .limit(50);
+  const withdrawn: string[] = [];
+  for (const gate of open) {
+    if (!gatePackagesFrom(gate.payload).some((p) => wanted.has(p.packageId.toLowerCase()))) continue;
+    const outcome = await withdrawGate(deviceId, gate.id, gate.status, userId, orgId);
+    if ('error' in outcome) {
+      console.warn('[softwareUpdateBatch] could not withdraw an open update prompt', { deviceId, gateCommandId: gate.id, error: outcome.error });
+      continue;
+    }
+    withdrawn.push(gate.id);
+  }
+  return withdrawn;
+}
