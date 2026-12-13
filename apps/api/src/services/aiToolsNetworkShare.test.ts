@@ -80,7 +80,7 @@ describe('create_network_share', () => {
         runAs: 'system',
         content: CREATE_SHARE_SCRIPT,
         timeoutSeconds: 60,
-        parameters: { path: 'D:\\test', sharename: 'test', description: '', permissions: '[{"p":"S-1-1-0","a":"read"}]', ntfs: 'unchanged' },
+        parameters: { path: 'D:\\test', sharename: 'test', description: '', permissions: '[{"p":"S-1-1-0","a":"read"}]', ntfs: 'unchanged', broadwrite: 'no' },
       },
       { userId: 'user-1', timeoutMs: 90_000 },
     );
@@ -111,13 +111,14 @@ describe('create_network_share', () => {
     expect(out.warning).toMatch(/RISK: anyone .* change or delete/);
     expect(out.warning).toMatch(/also shared under other names/);
     expect(vi.mocked(aiExecuteCommand).mock.calls[0]![4]).toMatchObject({
-      parameters: { permissions: '[{"p":"S-1-1-0","a":"full"}]', ntfs: 'match_share' },
+      parameters: { permissions: '[{"p":"S-1-1-0","a":"full"}]', ntfs: 'match_share', broadwrite: 'approved' },
     });
   });
 
   it('refuses unacknowledged broad write, system paths and reserved names without contacting the device', async () => {
     for (const input of [
       { path: 'D:\\test', shareName: 'test', permissions: [{ principal: 'Users', access: 'change' }] },
+      { path: 'D:\\test', shareName: 'test', permissions: [{ principal: 'BUILTIN\\Users', access: 'full' }] },
       { path: 'C:\\Windows', shareName: 'test' },
       { path: 'D:\\test', shareName: 'IPC$' },
     ]) {

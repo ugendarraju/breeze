@@ -48,6 +48,18 @@ const WELL_KNOWN_PRINCIPALS: Readonly<Record<string, { sid: string; label: strin
 /** Principals that cover (nearly) everyone who can reach the computer. */
 const BROAD_PRINCIPAL_SIDS = new Set(['S-1-1-0', 'S-1-5-11', 'S-1-5-32-545']);
 
+/**
+ * The account part of a DOMAIN\name principal that names a broad group by
+ * another spelling (BUILTIN\Users, BUILTIN\Guests, CONTOSO\Domain Users, ...).
+ * Without this, `BUILTIN\Users: full` would skip the acknowledgement, the
+ * four-eyes approval and the risk line. The device also checks by SID, which
+ * catches localized names this list cannot (CREATE_SHARE_SCRIPT).
+ */
+const BROAD_ACCOUNT_NAMES = new Set([
+  'everyone', 'users', 'authenticated users', 'guests', 'domain users', 'domain guests',
+  'anonymous logon', 'interactive', 'network',
+]);
+
 export function shareNameRefusal(name: unknown): string | null {
   if (typeof name !== 'string' || name.length === 0) return 'shareName is required';
   if (RESERVED_SHARE_NAMES.has(name.toLowerCase()) || name.length === 1) {
@@ -69,7 +81,7 @@ export function shareDescriptionRefusal(description: unknown): string | null {
 }
 
 /** System locations, any drive (candidateForms maps every drive onto the `c:` rules). */
-const SHARE_DENY_PREFIXES = ['c:/windows', 'c:/program files', 'c:/program files (x86)', 'c:/programdata'];
+const SHARE_DENY_PREFIXES = ['c:/windows', 'c:/windows.old', 'c:/program files', 'c:/program files (x86)', 'c:/programdata'];
 const SHARE_DENY_SEGMENTS = new Set(['$recycle.bin', 'system volume information']);
 
 /**
@@ -158,7 +170,8 @@ export function resolveSharePermissions(input: {
     if (known) {
       entry = { label: known.label, deviceValue: known.sid, access, broad: BROAD_PRINCIPAL_SIDS.has(known.sid) };
     } else if (PRINCIPAL_PATTERN.test(principal)) {
-      entry = { label: principal, deviceValue: principal, access, broad: false };
+      const account = principal.slice(principal.indexOf('\\') + 1).trim().toLowerCase();
+      entry = { label: principal, deviceValue: principal, access, broad: BROAD_ACCOUNT_NAMES.has(account) };
     } else {
       return {
         ok: false,
@@ -247,6 +260,7 @@ $Path = [string]$env:BREEZE_PARAM_PATH
 $Description = [string]$env:BREEZE_PARAM_DESCRIPTION
 $PermsJson = [string]$env:BREEZE_PARAM_PERMISSIONS
 $Ntfs = [string]$env:BREEZE_PARAM_NTFS
+$BroadWrite = [string]$env:BREEZE_PARAM_BROADWRITE
 if ($Path -notmatch '^[A-Za-z]:\\' -or $Path.Contains('..') -or $Path.IndexOfAny([char[]]'*?"<>|') -ge 0) { Stop-Breeze 2 'path_invalid' }
 if ($Description.Length -gt 256 -or $Description -match '[\x00-\x1f\x7f]') { Stop-Breeze 5 'description_invalid' }
 if ($Ntfs -ne 'unchanged' -and $Ntfs -ne 'match_share') { Stop-Breeze 5 'ntfs_invalid' }
@@ -255,11 +269,15 @@ if ($null -eq $Item -or -not $Item.PSIsContainer) { Stop-Breeze 2 'path_missing'
 $Full = $Item.FullName.TrimEnd('\')
 if ($Full -notmatch '^[A-Za-z]:\\.+') { Stop-Breeze 5 'path_root' }
 if ($Full -ine $Path.TrimEnd('\')) { Stop-Breeze 2 'path_mismatch' }
-$Cursor = $Item
-while ($null -ne $Cursor) {
-  if (($Cursor.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { Stop-Breeze 2 'path_link' }
-  $Cursor = $Cursor.Parent
+function Test-LinkChain($Start) {
+  $Cursor = $Start
+  while ($null -ne $Cursor) {
+    if (($Cursor.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $true }
+    $Cursor = $Cursor.Parent
+  }
+  return $false
 }
+if (Test-LinkChain $Item) { Stop-Breeze 2 'path_link' }
 $Blocked = @($env:windir, $env:ProgramFiles, [Environment]::GetEnvironmentVariable('ProgramFiles(x86)'), $env:ProgramData)
 foreach ($Root in $Blocked) { if (Test-Under $Full $Root) { Stop-Breeze 5 'path_system' } }
 foreach ($Segment in $Full.Split('\')) {
@@ -302,6 +320,8 @@ foreach ($Entry in $Perms) {
   } catch {
     Stop-Breeze 4 'principal_unknown'
   }
+  $IsBroad = (@('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-32-546', 'S-1-5-7', 'S-1-5-4', 'S-1-5-2') -contains $Sid.Value) -or ($Sid.Value -match '^S-1-5-21-[0-9-]+-(513|514)$')
+  if ($IsBroad -and $Access -ne 'read' -and $BroadWrite -ne 'approved') { Stop-Breeze 4 'principal_broad' }
   if ($Access -eq 'read') { $Read.Add($Account) } elseif ($Access -eq 'change') { $Change.Add($Account) } else { $FullAccess.Add($Account) }
   $Granted.Add(@{ sid = $Sid.Value; access = $Access; identity = $Sid })
 }
@@ -314,6 +334,11 @@ try {
   New-SmbShare @ShareArgs | Out-Null
 } catch {
   Write-BreezeResult 6 @{ ok = $false; reason = 'os_error'; detail = [string]$_.Exception.Message }
+}
+$Item = Get-Item -LiteralPath $Full -Force -ErrorAction SilentlyContinue
+if ($null -eq $Item -or -not $Item.PSIsContainer -or (Test-LinkChain $Item)) {
+  Remove-SmbShare -Name $Name -Force -ErrorAction SilentlyContinue
+  Stop-Breeze 2 'path_link'
 }
 $NtfsResult = 'unchanged'
 if ($Ntfs -eq 'match_share') {
@@ -356,6 +381,10 @@ export function createShareParameters(
     description: input.description ?? '',
     permissions: JSON.stringify(entries.map((entry) => ({ p: entry.deviceValue, a: entry.access }))),
     ntfs: input.ntfs ?? 'unchanged',
+    // Server-decided, never the model's flag: 'approved' only when the broad
+    // write was classified here, so the approval card stated the risk and the
+    // call went through four-eyes. The device refuses broad write otherwise.
+    broadwrite: entries.some((entry) => entry.broad && entry.access !== 'read') ? 'approved' : 'no',
   };
 }
 
@@ -382,7 +411,7 @@ export interface ShareScriptResult {
 const KNOWN_REASONS = new Set([
   'name_blocked', 'path_invalid', 'description_invalid', 'ntfs_invalid', 'path_missing', 'path_root',
   'path_mismatch', 'path_link', 'path_system', 'path_profile', 'share_exists', 'principal_invalid',
-  'principal_unknown', 'os_error', 'share_missing', 'share_special',
+  'principal_unknown', 'principal_broad', 'os_error', 'share_missing', 'share_special',
 ]);
 
 /** Reads the script's `BREEZE_SHARE_RESULT {json}` line; null when there is none. */
@@ -425,6 +454,9 @@ export const SHARE_REASON_MESSAGES: Readonly<Record<string, string>> = {
   share_exists: 'A share with that name already exists on this computer. Choose another name; the existing share was not changed.',
   principal_invalid: 'A permission entry was not valid.',
   principal_unknown: 'A person or group in the permission list does not exist on this computer or its domain.',
+  principal_broad:
+    'A group in the permission list covers (nearly) everyone on the network, so it was not given change or full access. '
+    + 'Give it read access, or name it as Everyone, Authenticated Users or Users so the risk is shown and approved.',
   os_error: 'Windows refused the change.',
   share_missing: 'There is no share with that name on this computer.',
   share_special: "That is one of Windows' own shares and cannot be removed here.",

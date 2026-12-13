@@ -80,6 +80,7 @@ describe('sharePathRefusal', () => {
     ['D:\\PROGRA~1\\x', /8\.3 short names/],
     ['D:\\test.', /dot or space/],
     ['D:\\folder:stream', /stream/],
+    ['C:\\Windows.old\\Users\\bob\\Documents', /Windows and program folders/],
   ])('refuses %j', (path, message) => {
     expect(sharePathRefusal(path)).toMatch(message);
   });
@@ -142,6 +143,18 @@ describe('resolveSharePermissions', () => {
       expect(allowed).toMatchObject({ ok: true, broadWrite: true });
     }
   });
+
+  it.each(['BUILTIN\\Users', 'BUILTIN\\Guests', 'CONTOSO\\Domain Users', 'contoso\\EVERYONE', 'CONTOSO\\Authenticated Users'])(
+    'treats %s as broad: acknowledgement, four-eyes and the risk line all apply',
+    (principal) => {
+      expect(resolveSharePermissions({ permissions: [{ principal, access: 'full' }] }))
+        .toMatchObject({ ok: false, error: expect.stringMatching(/change or delete these files/) });
+      expect(isBroadWriteShareRequest('create_network_share', { permissions: [{ principal, access: 'change' }] })).toBe(true);
+      const resolved = resolveSharePermissions({ permissions: [{ principal, access: 'full' }], broadWriteAcknowledged: true });
+      expect(resolved).toMatchObject({ ok: true, broadWrite: true });
+      if (resolved.ok) expect(shareRiskStatement(resolved.entries)).toMatch(/^RISK:/);
+    },
+  );
 
   it('does not need the acknowledgement for named principals or Administrators', () => {
     expect(resolveSharePermissions({ permissions: [{ principal: 'Administrators', access: 'full' }, { principal: 'CONTOSO\\it', access: 'full' }] }))
@@ -240,6 +253,26 @@ describe('device scripts', () => {
     expect(CREATE_SHARE_SCRIPT).not.toMatch(/Grant-SmbShareAccess|-Force\s+.*New-SmbShare/);
   });
 
+  it('the broad-write flag is server-decided and the device refuses broad write by SID without it', () => {
+    const everyoneFull = createShareParameters({ path: 'D:\\x', shareName: 'x' }, [{ label: 'Everyone', deviceValue: 'S-1-1-0', access: 'full', broad: true }]);
+    expect(everyoneFull.broadwrite).toBe('approved');
+    const everyoneRead = createShareParameters({ path: 'D:\\x', shareName: 'x' }, [{ label: 'Everyone', deviceValue: 'S-1-1-0', access: 'read', broad: true }]);
+    expect(everyoneRead.broadwrite).toBe('no');
+    expect(CREATE_SHARE_SCRIPT).toContain('$env:BREEZE_PARAM_BROADWRITE');
+    expect(CREATE_SHARE_SCRIPT).toContain("$BroadWrite -ne 'approved') { Stop-Breeze 4 'principal_broad' }");
+    for (const sid of ['S-1-1-0', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-32-546', 'S-1-5-7']) expect(CREATE_SHARE_SCRIPT).toContain(`'${sid}'`);
+    expect(CREATE_SHARE_SCRIPT).toContain('(513|514)');
+    expect(parseShareScriptResult('BREEZE_SHARE_RESULT {"ok":false,"code":4,"reason":"principal_broad"}')?.reason).toBe('principal_broad');
+  });
+
+  it('re-checks for a swapped-in link after creating the share, before any NTFS change', () => {
+    const created = CREATE_SHARE_SCRIPT.indexOf('New-SmbShare @ShareArgs');
+    const recheck = CREATE_SHARE_SCRIPT.indexOf('(Test-LinkChain $Item)) {', created);
+    expect(recheck).toBeGreaterThan(created);
+    expect(CREATE_SHARE_SCRIPT.indexOf("GetAccessControl('Access')")).toBeGreaterThan(recheck);
+    expect(CREATE_SHARE_SCRIPT.slice(recheck, recheck + 200)).toContain('Remove-SmbShare -Name $Name -Force');
+  });
+
   it('remove refuses special shares and does not prompt', () => {
     expect(REMOVE_SHARE_SCRIPT).toContain('$Share.Special');
     expect(REMOVE_SHARE_SCRIPT).toContain('Remove-SmbShare -Name $Name -Force');
@@ -251,7 +284,8 @@ describe('device scripts', () => {
       { path: "D:\\x'; Remove-Item C:\\ -Recurse #", shareName: 'other', description: 'desc', ntfs: 'match_share' },
       [{ label: 'CONTOSO\\a', deviceValue: 'CONTOSO\\a', access: 'full', broad: false }],
     );
-    expect(a).toEqual({ path: 'D:\\test', sharename: 'test', description: '', permissions: '[{"p":"S-1-1-0","a":"read"}]', ntfs: 'unchanged' });
+    expect(a).toEqual({ path: 'D:\\test', sharename: 'test', description: '', permissions: '[{"p":"S-1-1-0","a":"read"}]', ntfs: 'unchanged', broadwrite: 'no' });
+    expect(b.broadwrite).toBe('no');
     expect(Object.values(b).every((v) => typeof v === 'string')).toBe(true);
     expect(JSON.parse(b.permissions!)).toEqual([{ p: 'CONTOSO\\a', a: 'full' }]);
     expect(CREATE_SHARE_SCRIPT).not.toContain('Remove-Item');
