@@ -8,6 +8,7 @@ import {
   resolveApprovalScope,
 } from './aiGuardrails';
 import { getToolTier } from './aiTools';
+import { toolActionReason } from './pamToolActionGovernance';
 
 const DEVICE_ID = '33333333-3333-3333-3333-333333333333';
 
@@ -48,6 +49,20 @@ describe('network share guardrails', () => {
     expect(text).toContain('Everyone: Full control');
     expect(text).toContain('RISK: anyone who can reach this computer on the network can open, change or delete these files.');
     expect(text).toContain('Folder NTFS permissions are not changed.');
+  });
+
+  it('a long permission list never pushes the risk line out of the /pam reason', () => {
+    const padding = Array.from({ length: 9 }, (_, i) => ({ principal: `CONTOSO\\${String(i).padEnd(64, 'x')}`, access: 'full' }));
+    const summary = buildApprovalDescription('create_network_share', undefined, {
+      deviceId: DEVICE_ID,
+      path: `D:\\${'p'.repeat(200)}`,
+      shareName: 'test',
+      permissions: [...padding, { principal: 'Everyone', access: 'full' }],
+      broadWriteAcknowledged: true,
+    });
+    expect(summary.length).toBeGreaterThan(600);
+    expect(summary.startsWith('RISK:')).toBe(true);
+    expect(toolActionReason({ toolName: 'create_network_share', riskTier: 3, summary })).toContain('RISK: anyone who can reach this computer');
   });
 
   it('the card says when Everyone read-only is the default', () => {

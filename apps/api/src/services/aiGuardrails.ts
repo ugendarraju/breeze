@@ -4971,12 +4971,14 @@ export function buildApprovalDescription(
         break;
       }
       const resolved = resolveSharePermissions({ permissions: input.permissions, broadWriteAcknowledged: true });
+      // The risk leads: the /pam reason is cut at 600 characters, and a long
+      // permission list must never push the RISK line out of view.
+      const risk = resolved.ok ? shareRiskStatement(resolved.entries) : null;
+      if (risk) parts.push(risk);
       parts.push(`Share folder "${w04Cap(path)}" on the network as "${w04Cap(name)}"`);
       if (input.deviceId) parts.push(`on device ${String(input.deviceId).slice(0, 8)}...`);
       if (resolved.ok) {
         parts.push(`— ${describeSharePermissions(resolved.entries)}${resolved.defaulted ? ' (default)' : ''}.`);
-        const risk = shareRiskStatement(resolved.entries);
-        if (risk) parts.push(risk);
       } else {
         parts.push('— permissions could not be read.');
       }
