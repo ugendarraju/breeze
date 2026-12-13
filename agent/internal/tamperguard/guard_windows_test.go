@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 )
@@ -434,5 +435,43 @@ func TestFailedUnlockIsRetried(t *testing.T) {
 	}
 	if loadState().UnlockPending {
 		t.Fatal("pending flag not cleared after a successful retry")
+	}
+}
+
+type readErrorPlatform struct {
+	*fakePlatform
+	flagCalls int
+}
+
+func (f *readErrorPlatform) ReadDACL(string) (string, error) { return "", errors.New("transient") }
+func (f *readErrorPlatform) SetUninstallFlags(pc string, on bool) error {
+	f.flagCalls++
+	return f.fakePlatform.SetUninstallFlags(pc, on)
+}
+
+// A read error on a device that was never protected must not make it look
+// protected (no state file, no Uninstall entry writes every tick).
+func TestReadErrorOnNeverProtectedDeviceIsQuiet(t *testing.T) {
+	useTempDir(t)
+	f := &readErrorPlatform{fakePlatform: newFake()}
+	g := New(f, nil)
+	g.Reconcile(false)
+	g.Reconcile(false)
+	if f.flagCalls != 0 {
+		t.Fatalf("uninstall flags touched %d times", f.flagCalls)
+	}
+	if _, err := os.Stat(path(stateFileName)); !os.IsNotExist(err) {
+		t.Fatalf("state file written for a never-protected device: %v", err)
+	}
+}
+
+// GetNamedSecurityInfo on a service that does not exist must map to
+// ErrServiceNotFound, or a watchdog-less install would count as a failed
+// unlock.
+func TestWindowsReadDACLMissingServiceIsNotFound(t *testing.T) {
+	const name = "BreezeTamperGuardNoSuchService"
+	_, err := (&WindowsPlatform{}).ReadDACL(name)
+	if !errors.Is(err, ErrServiceNotFound) {
+		t.Fatalf("missing service error = %v, want ErrServiceNotFound", err)
 	}
 }

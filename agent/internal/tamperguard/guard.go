@@ -269,7 +269,9 @@ func (g *Guard) unlockLocked(st persistedState) {
 	}
 	g.locked = map[string]bool{}
 	g.flagged = map[string]bool{}
-	if failed {
+	// A device that was never protected never enters UnlockPending: the
+	// DACL loop above re-reads every tick anyway.
+	if failed && (wasProtected || unlocked) {
 		saveState(persistedState{PreLock: st.PreLock, UnlockPending: true})
 		return
 	}
