@@ -14,6 +14,9 @@ _Last updated: 2026-12-13._
   as device PC-01 (Cubestack site) with 7-Zip 23.01 installed for update tests; dev root cert trusted in it.
 
 ## Open items (most urgent first)
+- 2026-12-13 (night) READ FIRST: docs/research/2026-12-13-fork-builds-vs-official-releases.md. Tray icon missing
+  on PC-01 (Breeze Assist never offered by our server), MSI still 503, tamper default-on needs a server switch;
+  two options + 5 owner decisions there. Nothing downloaded or published after 0.132.104.
 - 2026-12-13 (late) fork-dev d4e98f28a6 = update prompt wave 1 + tamper protection + Assist work-log ticket +
   Assist network share tools, merged via `integrate/wave1`, pushed and the API redeployed on the dev VM.
   `BREEZE_TAMPER_PROTECTION_DEVICE_IDS` = PC-01 only (server .env; backup in ~/backups/env.before-tamper.*).
