@@ -350,6 +350,45 @@ exit 0
 `;
 }
 
+/** How long a graceful close waits for apps asked to close before force-stopping them. */
+export const GRACEFUL_CLOSE_SECONDS = 60;
+
+/**
+ * fork: graceful close (gate-triggered unattended runs: idle / deadline / nobody
+ * signed in). In the first round only, each target with a main window is asked to
+ * close (CloseMainWindow) so it can save, and the script waits up to 60 s for those
+ * to exit; whatever is left goes on to the unchanged Stop-Process path. Run as
+ * SYSTEM from session 0 this often cannot reach the user's windows (no main window
+ * handle is visible), so nothing is waited for and the log says so.
+ */
+const GRACEFUL_CLOSE_BLOCK = `      if ($round -eq 1) {
+        $asked = @()
+        foreach ($t in $targets) {
+          $sent = $false
+          $tp = $null
+          try { $tp = $t.Path } catch {}
+          try { if ($t.MainWindowHandle -ne [IntPtr]::Zero) { $sent = $t.CloseMainWindow() } } catch {}
+          if ($sent) { $asked += [pscustomobject]@{ Proc = $t; Path = $tp } }
+        }
+        if ($asked.Count -gt 0) {
+          Write-Output "Graceful close: asked $(($asked | ForEach-Object { $_.Proc.ProcessName }) -join ', ') to close for $($pkg.Name); waiting up to $graceSeconds seconds"
+          $graceUntil = (Get-Date).AddSeconds($graceSeconds)
+          while ((Get-Date) -lt $graceUntil -and @($asked | Where-Object { -not (Test-Exited $_.Proc) }).Count -gt 0) { Start-Sleep -Seconds 2 }
+          foreach ($a in $asked) {
+            if (Test-Exited $a.Proc) {
+              if ($a.Path) { [void]$stoppedPaths.Add($a.Path) }
+              Write-Output "Graceful close: $($a.Proc.ProcessName) (PID $($a.Proc.Id)) closed on request"
+            } else {
+              Write-Output "Graceful close: $($a.Proc.ProcessName) (PID $($a.Proc.Id)) did not close within $graceSeconds seconds; force-stopping it"
+            }
+          }
+          $targets = @($targets | Where-Object { -not (Test-Exited $_) })
+        } else {
+          Write-Output "Graceful close: no window of the blocking programs could be asked to close from this session; force-stopping them"
+        }
+      }
+`;
+
 /**
  * 'force': stop every blocker (the technician confirmed). Only emitted in force mode.
  * Closes the whole app (every process with a blocker's executable path), not just the
@@ -357,7 +396,8 @@ exit 0
  * (Chrome reloads OBS's virtual camera). Up to 3 rounds; Windows' own executables are
  * never widened to all their instances.
  */
-const FORCE_BLOCK = `    $stoppedPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+function forceBlock(graceful: boolean): string {
+  return `    $stoppedPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $closedLaunchers = New-Object 'System.Collections.Generic.HashSet[string]'
     for ($round = 1; $round -le 4 -and $blockers.Count -gt 0; $round++) {
       $paths = @($blockers | Where-Object { $sharedRuntimes -notcontains $_.ProcessName } | ForEach-Object { try { $_.Path } catch { $null } } | Where-Object { $_ -and -not $_.StartsWith($env:SystemRoot, [StringComparison]::OrdinalIgnoreCase) } | Sort-Object -Unique)
@@ -387,7 +427,7 @@ const FORCE_BLOCK = `    $stoppedPaths = New-Object 'System.Collections.Generic.
           [void]$closedLaunchers.Add($key)
         }
       }
-      foreach ($t in $targets) {
+${graceful ? GRACEFUL_CLOSE_BLOCK : ''}      foreach ($t in $targets) {
         $tp = $null
         try { $tp = $t.Path } catch {}
         try {
@@ -407,6 +447,7 @@ const FORCE_BLOCK = `    $stoppedPaths = New-Object 'System.Collections.Generic.
         $blockers = Get-Blockers $pkg.Dir
       }
     }`;
+}
 
 /** 'wait': poll until the user has closed the blockers or the shared deadline passes. */
 const WAIT_BLOCK = `    $names = (Get-Labels $blockers) -join ', '
@@ -416,14 +457,36 @@ const WAIT_BLOCK = `    $names = (Get-Labels $blockers) -join ', '
       $blockers = Get-Blockers $pkg.Dir
     }`;
 
+export interface GuardedUpdateOptions {
+  /** Force mode only: ask apps to close (60 s) before force-stopping them. */
+  graceful?: boolean;
+  /** The software_update_gate command this run answers (a header line, for dedupe). */
+  gateCommandId?: string;
+}
+
+const GATE_HEADER = 'BREEZE_GATE';
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The header line naming the gate a gate-triggered run answers. */
+export function gateHeaderLine(gateCommandId: string): string {
+  if (!UUID_RE.test(gateCommandId)) throw new Error('invalid gate command id');
+  return `# ${GATE_HEADER} ${gateCommandId.toLowerCase()}`;
+}
+
 /** Update: unblocked packages first, then wait for (or force-stop) blockers and update the rest. */
-export function buildGuardedUpdateScript(packages: GuardedPackage[], mode: UpdateMode): string {
-  return `# Breeze: guarded software update (server-generated, mode: ${mode})
+export function buildGuardedUpdateScript(packages: GuardedPackage[], mode: UpdateMode, options: GuardedUpdateOptions = {}): string {
+  const graceful = mode === 'force' && options.graceful === true;
+  const block = mode === 'force' ? forceBlock(graceful) : WAIT_BLOCK;
+  return `# Breeze: guarded software update (server-generated, mode: ${mode}${graceful ? ', graceful close' : ''})
 ${packagesHeader(packages)}
-${packagesBlock(packages)}
+${options.gateCommandId ? `${gateHeaderLine(options.gateCommandId)}\n` : ''}${packagesBlock(packages)}
 # mode: ${mode}
 $waitSeconds = ${BLOCKER_WAIT_SECONDS}
-${COMMON}
+${COMMON}${graceful ? `$graceSeconds = ${GRACEFUL_CLOSE_SECONDS}
+function Test-Exited($p) {
+  try { $p.Refresh(); return $p.HasExited } catch { return -not (Get-Process -Id $p.Id -ErrorAction SilentlyContinue) }
+}
+` : ''}
 # winget for SYSTEM: the newest App Installer under WindowsApps, else PATH.
 $wingetPath = $null
 $candidates = Get-ChildItem -Path (Join-Path $env:ProgramFiles 'WindowsApps') -Filter 'Microsoft.DesktopAppInstaller_*_x64__8wekyb3d8bbwe' -Directory -ErrorAction SilentlyContinue |
@@ -553,7 +616,7 @@ $failed = $false
 foreach ($pkg in $ordered) {
   $blockers = Get-Blockers $pkg.Dir
   if ($blockers.Count -gt 0) {
-${mode === 'force' ? FORCE_BLOCK : WAIT_BLOCK}
+${block}
     $blockers = Get-Blockers $pkg.Dir
     if ($blockers.Count -gt 0) {
       Write-Marker ([ordered]@{ phase = 'update'; packageId = $pkg.Id; name = $pkg.Name; outcome = 'blocked'; exitCode = $null; programs = (Get-Labels $blockers) })
@@ -586,7 +649,7 @@ ${mode === 'force' ? FORCE_BLOCK : WAIT_BLOCK}
     if ($pkg.Dir) { $blockers = Get-Blockers $pkg.Dir }
 ${mode === 'force' ? `    if ($attempt -lt 2 -and $blockers.Count -gt 0) {
       Write-Output "The update failed while $((Get-Labels $blockers) -join ', ') had $($pkg.Name) files open; closing them and retrying once..."
-${FORCE_BLOCK}
+${block}
       continue
     }
 ` : ''}    break
@@ -664,7 +727,29 @@ export function parseMarkers(stdout: string | null | undefined): { detect: Detec
   return { detect, update };
 }
 
-export type UpdateState = 'queued' | 'running' | 'succeeded' | 'up_to_date' | 'blocked' | 'failed';
+// fork: 'awaiting_user' = a software_update_gate is asking the signed-in user (until its deadline).
+export type UpdateState = 'queued' | 'running' | 'awaiting_user' | 'succeeded' | 'up_to_date' | 'blocked' | 'failed';
+
+export const GATE_COMMAND_TYPE = 'software_update_gate';
+export const GATE_CANCEL_COMMAND_TYPE = 'software_update_gate_cancel';
+
+/**
+ * The packages stored on a software_update_gate row (`folder` is server-only; the
+ * agent ignores it). Entries that are not well-formed are dropped; the update
+ * script builder re-validates ids and folders before embedding them.
+ */
+export function gatePackagesFrom(payload: unknown): GuardedPackage[] {
+  const list = (payload as Record<string, unknown> | null)?.packages;
+  if (!Array.isArray(list)) return [];
+  const out: GuardedPackage[] = [];
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') continue;
+    const e = entry as Record<string, unknown>;
+    if (typeof e.packageId !== 'string' || typeof e.name !== 'string') continue;
+    out.push({ packageId: e.packageId, name: e.name, folder: typeof e.folder === 'string' ? e.folder : null });
+  }
+  return out;
+}
 
 export interface PackageUpdateStatus {
   packageId: string;
@@ -676,6 +761,8 @@ export interface PackageUpdateStatus {
   programs: string[];
   commandId: string;
   updatedAt: string;
+  /** 'awaiting_user' only: when the update runs at the latest (ISO-8601). */
+  deadlineAt?: string;
 }
 
 /** An update command row as read from device_commands (software_update or the guarded script). */
@@ -709,12 +796,35 @@ export function deriveUpdateStatuses(rowsNewestFirst: UpdateCommandRow[]): Packa
     const key = s.packageId.toLowerCase();
     if (!byPackage.has(key)) byPackage.set(key, s);
   };
+  // Gates a technician cancelled (a cancel is always newer than its gate).
+  const cancelledGates = new Set<string>();
   for (const row of rowsNewestFirst) {
     const payload = (row.payload ?? {}) as Record<string, unknown>;
     const result = (row.result ?? {}) as Record<string, unknown>;
     const phase = commandPhase(row.status);
     const updatedAt = iso(row.completedAt ?? row.createdAt);
     const errorText = [result.error, result.stderr, result.stdout].find((v) => typeof v === 'string' && v.trim()) as string | undefined;
+
+    if (row.type === GATE_CANCEL_COMMAND_TYPE) {
+      if (typeof payload.gateCommandId === 'string') cancelledGates.add(payload.gateCommandId.toLowerCase());
+      continue;
+    }
+    if (row.type === GATE_COMMAND_TYPE) {
+      // Cancelled, answered (the update script it triggered is newer and takes
+      // over) or refused by an old agent (the fallback script takes over): no line.
+      if (cancelledGates.has(row.id.toLowerCase()) || phase === 'done' || row.status === 'cancelled') continue;
+      if (phase === 'failed' && typeof result.error === 'string' && /unknown command type/i.test(result.error)) continue;
+      const deadlineAt = typeof payload.deadlineAt === 'string' ? payload.deadlineAt : undefined;
+      for (const pkg of gatePackagesFrom(payload)) {
+        const base = { packageId: pkg.packageId, name: pkg.name, programs: [] as string[], commandId: row.id, updatedAt };
+        if (phase === 'queued' || phase === 'running') {
+          put({ ...base, state: 'awaiting_user', message: null, ...(deadlineAt ? { deadlineAt } : {}) });
+        } else {
+          put({ ...base, state: 'failed', message: summarizeUpdateError(errorText ?? 'The device did not answer the update prompt') });
+        }
+      }
+      continue;
+    }
 
     if (row.type === 'software_update') {
       const packageId = typeof payload.packageId === 'string' ? payload.packageId : null;

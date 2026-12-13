@@ -518,6 +518,8 @@ const AUDITED_COMMANDS: Set<string> = new Set([
   CommandTypes.SOFTWARE_INSTALL,
   CommandTypes.SOFTWARE_UNINSTALL,
   CommandTypes.SOFTWARE_UPDATE,
+  CommandTypes.SOFTWARE_UPDATE_GATE,
+  CommandTypes.SOFTWARE_UPDATE_GATE_CANCEL,
   // Installing a package manager onto an endpoint is a privileged,
   // state-changing action — always audited.
   CommandTypes.HOMEBREW_BOOTSTRAP,

@@ -49,7 +49,7 @@ describe('claim-time authority for device actions and software installs', () => 
     expect([...DEVICE_ACTION_REVALIDATED_TYPES].sort()).toEqual(
       [
         'execute_containment', 'force_reboot', 'reboot', 'reboot_safe_mode', 'restart_service', 'shutdown',
-        'software_install', 'software_uninstall', 'software_update',
+        'software_install', 'software_uninstall', 'software_update', 'software_update_gate',
       ],
     );
     for (const type of DEVICE_ACTION_REVALIDATED_TYPES) {

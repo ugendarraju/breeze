@@ -2659,7 +2659,18 @@
       "statusUpToDate": "Déjà à jour",
       "statusBlocked": "Non mis à jour, toujours ouvert : {{programs}}",
       "statusFailed": "Échec de la mise à jour : {{message}}",
-      "alreadyRunning": "Une mise à jour de cette app est déjà en cours."
+      "alreadyRunning": "Une mise à jour de cette app est déjà en cours.",
+      "asking": "On demande à la personne sur l'appareil de fermer {{programs}}. {{names}} sera mis à jour au plus tard à {{time}}.",
+      "statusAwaitingUser": "En attente de l'utilisateur · mise à jour au plus tard à {{time}}",
+      "cancelAsk": "Annuler",
+      "cancelAskTitle": "Ne plus demander à l'utilisateur. Rien n'est mis à jour.",
+      "askCancelled": "On ne demande plus à l'utilisateur. Rien n'a été mis à jour.",
+      "askCancelQueued": "L'appareil cessera de demander à l'utilisateur.",
+      "couldNotCancelAsk": "Impossible d'annuler la demande de mise à jour."
+    },
+    "askUpdate": {
+      "action": "Demander et mettre à jour",
+      "title": "Demander à la personne sur l'appareil de fermer les apps qui bloquent la mise à jour. Elle s'exécute quand la personne accepte, quand l'appareil est inactif ou à une échéance."
     },
     "closeUpdate": {
       "action": "Fermer et mettre à jour",

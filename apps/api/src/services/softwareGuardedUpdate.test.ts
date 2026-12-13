@@ -5,6 +5,8 @@ import {
   buildUserNotification,
   deriveUpdateStatuses,
   folderFromUninstallString,
+  gatePackagesFrom,
+  GRACEFUL_CLOSE_SECONDS,
   parseMarkers,
   parsePackagesHeader,
   summarizeUpdateError,
@@ -223,6 +225,58 @@ describe('buildGuardedUpdateScript', () => {
   });
 });
 
+// fork: gate-triggered unattended runs ask apps to close before force-stopping them.
+describe('buildGuardedUpdateScript graceful close', () => {
+  const GATE_ID = '11111111-2222-4333-8444-555555555555';
+
+  it('asks main windows to close and waits up to 60 s, only in the first round, then force-stops the rest', () => {
+    const script = buildGuardedUpdateScript([OBS], 'force', { graceful: true });
+    expect(GRACEFUL_CLOSE_SECONDS).toBe(60);
+    expect(script).toContain('mode: force, graceful close');
+    expect(script).toContain('$graceSeconds = 60');
+    expect(script).toContain('function Test-Exited($p)');
+    expect(script).toContain('$sent = $t.CloseMainWindow()');
+    expect(script).toContain('if ($round -eq 1) {');
+    // Waits only for apps that accepted the request; otherwise logs and moves on.
+    expect(script).toContain('if ($asked.Count -gt 0) {');
+    expect(script).toContain('no window of the blocking programs could be asked to close from this session');
+    expect(script).toContain('did not close within $graceSeconds seconds; force-stopping it');
+    expect(script).toContain('closed on request');
+    // The graceful block runs before the unchanged Stop-Process path.
+    expect(script.indexOf('CloseMainWindow()')).toBeLessThan(script.indexOf('Stop-Process -Id $t.Id -Force'));
+  });
+
+  it('keeps the force behaviour intact: launcher logic, rounds and the retry block', () => {
+    const graceful = buildGuardedUpdateScript([OBS], 'force', { graceful: true });
+    for (const piece of [
+      'for ($round = 1; $round -le 4 -and $blockers.Count -gt 0; $round++)',
+      'came back after being closed; also closing',
+      'Stop-Process -Id $t.Id -Force -ErrorAction Stop',
+      'closing them and retrying once...',
+    ]) expect(graceful).toContain(piece);
+    // Both force blocks (before the update and on retry) carry the graceful step.
+    expect(graceful.split('$sent = $t.CloseMainWindow()').length - 1).toBe(2);
+  });
+
+  it('is absent from plain force and from wait mode, even when asked for', () => {
+    const force = buildGuardedUpdateScript([OBS], 'force');
+    expect(force).not.toContain('CloseMainWindow');
+    expect(force).not.toContain('$graceSeconds');
+    expect(force).toContain('Stop-Process -Id $t.Id -Force');
+    const wait = buildGuardedUpdateScript([OBS], 'wait', { graceful: true });
+    expect(wait).not.toContain('CloseMainWindow');
+    expect(wait).not.toContain('Stop-Process');
+    expect(wait).not.toContain('graceful close');
+  });
+
+  it('names the gate it answers in a header line and refuses a malformed gate id', () => {
+    const script = buildGuardedUpdateScript([OBS], 'force', { graceful: true, gateCommandId: GATE_ID });
+    expect(script).toContain(`# BREEZE_GATE ${GATE_ID}`);
+    expect(parsePackagesHeader(script)).toEqual([{ packageId: OBS.packageId, name: OBS.name }]);
+    expect(() => buildGuardedUpdateScript([OBS], 'force', { gateCommandId: "x'; Stop-Computer; '" })).toThrow();
+  });
+});
+
 describe('parseMarkers', () => {
   it('reads detect and update markers and ignores everything else', () => {
     const stdout = [
@@ -347,6 +401,60 @@ describe('deriveUpdateStatuses', () => {
       { id: 'noid', type: 'software_update', status: 'completed', createdAt: '2026-11-15T06:00:00Z', completedAt: null, payload: { name: 'Legacy' }, result: null },
     ]);
     expect(statuses).toEqual([expect.objectContaining({ packageId: 'Zoom.Zoom', name: 'Zoom', state: 'queued', commandId: 'new' })]);
+  });
+
+  // fork: Ask user & update.
+  const gate = (status: string, over: Record<string, unknown> = {}) => ({
+    id: 'gate-1', type: 'software_update_gate', status, createdAt: '2026-11-15T05:00:00Z', completedAt: null,
+    payload: {
+      packages: [{ packageId: 'OBSProject.OBSStudio', name: 'OBS Studio', folder: OBS.folder }, { packageId: 'Zoom.Zoom', name: 'Zoom', folder: null }],
+      programs: ['Google Chrome'], deadlineAt: '2026-11-15T13:00:00.000Z',
+    },
+    result: null,
+    ...over,
+  });
+
+  it('shows a pending or delivered gate as awaiting the user, with its deadline', () => {
+    for (const status of ['pending', 'sent']) {
+      expect(deriveUpdateStatuses([gate(status)])).toEqual([
+        expect.objectContaining({ packageId: 'OBSProject.OBSStudio', state: 'awaiting_user', deadlineAt: '2026-11-15T13:00:00.000Z', commandId: 'gate-1' }),
+        expect.objectContaining({ packageId: 'Zoom.Zoom', state: 'awaiting_user', deadlineAt: '2026-11-15T13:00:00.000Z' }),
+      ]);
+    }
+  });
+
+  it('lets the update script a gate triggered take over once the gate answered', () => {
+    const statuses = deriveUpdateStatuses([script('sent', null), gate('completed', { result: { stdout: '{"gate":"go","reason":"idle"}' } })]);
+    expect(statuses.map((s) => [s.packageId, s.state])).toEqual([
+      ['OBSProject.OBSStudio', 'running'],
+      ['Zoom.Zoom', 'running'],
+    ]);
+    // Answered but nothing newer yet: no line from the gate itself.
+    expect(deriveUpdateStatuses([gate('completed', { result: { stdout: '{"gate":"cancelled"}' } })])).toEqual([]);
+  });
+
+  it('drops a cancelled gate, a gate with a cancel request, and an old agent refusal', () => {
+    expect(deriveUpdateStatuses([gate('cancelled')])).toEqual([]);
+    const cancel = { id: 'c-1', type: 'software_update_gate_cancel', status: 'pending', createdAt: '2026-11-15T06:00:00Z', completedAt: null, payload: { gateCommandId: 'gate-1' }, result: null };
+    expect(deriveUpdateStatuses([cancel, gate('sent')])).toEqual([]);
+    expect(deriveUpdateStatuses([gate('failed', { result: { status: 'failed', error: 'unknown command type: software_update_gate' } })])).toEqual([]);
+  });
+
+  it('reports a gate the device never answered as failed', () => {
+    const statuses = deriveUpdateStatuses([gate('timeout', { result: { error: 'Server-side timeout: no response from agent after 510 minutes' } })]);
+    expect(statuses.every((s) => s.state === 'failed')).toBe(true);
+    expect(statuses[0]!.message).toContain('Server-side timeout');
+  });
+});
+
+describe('gatePackagesFrom', () => {
+  it('reads well-formed packages with their server-only folder and drops the rest', () => {
+    expect(gatePackagesFrom({ packages: [{ packageId: 'A.B', name: 'A', folder: 'C:\\Program Files\\A' }, { packageId: 'C.D', name: 'C' }, { name: 'no id' }, 'x'] })).toEqual([
+      { packageId: 'A.B', name: 'A', folder: 'C:\\Program Files\\A' },
+      { packageId: 'C.D', name: 'C', folder: null },
+    ]);
+    expect(gatePackagesFrom(null)).toEqual([]);
+    expect(gatePackagesFrom({ packages: 'nope' })).toEqual([]);
   });
 });
 

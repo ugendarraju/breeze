@@ -112,6 +112,8 @@ const SHORT_TIMEOUT_TYPES = new Set<string>([
 
 const MEDIUM_TIMEOUT_TYPES = new Set<string>([
   CommandTypes.PATCH_SCAN,
+  // fork: the agent acks a gate cancel at once; its delivery window is deliver_by.
+  CommandTypes.SOFTWARE_UPDATE_GATE_CANCEL,
   CommandTypes.SOFTWARE_UNINSTALL,
   CommandTypes.FILESYSTEM_ANALYSIS,
   CommandTypes.SYSTEM_CLEANUP_LIST,
@@ -313,6 +315,30 @@ function securityScanTimeoutMs(payload?: Record<string, unknown> | null): number
   return minutes * 60 * 1000 + SECURITY_SCAN_COMMAND_GRACE_MS;
 }
 
+/** Grace after a software update gate's deadline before the reaper may fail it. */
+export const SOFTWARE_UPDATE_GATE_GRACE_MS = 30 * 60 * 1000;
+/** Gate without a readable window (should not happen): the wave-1 8 h deadline. */
+const SOFTWARE_UPDATE_GATE_FALLBACK_WINDOW_MS = 8 * 60 * 60 * 1000;
+const SOFTWARE_UPDATE_GATE_MAX_WINDOW_MS = 72 * 60 * 60 * 1000;
+
+/**
+ * fork: a `software_update_gate` waits on the device until the user agrees, the
+ * computer goes idle, or the gate's deadline. The reaper measures a timeout from
+ * the moment of delivery (`executed_at`), so this returns a DURATION — the gate's
+ * window (`deadlineAt - issuedAt`, both on the payload) plus 30 minutes — never
+ * "deadline minus now", which the reaper would compare against elapsed time and
+ * fire about halfway through the window. Delivery is never earlier than issue,
+ * so the reaper fires no sooner than deadline + 30 min.
+ */
+function softwareUpdateGateTimeoutMs(payload?: Record<string, unknown> | null): number {
+  const deadline = typeof payload?.deadlineAt === 'string' ? Date.parse(payload.deadlineAt) : Number.NaN;
+  const issued = typeof payload?.issuedAt === 'string' ? Date.parse(payload.issuedAt) : Number.NaN;
+  const window = Number.isFinite(deadline) && Number.isFinite(issued) && deadline > issued
+    ? Math.min(deadline - issued, SOFTWARE_UPDATE_GATE_MAX_WINDOW_MS)
+    : SOFTWARE_UPDATE_GATE_FALLBACK_WINDOW_MS;
+  return window + SOFTWARE_UPDATE_GATE_GRACE_MS;
+}
+
 /**
  * Returns the server-side timeout for a command type in milliseconds.
  * For 'script' commands, reads payload.timeoutSeconds and adds a grace buffer
@@ -345,6 +371,7 @@ export function getCommandTimeoutMs(
   )
     return NETWORK_DIAGNOSTIC_TIMEOUT_MS;
   if (commandType === CommandTypes.SECURITY_SCAN) return securityScanTimeoutMs(payload);
+  if (commandType === CommandTypes.SOFTWARE_UPDATE_GATE) return softwareUpdateGateTimeoutMs(payload);
   if (BACKUP_VERIFY_COMMAND_TYPES.has(commandType)) {
     return backupVerifyBudgetMsFromPayloadValue(payload?.timeBudgetSeconds);
   }

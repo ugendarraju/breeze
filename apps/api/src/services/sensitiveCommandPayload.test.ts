@@ -359,3 +359,16 @@ describe('storage destination credentials at rest', () => {
     expect(delivered?.payload).toEqual(legacy);
   });
 });
+
+// fork: the gate row is the record of an Ask user & update (deadline, packages).
+// Its payload must survive terminal state, so nothing on it may be erased.
+describe('software_update_gate payload survives terminal state', () => {
+  it('has no type-scoped strip keys and none of its keys are globally stripped', () => {
+    expect(TYPE_SCOPED_TERMINAL_STRIP_KEYS).not.toHaveProperty('software_update_gate');
+    expect(TYPE_SCOPED_TERMINAL_STRIP_KEYS).not.toHaveProperty('software_update_gate_cancel');
+    expect(hasSensitivePayload('software_update_gate')).toBe(false);
+    for (const key of ['packages', 'programs', 'deadlineAt', 'idleMinutes', 'maxPostpones', 'postponeMinutes', 'askTimeoutMinutes', 'issuedAt', 'gateCommandId']) {
+      expect(TERMINAL_PAYLOAD_STRIP_KEYS).not.toContain(key);
+    }
+  });
+});

@@ -185,6 +185,9 @@ export const GATED_COMMAND_TYPES = [
   'software_install',
   'software_uninstall',
   'software_update',
+  // fork: asks the signed-in user, then (API side) runs the guarded update.
+  'software_update_gate',
+  'software_update_gate_cancel',
   'start_desktop',
   'start_service',
   'stop_service',

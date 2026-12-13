@@ -238,4 +238,33 @@ describe('command timeouts', () => {
     expect(getCommandUndeliveredTimeoutMs(CommandTypes.BACKUP_RUN)).toBe(getCommandTimeoutMs(CommandTypes.BACKUP_RUN));
     expect(getCommandUndeliveredTimeoutMs(CommandTypes.LIST_PROCESSES)).toBe(5 * 60 * 1000);
   });
+
+  // fork: the reaper measures from delivery, so the gate's timeout is its whole
+  // window plus 30 minutes — never "deadline minus now".
+  describe('software_update_gate', () => {
+    const HOUR = 60 * 60 * 1000;
+    it('lasts the gate window (deadlineAt - issuedAt) plus 30 minutes, without the unknown-type warning', () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const payload = { issuedAt: '2026-12-13T10:00:00.000Z', deadlineAt: '2026-12-13T18:00:00.000Z' };
+        expect(getCommandTimeoutMs(CommandTypes.SOFTWARE_UPDATE_GATE, payload)).toBe(8 * HOUR + 30 * 60 * 1000);
+        expect(getCommandTimeoutMs(CommandTypes.SOFTWARE_UPDATE_GATE_CANCEL)).toBe(30 * 60 * 1000);
+        expect(warn).not.toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('does not depend on the current time', () => {
+      const payload = { issuedAt: '2020-01-01T00:00:00.000Z', deadlineAt: '2020-01-01T02:00:00.000Z' };
+      expect(getCommandTimeoutMs(CommandTypes.SOFTWARE_UPDATE_GATE, payload)).toBe(2.5 * HOUR);
+    });
+
+    it('falls back to the 8 h window (never the 30-minute default) and caps a huge window', () => {
+      expect(getCommandTimeoutMs(CommandTypes.SOFTWARE_UPDATE_GATE)).toBe(8.5 * HOUR);
+      expect(getCommandTimeoutMs(CommandTypes.SOFTWARE_UPDATE_GATE, { deadlineAt: 'soon', issuedAt: 'now' })).toBe(8.5 * HOUR);
+      expect(getCommandTimeoutMs(CommandTypes.SOFTWARE_UPDATE_GATE, { issuedAt: '2026-12-13T18:00:00Z', deadlineAt: '2026-12-13T10:00:00Z' })).toBe(8.5 * HOUR);
+      expect(getCommandTimeoutMs(CommandTypes.SOFTWARE_UPDATE_GATE, { issuedAt: '2026-01-01T00:00:00Z', deadlineAt: '2026-03-01T00:00:00Z' })).toBe(72.5 * HOUR);
+    });
+  });
 });

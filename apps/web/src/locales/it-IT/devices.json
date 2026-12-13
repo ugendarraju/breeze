@@ -2659,7 +2659,18 @@
       "statusUpToDate": "Già aggiornato",
       "statusBlocked": "Non aggiornato, ancora aperto: {{programs}}",
       "statusFailed": "Aggiornamento non riuscito: {{message}}",
-      "alreadyRunning": "È già in corso un aggiornamento per questa app."
+      "alreadyRunning": "È già in corso un aggiornamento per questa app.",
+      "asking": "Si chiede alla persona al dispositivo di chiudere {{programs}}. {{names}} verrà aggiornato entro le {{time}}.",
+      "statusAwaitingUser": "In attesa dell'utente · aggiornamento entro le {{time}}",
+      "cancelAsk": "Annulla",
+      "cancelAskTitle": "Smetti di chiedere all'utente. Non viene aggiornato nulla.",
+      "askCancelled": "Non si chiede più all'utente. Non è stato aggiornato nulla.",
+      "askCancelQueued": "Il dispositivo smetterà di chiedere all'utente.",
+      "couldNotCancelAsk": "Impossibile annullare la richiesta di aggiornamento."
+    },
+    "askUpdate": {
+      "action": "Chiedi e aggiorna",
+      "title": "Chiedi alla persona al dispositivo di chiudere le app che bloccano l'aggiornamento. Parte quando accetta, quando il dispositivo è inattivo o entro una scadenza."
     },
     "closeUpdate": {
       "action": "Chiudi e aggiorna",

@@ -97,6 +97,11 @@ export const CommandTypes = {
   SOFTWARE_INSTALL: 'software_install',
   SOFTWARE_UNINSTALL: 'software_uninstall',
   SOFTWARE_UPDATE: 'software_update',
+  // fork: ask the signed-in user before closing apps for a guarded update. The
+  // agent answers once, when it is time to update ({"gate":"go",...}) or when
+  // cancelled; the API then dispatches the guarded update script.
+  SOFTWARE_UPDATE_GATE: 'software_update_gate',
+  SOFTWARE_UPDATE_GATE_CANCEL: 'software_update_gate_cancel',
   // Opt-in macOS package-manager bootstrap (installs Homebrew itself).
   HOMEBREW_BOOTSTRAP: 'homebrew_bootstrap',
   CIS_BENCHMARK: 'cis_benchmark',

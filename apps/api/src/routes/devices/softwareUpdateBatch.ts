@@ -12,13 +12,22 @@
  * An offline device, or a caller without scripts.execute, falls back to the
  * plain queued `software_update` command per package (no detection/notice).
  *
+ * mode 'ask' (fork, wave 1): when programs hold the files, step 3/4 become ONE
+ * `software_update_gate` command instead: the agent asks the signed-in user and
+ * answers when it is time to update; the result handler then dispatches the
+ * update (services/softwareUpdateGate.ts). No blockers: exactly mode 'wait'.
+ *
+ * POST /devices/:id/software/update-gate/:commandId/cancel — the technician
+ * withdraws a gate (an undelivered one is cancelled in place, a delivered one
+ * gets a `software_update_gate_cancel`).
+ *
  * GET /devices/:id/software/update-status — the latest update state per
  * package over the last day (queued / running / succeeded / up to date /
  * blocked / failed with a one-line reason), for the Software tab's live status.
  */
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { and, desc, eq, gte, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, or, sql } from 'drizzle-orm';
 import { zValidator } from '../../lib/validation';
 import { authMiddleware, requireMfa, requireScope, requirePermission } from '../../middleware/auth';
 import { PERMISSIONS, hasPermission, type UserPermissions } from '../../services/permissions';
@@ -27,6 +36,7 @@ import { deviceCommands, softwareInventory } from '../../db/schema';
 import { getDeviceWithOrgCheck, canAccessDeviceSite } from './helpers';
 import { CommandTypes, queueCommandForExecution, waitForCommandResult } from '../../services/commandQueue';
 import { writeRouteAudit } from '../../services/auditEvents';
+import { cancelDeviceCommands } from '../../services/commandCancelPropagation';
 import { softwareActionPayloadSchema } from '../../services/softwareActionPayload';
 import { applyWindowsUpdateTarget, resolveWindowsUpdatePackageId } from '../../services/softwareUpdateTarget';
 import { dispatchScriptToDevice, type DispatchScriptResult } from '../../services/scriptDispatch';
@@ -45,6 +55,7 @@ import {
   type GuardedPackage,
   type UpdateMode,
 } from '../../services/softwareGuardedUpdate';
+import { GATE_DEADLINE_MS, buildGatePayload } from '../../services/softwareUpdateGate';
 
 export const softwareUpdateBatchRoutes = new Hono();
 
@@ -57,7 +68,7 @@ const STATUS_WINDOW_MS = 24 * 60 * 60_000;
 const updateBatchSchema = z
   .object({
     items: z.array(softwareActionPayloadSchema.omit({ version: true })).min(1).max(50),
-    mode: z.enum(['wait', 'force']).default('wait'),
+    mode: z.enum(['wait', 'force', 'ask']).default('wait'),
   })
   .strict();
 
@@ -72,7 +83,9 @@ softwareUpdateBatchRoutes.post(
   async (c) => {
     const auth = c.get('auth');
     const deviceId = c.req.param('id')!;
-    const { items, mode } = c.req.valid('json') as { items: Array<{ name: string; packageId?: string }>; mode: UpdateMode };
+    const { items, mode: requestedMode } = c.req.valid('json') as { items: Array<{ name: string; packageId?: string }>; mode: UpdateMode | 'ask' };
+    // 'ask' runs like 'wait' unless programs hold the files (then a gate asks the user).
+    const mode: UpdateMode = requestedMode === 'force' ? 'force' : 'wait';
     const permissions = c.get('permissions') as UserPermissions | undefined;
 
     const device = await getDeviceWithOrgCheck(deviceId, auth);
@@ -116,7 +129,7 @@ softwareUpdateBatchRoutes.post(
         resourceType: 'device',
         resourceId: deviceId,
         resourceName: device.hostname,
-        details: { mode, packages: targets.map((t) => t.packageId), skipped: skipped.map((s) => s.name), ...details },
+        details: { mode: requestedMode, packages: targets.map((t) => t.packageId), skipped: skipped.map((s) => s.name), ...details },
       });
 
     // Plain queued software_update per package: no detection, no notice.
@@ -168,8 +181,12 @@ softwareUpdateBatchRoutes.post(
     const canRunScripts = !!permissions
       && hasPermission(permissions, PERMISSIONS.SCRIPTS_EXECUTE.resource, PERMISSIONS.SCRIPTS_EXECUTE.action);
     if (!canRunScripts) {
-      if (mode === 'force') {
+      if (requestedMode === 'force') {
         return c.json({ error: 'Close & update needs permission to run scripts on devices.', code: 'SCRIPTS_PERMISSION_REQUIRED' }, 403);
+      }
+      // The update a gate triggers is a SYSTEM script run as this technician.
+      if (requestedMode === 'ask') {
+        return c.json({ error: 'Ask user & update needs permission to run scripts on devices.', code: 'SCRIPTS_PERMISSION_REQUIRED' }, 403);
       }
       return queuePlain('no_script_permission');
     }
@@ -198,6 +215,36 @@ softwareUpdateBatchRoutes.post(
     const blockers = targets
       .map((t) => ({ name: t.name, packageId: t.packageId, programs: programsById.get(t.packageId) ?? [] }))
       .filter((b) => b.programs.length > 0);
+
+    // 3'. 'ask' with programs to close: one gate for the whole batch, no notice
+    // (the agent's own prompt tells the user). The update follows the answer.
+    if (requestedMode === 'ask' && blockers.length > 0) {
+      const now = new Date();
+      const payload = buildGatePayload(targets, blockers.flatMap((b) => b.programs), now);
+      const queued = await withDbTransaction(() =>
+        queueCommandForExecution(deviceId, CommandTypes.SOFTWARE_UPDATE_GATE, payload, {
+          userId: auth.user.id,
+          expectedOrgId: device.orgId,
+          preferHeartbeat: false,
+          // A gate delivered after its own deadline would close apps at once.
+          offlinePolicy: { kind: 'queue', deliverWithinMs: GATE_DEADLINE_MS },
+        })
+      );
+      if (!queued.command) {
+        return c.json({ error: queued.error ?? 'Could not queue the update prompt.', code: 'GATE_NOT_QUEUED' }, 400);
+      }
+      audit({ delivery: 'ask', commandId: queued.command.id, blockers, detection, deadlineAt: payload.deadlineAt });
+      return c.json({
+        success: true,
+        delivery: 'ask',
+        commandId: queued.command.id,
+        deadlineAt: payload.deadlineAt,
+        detection,
+        packages: targets.map((t) => ({ name: t.name, packageId: t.packageId, programs: programsById.get(t.packageId) ?? [] })),
+        skipped,
+        notified: false,
+      });
+    }
 
     // 3. One notice for the person at the device. Best effort: needs the user helper.
     let notified = false;
@@ -249,7 +296,9 @@ softwareUpdateBatchRoutes.get(
       return c.json({ error: 'Access to this site denied' }, 403);
     }
 
-    // Plain software_update commands and guarded update scripts from the last day.
+    // Plain software_update commands, guarded update scripts, and user-prompt
+    // gates (with their cancels) from the last day. The window covers the
+    // gate's 8 h deadline.
     const rows = await db
       .select({
         id: deviceCommands.id,
@@ -266,7 +315,11 @@ softwareUpdateBatchRoutes.get(
           eq(deviceCommands.deviceId, deviceId),
           gte(deviceCommands.createdAt, new Date(Date.now() - STATUS_WINDOW_MS)),
           or(
-            eq(deviceCommands.type, CommandTypes.SOFTWARE_UPDATE),
+            inArray(deviceCommands.type, [
+              CommandTypes.SOFTWARE_UPDATE,
+              CommandTypes.SOFTWARE_UPDATE_GATE,
+              CommandTypes.SOFTWARE_UPDATE_GATE_CANCEL,
+            ]),
             and(eq(deviceCommands.type, 'script'), sql`${deviceCommands.payload}->>'scriptId' = ${UPDATE_PROVENANCE}`)
           )
         )
@@ -275,5 +328,87 @@ softwareUpdateBatchRoutes.get(
       .limit(100);
 
     return c.json({ packages: deriveUpdateStatuses(rows) });
+  }
+);
+
+softwareUpdateBatchRoutes.post(
+  '/:id/software/update-gate/:commandId/cancel',
+  requireScope('organization', 'partner', 'system'),
+  requirePermission(PERMISSIONS.DEVICES_EXECUTE.resource, PERMISSIONS.DEVICES_EXECUTE.action),
+  requireMfa(),
+  async (c) => {
+    const auth = c.get('auth');
+    const deviceId = c.req.param('id')!;
+    const gateCommandId = c.req.param('commandId')!;
+    if (!z.string().uuid().safeParse(gateCommandId).success) return c.json({ error: 'Invalid command id' }, 400);
+    const device = await getDeviceWithOrgCheck(deviceId, auth);
+    if (!device) return c.json({ error: 'Device not found' }, 404);
+    if (!canAccessDeviceSite(device, c.get('permissions') as UserPermissions | undefined)) {
+      return c.json({ error: 'Access to this site denied' }, 403);
+    }
+
+    const [gate] = await db
+      .select({ id: deviceCommands.id, status: deviceCommands.status })
+      .from(deviceCommands)
+      .where(and(
+        eq(deviceCommands.id, gateCommandId),
+        eq(deviceCommands.deviceId, deviceId),
+        eq(deviceCommands.type, CommandTypes.SOFTWARE_UPDATE_GATE)
+      ))
+      .limit(1);
+    if (!gate) return c.json({ error: 'Update prompt not found' }, 404);
+    if (gate.status !== 'pending' && gate.status !== 'sent') {
+      return c.json({ error: 'This update prompt has already finished.', code: 'GATE_FINISHED' }, 409);
+    }
+
+    const audit = (details: Record<string, unknown>) =>
+      writeRouteAudit(c, {
+        orgId: device.orgId,
+        action: 'device.software.update_gate.cancel',
+        resourceType: 'device',
+        resourceId: deviceId,
+        resourceName: device.hostname,
+        details: { gateCommandId, ...details },
+      });
+
+    // Not delivered yet: cancel the row itself, so it is never delivered.
+    if (gate.status === 'pending') {
+      const cancelled = await cancelDeviceCommands({
+        result: { status: 'cancelled', reason: 'user_cancelled', cancelledBy: auth.user.id },
+        where: and(
+          eq(deviceCommands.id, gateCommandId),
+          eq(deviceCommands.deviceId, deviceId),
+          eq(deviceCommands.status, 'pending')
+        )!,
+      });
+      if (cancelled.length > 0) {
+        audit({ delivery: 'cancelled_in_place' });
+        return c.json({ success: true, delivery: 'cancelled_in_place' });
+      }
+      // Claimed in the meantime: the agent has it, so ask it to cancel.
+    }
+
+    const [existing] = await db
+      .select({ id: deviceCommands.id })
+      .from(deviceCommands)
+      .where(and(
+        eq(deviceCommands.deviceId, deviceId),
+        eq(deviceCommands.type, CommandTypes.SOFTWARE_UPDATE_GATE_CANCEL),
+        sql`${deviceCommands.payload}->>'gateCommandId' = ${gateCommandId}`
+      ))
+      .limit(1);
+    if (existing) return c.json({ success: true, delivery: 'queued', commandId: existing.id });
+
+    const queued = await withDbTransaction(() =>
+      queueCommandForExecution(deviceId, CommandTypes.SOFTWARE_UPDATE_GATE_CANCEL, { gateCommandId }, {
+        userId: auth.user.id,
+        expectedOrgId: device.orgId,
+        preferHeartbeat: false,
+        offlinePolicy: { kind: 'queue', deliverWithinMs: GATE_DEADLINE_MS },
+      })
+    );
+    if (!queued.command) return c.json({ error: queued.error ?? 'Could not cancel the update prompt.', code: 'GATE_CANCEL_NOT_QUEUED' }, 400);
+    audit({ delivery: 'queued', commandId: queued.command.id });
+    return c.json({ success: true, delivery: 'queued', commandId: queued.command.id });
   }
 );

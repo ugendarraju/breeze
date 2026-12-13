@@ -39,6 +39,8 @@ export const DEVICE_ACTION_REVALIDATED_TYPES: readonly string[] = [
   // (uninstall); an automatic remediation's uninstall has no requester.
   'software_uninstall',
   'software_update',
+  // fork: asking the user before a guarded update; queued on devices:execute.
+  'software_update_gate',
   // Fleet remediation's other command, also queued on devices:execute by the
   // system-tools route, the fix-memory built-in action and the assistant's
   // service tool. A service monitor's restart runs on the agent's own watch

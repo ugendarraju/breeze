@@ -9,6 +9,7 @@ const h = vi.hoisted(() => ({
   resolve: vi.fn(),
   dispatch: vi.fn(),
   audit: vi.fn(),
+  cancel: vi.fn(),
 }));
 
 vi.mock('../../db', () => ({
@@ -44,12 +45,18 @@ vi.mock('./helpers', async (importOriginal) => ({
 }));
 
 vi.mock('../../services/commandQueue', () => ({
-  CommandTypes: { SOFTWARE_UPDATE: 'software_update', NOTIFY_USER: 'notify_user' },
+  CommandTypes: {
+    SOFTWARE_UPDATE: 'software_update',
+    NOTIFY_USER: 'notify_user',
+    SOFTWARE_UPDATE_GATE: 'software_update_gate',
+    SOFTWARE_UPDATE_GATE_CANCEL: 'software_update_gate_cancel',
+  },
   queueCommandForExecution: h.queue,
   waitForCommandResult: h.waitForResult,
 }));
 
 vi.mock('../../services/auditEvents', () => ({ writeRouteAudit: h.audit }));
+vi.mock('../../services/commandCancelPropagation', () => ({ cancelDeviceCommands: h.cancel }));
 
 vi.mock('../../services/softwareUpdateTarget', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../services/softwareUpdateTarget')>()),
@@ -205,6 +212,84 @@ describe('POST /devices/:id/software/update-batch', () => {
     expect(h.dispatch).toHaveBeenCalledTimes(2);
   });
 
+  // fork: Ask user & update.
+  describe("mode 'ask'", () => {
+    it('queues ONE gate for the batch as the technician, with no notice and no update script', async () => {
+      h.waitForResult.mockResolvedValue(detectOutput({ 'OBSProject.OBSStudio': ['Google Chrome', 'Opera'], 'Zoom.Zoom': ['Google Chrome'] }));
+      h.queue.mockResolvedValue({ command: { id: 'gate-1' } });
+      const before = Date.now();
+
+      const res = await post({ items: [{ name: 'OBS Studio' }, { name: 'Zoom' }], mode: 'ask' });
+
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body).toMatchObject({ success: true, delivery: 'ask', commandId: 'gate-1', detection: 'done', notified: false });
+      // Only the detect script ran; the update waits for the user's answer.
+      expect(h.dispatch).toHaveBeenCalledTimes(1);
+      expect(h.queue).toHaveBeenCalledTimes(1);
+      const [deviceId, type, payload, options] = h.queue.mock.calls[0]!;
+      expect(deviceId).toBe('device-1');
+      expect(type).toBe('software_update_gate');
+      expect(payload).toMatchObject({
+        packages: [
+          { packageId: 'OBSProject.OBSStudio', name: 'OBS Studio', folder: 'C:\\Program Files\\obs-studio' },
+          { packageId: 'Zoom.Zoom', name: 'Zoom', folder: 'C:\\Program Files\\Zoom' },
+        ],
+        programs: ['Google Chrome', 'Opera'],
+        idleMinutes: 15,
+        maxPostpones: 3,
+        postponeMinutes: 60,
+        askTimeoutMinutes: 10,
+      });
+      const deadline = Date.parse(payload.deadlineAt);
+      expect(deadline - before).toBeGreaterThanOrEqual(8 * 60 * 60_000 - 1000);
+      expect(deadline - Date.now()).toBeLessThanOrEqual(8 * 60 * 60_000);
+      expect(body.deadlineAt).toBe(payload.deadlineAt);
+      expect(options).toMatchObject({ userId: 'user-123', expectedOrgId: 'org-123', offlinePolicy: { kind: 'queue', deliverWithinMs: 8 * 60 * 60_000 } });
+      expect(h.audit).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+        action: 'device.software.update_batch.queue',
+        details: expect.objectContaining({ mode: 'ask', delivery: 'ask', commandId: 'gate-1' }),
+      }));
+    });
+
+    it('behaves exactly like wait mode when nothing blocks the updates', async () => {
+      h.waitForResult.mockResolvedValue(detectOutput({ 'OBSProject.OBSStudio': [] }));
+      const body = await (await post({ items: [{ name: 'OBS Studio' }], mode: 'ask' })).json();
+      expect(body).toMatchObject({ delivery: 'script', commandId: 'cmd-2', notified: true });
+      expect(h.dispatch.mock.calls[1]![0].source.content).toContain('mode: wait');
+      expect(h.queue.mock.calls.map((c) => c[1])).toEqual(['notify_user']);
+    });
+
+    it('updates the usual way when detection times out', async () => {
+      h.waitForResult.mockResolvedValue({ status: 'timeout', result: null });
+      const body = await (await post({ items: [{ name: 'OBS Studio' }], mode: 'ask' })).json();
+      expect(body).toMatchObject({ delivery: 'script', detection: 'timeout' });
+      expect(h.queue.mock.calls.some((c) => c[1] === 'software_update_gate')).toBe(false);
+    });
+
+    it('falls back to queued software_update when the device is offline', async () => {
+      h.dispatch.mockResolvedValue({ ok: false, code: 'device_offline', error: 'Device is offline' });
+      const body = await (await post({ items: [{ name: 'OBS Studio' }], mode: 'ask' })).json();
+      expect(body).toMatchObject({ delivery: 'queued', reason: 'offline' });
+      expect(h.queue.mock.calls.map((c) => c[1])).toEqual(['software_update']);
+    });
+
+    it('needs scripts.execute, since the update it triggers is a SYSTEM script', async () => {
+      const res = await post({ items: [{ name: 'OBS Studio' }], mode: 'ask' }, { 'x-no-scripts': 'true' });
+      expect(res.status).toBe(403);
+      expect((await res.json()).code).toBe('SCRIPTS_PERMISSION_REQUIRED');
+      expect(h.queue).not.toHaveBeenCalled();
+    });
+
+    it('reports a gate that could not be queued', async () => {
+      h.waitForResult.mockResolvedValue(detectOutput({ 'OBSProject.OBSStudio': ['Google Chrome'] }));
+      h.queue.mockResolvedValue({ error: 'trust denied' });
+      const res = await post({ items: [{ name: 'OBS Studio' }], mode: 'ask' });
+      expect(res.status).toBe(400);
+      expect((await res.json()).code).toBe('GATE_NOT_QUEUED');
+    });
+  });
+
   it('is Windows-only', async () => {
     h.getDevice.mockResolvedValue({ ...DEVICE, osType: 'macos' });
     expect((await post({ items: [{ name: 'Firefox' }] })).status).toBe(422);
@@ -242,5 +327,52 @@ describe('GET /devices/:id/software/update-status', () => {
   it('returns an empty list when nothing was updated recently', async () => {
     inventory(() => []);
     expect(await (await app.request('/devices/device-1/software/update-status')).json()).toEqual({ packages: [] });
+  });
+});
+
+describe('POST /devices/:id/software/update-gate/:commandId/cancel', () => {
+  const GATE = '11111111-2222-4333-8444-555555555555';
+  const cancel = (id = GATE) => app.request(`/devices/device-1/software/update-gate/${id}/cancel`, { method: 'POST' });
+
+  it('cancels an undelivered gate in place, so it is never delivered', async () => {
+    inventory(() => [{ id: GATE, status: 'pending' }]);
+    h.cancel.mockResolvedValue([{ id: GATE }]);
+    const res = await cancel();
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ success: true, delivery: 'cancelled_in_place' });
+    expect(h.cancel).toHaveBeenCalledTimes(1);
+    expect(h.queue).not.toHaveBeenCalled();
+    expect(h.audit).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ action: 'device.software.update_gate.cancel' }));
+  });
+
+  it('queues a cancel for a delivered gate, once', async () => {
+    inventory((call) => (call === 0 ? [{ id: GATE, status: 'sent' }] : []));
+    h.queue.mockResolvedValue({ command: { id: 'cancel-1' } });
+    const res = await cancel();
+    expect(await res.json()).toEqual({ success: true, delivery: 'queued', commandId: 'cancel-1' });
+    expect(h.queue).toHaveBeenCalledWith('device-1', 'software_update_gate_cancel', { gateCommandId: GATE }, expect.objectContaining({
+      userId: 'user-123', offlinePolicy: { kind: 'queue', deliverWithinMs: 8 * 60 * 60_000 },
+    }));
+
+    h.queue.mockClear();
+    inventory((call) => (call === 0 ? [{ id: GATE, status: 'sent' }] : [{ id: 'cancel-1' }]));
+    expect(await (await cancel()).json()).toEqual({ success: true, delivery: 'queued', commandId: 'cancel-1' });
+    expect(h.queue).not.toHaveBeenCalled();
+  });
+
+  it('asks the agent to cancel when the gate was claimed between the read and the cancel', async () => {
+    inventory((call) => (call === 0 ? [{ id: GATE, status: 'pending' }] : []));
+    h.cancel.mockResolvedValue([]);
+    h.queue.mockResolvedValue({ command: { id: 'cancel-2' } });
+    expect(await (await cancel()).json()).toMatchObject({ delivery: 'queued', commandId: 'cancel-2' });
+  });
+
+  it('refuses a finished, unknown or malformed gate', async () => {
+    inventory(() => [{ id: GATE, status: 'completed' }]);
+    expect((await cancel()).status).toBe(409);
+    inventory(() => []);
+    expect((await cancel()).status).toBe(404);
+    expect((await cancel('not-a-uuid')).status).toBe(400);
+    expect(h.queue).not.toHaveBeenCalled();
   });
 });

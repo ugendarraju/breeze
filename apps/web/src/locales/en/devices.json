@@ -2659,7 +2659,18 @@
       "statusUpToDate": "Already up to date",
       "statusBlocked": "Not updated, still open: {{programs}}",
       "statusFailed": "Update failed: {{message}}",
-      "alreadyRunning": "An update for this app is already in progress."
+      "alreadyRunning": "An update for this app is already in progress.",
+      "asking": "Asking the person at the device to close {{programs}}. {{names}} will update by {{time}} at the latest.",
+      "statusAwaitingUser": "Waiting for user · updates by {{time}}",
+      "cancelAsk": "Cancel",
+      "cancelAskTitle": "Stop asking the user. Nothing is updated.",
+      "askCancelled": "Stopped asking the user. Nothing was updated.",
+      "askCancelQueued": "The device will stop asking the user.",
+      "couldNotCancelAsk": "Could not cancel the update prompt."
+    },
+    "askUpdate": {
+      "action": "Ask user & update",
+      "title": "Ask the person at the device to close the apps that block the update. It runs when they agree, when the device is idle, or by a deadline."
     },
     "closeUpdate": {
       "action": "Close & update",

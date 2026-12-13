@@ -2659,7 +2659,18 @@
       "statusUpToDate": "Zaten güncel",
       "statusBlocked": "Güncellenmedi, hâlâ açık: {{programs}}",
       "statusFailed": "Güncelleme başarısız: {{message}}",
-      "alreadyRunning": "Bu uygulama için zaten bir güncelleme sürüyor."
+      "alreadyRunning": "Bu uygulama için zaten bir güncelleme sürüyor.",
+      "asking": "Cihazdaki kişiden {{programs}} uygulamalarını kapatması isteniyor. {{names}} en geç {{time}} itibarıyla güncellenecek.",
+      "statusAwaitingUser": "Kullanıcı bekleniyor · en geç {{time}} güncellenir",
+      "cancelAsk": "İptal",
+      "cancelAskTitle": "Kullanıcıya sormayı bırak. Hiçbir şey güncellenmez.",
+      "askCancelled": "Kullanıcıya sorulmuyor. Hiçbir şey güncellenmedi.",
+      "askCancelQueued": "Cihaz kullanıcıya sormayı bırakacak.",
+      "couldNotCancelAsk": "Güncelleme isteği iptal edilemedi."
+    },
+    "askUpdate": {
+      "action": "Kullanıcıya sor ve güncelle",
+      "title": "Cihazdaki kişiden güncellemeyi engelleyen uygulamaları kapatmasını iste. Güncelleme kişi kabul ettiğinde, cihaz boşta kaldığında veya bir son tarihte çalışır."
     },
     "closeUpdate": {
       "action": "Kapat ve güncelle",

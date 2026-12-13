@@ -236,6 +236,11 @@ const LIVE_ONLY: readonly string[] = [
  * push supersedes it, so they expire in a day rather than a week (OD-1).
  */
 const SHORT: readonly string[] = [
+  // fork: the gate route passes an explicit queue window equal to the gate's
+  // deadline (8 h), so a gate never arrives after its own deadline; a cancel
+  // queues the same way so an offline agent still drops its ledger entry.
+  C.SOFTWARE_UPDATE_GATE,
+  C.SOFTWARE_UPDATE_GATE_CANCEL,
   C.REFRESH_INVENTORY,
   C.SET_LOG_LEVEL,
   C.PERIPHERAL_POLICY_SYNC,

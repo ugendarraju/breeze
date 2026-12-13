@@ -392,6 +392,8 @@ export const REVALIDATION_REQUIRED_TYPES: ReadonlySet<string> = new Set([
   'software_install',
   'software_uninstall',
   'software_update',
+  // fork: the gate holds the requester's authority for the update it triggers.
+  'software_update_gate',
   'restart_service',
 ]);
 

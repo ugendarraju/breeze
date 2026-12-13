@@ -78,6 +78,7 @@ import { handleInstallPatchesResult } from './patchJobFinalizer';
 import { handleCallerVerifyResult } from './callerVerification/workstationResult';
 import { handleNotifyUserResult, handleRetractMessageResult } from './endpointMessaging/commandResults';
 import { isFinishedSoftwareUpdate, scheduleInventoryRefreshAfterUpdate, scheduleRestartNoticeAfterUpdate } from './softwareUpdateInventoryRefresh';
+import { gateFollowUp, scheduleGateUpdateDispatch } from './softwareUpdateGate';
 import { handleChatMessageResult, handleChatOpenResult } from './endpointMessaging/chatResults';
 // #9662: AI/incident containment actions follow their command's real outcome.
 import { handleExecuteContainmentResult } from './incidentContainmentResults';
@@ -1481,6 +1482,24 @@ async function handleSoftwareUpdateResult({ command, result, resolvedDeviceId }:
 }
 
 /**
+ * fork: the user-prompt gate answered. Only the enum in its stdout is read
+ * (`go` + reason, or `cancelled`); on `go` — or an old agent's "unknown command
+ * type" — the guarded update is dispatched after commit from the gate row's own
+ * stored packages, as the technician who queued the gate.
+ */
+async function handleSoftwareUpdateGateResult({ command, result, resolvedDeviceId, stdout }: Parameters<CommandResultHandler>[0]): Promise<void> {
+  const followUp = gateFollowUp(result.status, stdout, result.error);
+  if (!followUp) return;
+  scheduleGateUpdateDispatch({
+    gateCommandId: command.id,
+    deviceId: resolvedDeviceId,
+    payload: command.payload,
+    requesterId: command.createdBy ?? null,
+    followUp,
+  });
+}
+
+/**
  * A read-only vendor observation (#11065 observe-first). The transport has
  * already stored the envelope in this transaction; the handler rewrites it to
  * the validated observation only (or a rejection), so raw output never persists.
@@ -1525,6 +1544,8 @@ export const commandResultHandlers: Record<string, CommandResultHandler> = {
   [CommandTypes.SOFTWARE_UPDATE]: handleSoftwareUpdateResult,
   // fork: so does a finished uninstall (remediation bookkeeping stays inline in the HTTP route).
   [CommandTypes.SOFTWARE_UNINSTALL]: handleSoftwareUpdateResult,
+  // fork: the user-prompt gate's answer dispatches the guarded update.
+  [CommandTypes.SOFTWARE_UPDATE_GATE]: handleSoftwareUpdateGateResult,
   script_cancel: handleScriptCancelResult,
   sensitive_data_scan: handleSensitiveDataResult,
   encrypt_file: handleSensitiveDataResult,

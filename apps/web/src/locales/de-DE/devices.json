@@ -2659,7 +2659,18 @@
       "statusUpToDate": "Bereits aktuell",
       "statusBlocked": "Nicht aktualisiert, noch geöffnet: {{programs}}",
       "statusFailed": "Update fehlgeschlagen: {{message}}",
-      "alreadyRunning": "Für diese App läuft bereits ein Update."
+      "alreadyRunning": "Für diese App läuft bereits ein Update.",
+      "asking": "Die Person am Gerät wird gebeten, {{programs}} zu schließen. {{names}} wird spätestens um {{time}} aktualisiert.",
+      "statusAwaitingUser": "Wartet auf den Benutzer · Update spätestens um {{time}}",
+      "cancelAsk": "Abbrechen",
+      "cancelAskTitle": "Den Benutzer nicht mehr fragen. Es wird nichts aktualisiert.",
+      "askCancelled": "Der Benutzer wird nicht mehr gefragt. Es wurde nichts aktualisiert.",
+      "askCancelQueued": "Das Gerät hört auf, den Benutzer zu fragen.",
+      "couldNotCancelAsk": "Die Update-Abfrage konnte nicht abgebrochen werden."
+    },
+    "askUpdate": {
+      "action": "Benutzer fragen & aktualisieren",
+      "title": "Die Person am Gerät bitten, die Apps zu schließen, die das Update blockieren. Es läuft, wenn sie zustimmt, wenn das Gerät inaktiv ist, oder spätestens zu einer Frist."
     },
     "closeUpdate": {
       "action": "Schließen & aktualisieren",

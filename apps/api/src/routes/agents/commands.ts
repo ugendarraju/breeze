@@ -115,6 +115,8 @@ const REGISTRY_DISPATCHED_COMMAND_TYPES = new Set([
   'software_update',
   // fork: a finished software_uninstall queues an inventory refresh too.
   'software_uninstall',
+  // fork: the user-prompt gate's answer dispatches the guarded update (registry-only).
+  'software_update_gate',
   // #3525: the agent's script_cancel ack is the ONLY evidence that lets an
   // execution terminalise as `cancelled`. Omitting it here drops that evidence
   // on the HTTP-polling transport specifically, leaving the row stuck in

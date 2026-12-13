@@ -261,4 +261,14 @@ describe('commandOfflinePolicy registry (#5128 W1)', () => {
     expect(LIFECYCLE_COMMAND_TYPES).not.toContain('chat_open');
     expect(LIFECYCLE_COMMAND_TYPES).not.toContain('chat_message');
   });
+
+  it('queues the software update gate and its cancel on the short class, partner-trust gated (fork)', () => {
+    for (const type of ['software_update_gate', 'software_update_gate_cancel']) {
+      expect(Object.values(CommandTypes)).toContain(type);
+      expect(EXPLICITLY_CLASSIFIED_COMMAND_TYPES).toContain(type);
+      expect(COMMAND_OFFLINE_POLICY_REGISTRY[type]).toBe('short');
+      expect(GATED_COMMAND_TYPES).toContain(type);
+      expect(LIFECYCLE_COMMAND_TYPES).not.toContain(type);
+    }
+  });
 });

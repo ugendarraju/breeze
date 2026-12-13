@@ -14,7 +14,8 @@ import {
   Power,
   Clock,
   CheckCircle2,
-  XCircle
+  XCircle,
+  MessageSquare
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { fetchWithAuth } from '../../stores/auth';
@@ -79,19 +80,23 @@ type DeviceSoftwareInventoryProps = {
 };
 
 type SoftwareAction = 'update' | 'uninstall';
-// fork: what a row's spinner shows; 'closeUpdate' = force-close blockers, then update (Windows).
-type PendingAction = SoftwareAction | 'closeUpdate';
+// fork: what a row's spinner shows; 'closeUpdate' = force-close blockers, then update (Windows);
+// 'askUpdate' = ask the signed-in user to close blockers first (Windows).
+type PendingAction = SoftwareAction | 'closeUpdate' | 'askUpdate';
+type WindowsUpdateMode = 'wait' | 'force' | 'ask';
 
 // fork: POST /devices/:id/software/update-batch (Windows) — one detect + notice + update run.
 type BatchResponse = {
-  delivery: 'script' | 'queued';
+  // 'ask': a gate asks the user; the update runs once they agree, go idle, or at deadlineAt.
+  delivery: 'script' | 'queued' | 'ask';
+  deadlineAt?: string;
   reason?: 'offline' | 'no_script_permission';
   packages: Array<{ name: string; packageId: string; programs: string[] }>;
   skipped: Array<{ name: string }>;
   notified: boolean;
 };
 // fork: GET /devices/:id/software/update-status — latest update state per package.
-type UpdateState = 'queued' | 'running' | 'succeeded' | 'up_to_date' | 'blocked' | 'failed';
+type UpdateState = 'queued' | 'running' | 'awaiting_user' | 'succeeded' | 'up_to_date' | 'blocked' | 'failed';
 type PackageStatus = {
   packageId: string;
   name: string;
@@ -100,9 +105,21 @@ type PackageStatus = {
   programs: string[];
   commandId: string;
   updatedAt: string;
+  /** 'awaiting_user' only: the latest time the update runs. */
+  deadlineAt?: string;
 };
 const IN_PROGRESS: ReadonlySet<UpdateState> = new Set(['queued', 'running']);
 const STATUS_POLL_MS = 5_000;
+// A gate can wait for hours: check on it gently.
+const AWAITING_POLL_MS = 30_000;
+
+function formatTime(value: string | undefined, timezone?: string): string {
+  if (!value) return '';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime())
+    ? value
+    : date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', ...(timezone ? { timeZone: timezone } : {}) });
+}
 // The agent re-sends its software list after a refresh_inventory; give it time.
 const INVENTORY_REFETCH_MS = 90_000;
 // After a manual rescan: when to re-read the list.
@@ -165,11 +182,26 @@ function actionsAreSupported(
 }
 
 // fork: one line under the software name with its latest update's state.
-function UpdateStatusLine({ status }: { status: PackageStatus }) {
+function UpdateStatusLine({
+  status,
+  timezone,
+  onCancel,
+  cancelling = false,
+}: {
+  status: PackageStatus;
+  timezone?: string;
+  onCancel?: () => void;
+  cancelling?: boolean;
+}) {
   const { t } = useTranslation('devices');
   const programs = status.programs.join(', ');
   const view = {
     queued: { icon: <Clock className="h-3.5 w-3.5" />, text: t('deviceSoftwareInventory.guarded.statusQueued'), tone: 'text-muted-foreground' },
+    awaiting_user: {
+      icon: <Clock className="h-3.5 w-3.5" />,
+      text: t('deviceSoftwareInventory.guarded.statusAwaitingUser', { time: formatTime(status.deadlineAt, timezone) }),
+      tone: 'text-muted-foreground',
+    },
     running: { icon: <Loader2 className="h-3.5 w-3.5 animate-spin" />, text: t('deviceSoftwareInventory.guarded.statusRunning'), tone: 'text-muted-foreground' },
     succeeded: { icon: <CheckCircle2 className="h-3.5 w-3.5" />, text: t('deviceSoftwareInventory.guarded.statusSucceeded'), tone: 'text-emerald-600' },
     up_to_date: { icon: <CheckCircle2 className="h-3.5 w-3.5" />, text: t('deviceSoftwareInventory.guarded.statusUpToDate'), tone: 'text-emerald-600' },
@@ -191,6 +223,18 @@ function UpdateStatusLine({ status }: { status: PackageStatus }) {
     >
       {view.icon}
       <span className="truncate">{view.text}</span>
+      {status.state === 'awaiting_user' && onCancel && (
+        <button
+          type="button"
+          data-testid={`software-cancel-ask-${status.packageId}`}
+          disabled={cancelling}
+          title={t('deviceSoftwareInventory.guarded.cancelAskTitle')}
+          onClick={onCancel}
+          className="ml-1 shrink-0 underline underline-offset-2 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          {t('deviceSoftwareInventory.guarded.cancelAsk')}
+        </button>
+      )}
     </div>
   );
 }
@@ -335,11 +379,39 @@ export default function DeviceSoftwareInventory({ deviceId, timezone, osType }: 
 
   // Poll while anything is queued or running.
   const anyInProgress = Object.values(updateStatus).some((s) => IN_PROGRESS.has(s.state));
+  const anyAwaiting = Object.values(updateStatus).some((s) => s.state === 'awaiting_user');
   useEffect(() => {
-    if (!anyInProgress) return;
-    const timer = setInterval(() => void fetchUpdateStatus(), STATUS_POLL_MS);
+    if (!anyInProgress && !anyAwaiting) return;
+    const timer = setInterval(() => void fetchUpdateStatus(), anyInProgress ? STATUS_POLL_MS : AWAITING_POLL_MS);
     return () => clearInterval(timer);
-  }, [anyInProgress, fetchUpdateStatus]);
+  }, [anyInProgress, anyAwaiting, fetchUpdateStatus]);
+
+  // fork: withdraw an "Ask user & update" prompt (one request per gate command).
+  const [cancellingGates, setCancellingGates] = useState<Set<string>>(new Set());
+  const cancelAsk = useCallback(
+    async (gateCommandId: string) => {
+      setCancellingGates((prev) => new Set(prev).add(gateCommandId));
+      const fallback = t('deviceSoftwareInventory.guarded.couldNotCancelAsk');
+      try {
+        await runAction<{ delivery: 'cancelled_in_place' | 'queued' }>({
+          request: () =>
+            fetchWithAuth(`/devices/${deviceId}/software/update-gate/${gateCommandId}/cancel`, { method: 'POST' }),
+          errorFallback: fallback,
+          successMessage: (data) =>
+            t(data.delivery === 'cancelled_in_place'
+              ? 'deviceSoftwareInventory.guarded.askCancelled'
+              : 'deviceSoftwareInventory.guarded.askCancelQueued'),
+        });
+      } catch (err) {
+        if (err instanceof ActionError && err.status === 401) return;
+        if (!(err instanceof ActionError)) showToast({ type: 'error', message: fallback });
+      } finally {
+        setCancellingGates((prev) => new Set([...prev].filter((id) => id !== gateCommandId)));
+        void fetchUpdateStatus();
+      }
+    },
+    [deviceId, fetchUpdateStatus, t]
+  );
 
   // fork: Windows updates (single, bulk, Close & update) go through one batch
   // request: the API finds the programs holding each package's files, notifies
@@ -347,11 +419,11 @@ export default function DeviceSoftwareInventory({ deviceId, timezone, osType }: 
   const queueWindowsUpdates = useCallback(
     async (
       targets: Array<{ id: string; name: string; updatePackageId: string | null }>,
-      mode: 'wait' | 'force',
+      mode: WindowsUpdateMode,
       // Rows the bulk selection left out because their exact package is unknown.
       alreadySkipped = 0
     ): Promise<BatchResponse | null> => {
-      const pendingKind: PendingAction = mode === 'force' ? 'closeUpdate' : 'update';
+      const pendingKind: PendingAction = mode === 'force' ? 'closeUpdate' : mode === 'ask' ? 'askUpdate' : 'update';
       setPendingActions((prev) => ({ ...prev, ...Object.fromEntries(targets.map((r) => [r.id, pendingKind])) }));
       const items = targets.map((r) => {
         const packageId = wingetIdFor(r.updatePackageId);
@@ -372,6 +444,8 @@ export default function DeviceSoftwareInventory({ deviceId, timezone, osType }: 
             const parts: string[] = [];
             if (data.delivery === 'queued') {
               parts.push(t(data.reason === 'offline' ? 'deviceSoftwareInventory.guarded.queuedOffline' : 'deviceSoftwareInventory.guarded.queuedPlain', { names }));
+            } else if (data.delivery === 'ask') {
+              parts.push(t('deviceSoftwareInventory.guarded.asking', { programs, names, time: formatTime(data.deadlineAt, effectiveTimezone) }));
             } else if (programs) {
               parts.push(t(mode === 'force' ? 'deviceSoftwareInventory.guarded.closing' : 'deviceSoftwareInventory.guarded.waiting', { programs, names }));
             } else {
@@ -398,7 +472,7 @@ export default function DeviceSoftwareInventory({ deviceId, timezone, osType }: 
         void fetchUpdateStatus();
       }
     },
-    [deviceId, fetchUpdateStatus, t]
+    [deviceId, effectiveTimezone, fetchUpdateStatus, t]
   );
   // Restore in-flight uninstalls after a reload from the stored command queue.
   const restored = useRef<string | null>(null);
@@ -931,7 +1005,14 @@ export default function DeviceSoftwareInventory({ deviceId, timezone, osType }: 
                           )}
                           {item.name}
                         </span>
-                        {item.updateStatus && <UpdateStatusLine status={item.updateStatus} />}
+                        {item.updateStatus && (
+                          <UpdateStatusLine
+                            status={item.updateStatus}
+                            timezone={effectiveTimezone}
+                            cancelling={cancellingGates.has(item.updateStatus.commandId)}
+                            onCancel={() => void cancelAsk(item.updateStatus!.commandId)}
+                          />
+                        )}
                         {outcome && (
                           <div className="mt-1 text-xs font-normal">
                             <span
@@ -1016,6 +1097,23 @@ export default function DeviceSoftwareInventory({ deviceId, timezone, osType }: 
                                 <Power className="h-3.5 w-3.5" />
                               )}
                               {t('deviceSoftwareInventory.closeUpdate.action')}
+                            </button>
+                          )}
+                          {isWindowsDevice && item.capabilities.update.allowed && (
+                            <button
+                              type="button"
+                              data-testid={`software-ask-update-${item.id}`}
+                              disabled={anyPending}
+                              title={t('deviceSoftwareInventory.askUpdate.title')}
+                              onClick={() => void queueWindowsUpdates([item], 'ask')}
+                              className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                              {pendingActions[item.id] === 'askUpdate' ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <MessageSquare className="h-3.5 w-3.5" />
+                              )}
+                              {t('deviceSoftwareInventory.askUpdate.action')}
                             </button>
                           )}
                           <button
