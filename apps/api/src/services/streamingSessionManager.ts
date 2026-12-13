@@ -2407,6 +2407,11 @@ export class StreamingSessionManager {
             // #11968: flag the session for an input refusal the model did not
             // correct this turn. Before `done`, so it cannot outlive the turn.
             await flushDeferredToolFailureFlags(session);
+            // fork: an Assist turn ended — settle its work-log ticket (fire-and-forget).
+            if (session.auth.helperDeviceId) {
+              const workLogSessionId = session.breezeSessionId;
+              void import('./assistWorkLog/sync').then((m) => m.settleAssistWorkLog(workLogSessionId)).catch(() => undefined);
+            }
 
             if (isErrorSuccessMessage && !turn.outcome.refused) {
               session.eventBus.publish({ type: 'error', message: isErrorSuccessMessage, code: failureCode });

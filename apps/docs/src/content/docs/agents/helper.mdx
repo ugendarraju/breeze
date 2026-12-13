@@ -474,6 +474,17 @@ While requests are available, the assistant can suggest a request when it cannot
 - Suggesting a request is available at every [permission level](#tool-permission-levels).
 - A request sent this way shows **Wants a person** in the ticket queue when it came from **Talk to a person**, or when the assistant marked it so.
 
+### Work log ticket
+
+When Assist changes something on the computer, it records the change on a ticket, so a technician can see everything it did and why.
+
+- One ticket per chat, titled **[Assist] *computer name*: *what was asked***. It is linked to the computer, and its requester is the person signed in on it.
+- Each change gets an internal note with what the person asked in their own words, the tool and its settings (passwords and keys are hidden), who approved it on the **Privileged Access** page and when (or the PAM rule that approved it), and the result with the start of its output.
+- Only changes are logged: anything that needs approval (Tier 2 and above), such as creating or deleting files, running a command, or restarting a service. Reads such as listing a folder or reading a file are not. An action that was denied or not approved in time is logged as not run.
+- At the end of each reply the ticket is **Resolved** when every change in that reply succeeded, and **Open** when one failed or was refused.
+- If service management is off for the company, no ticket is made. This ticket does not count towards the hourly limit on tickets a computer can raise.
+- Tools that the Assist app itself declares are not logged.
+
 ### Screenshots on requests
 
 A person can add one picture to a request or a reply: paste it, drop it on the window, or choose a file with **Add a screenshot**. Assist shows it with **Attach** and **Remove** before anything is uploaded, removes the picture's metadata by re-encoding it, and shrinks its long side to 2,560 px.

@@ -176,7 +176,7 @@ export interface AssistTicketInput {
   details: string;
 }
 
-const ASSIST_ACTOR: TicketActor = { kind: 'system', source: 'inbound_email', name: 'HelpPoint Assist' };
+export const ASSIST_ACTOR: TicketActor = { kind: 'system', source: 'inbound_email', name: 'HelpPoint Assist' };
 
 export function assistTicketDescription(
   input: AssistTicketInput,
@@ -197,7 +197,7 @@ export function assistTicketDescription(
   ].join('\n');
 }
 
-export function assistTicketSubject(input: AssistTicketInput, hostname: string): string {
+export function assistTicketSubject(input: Pick<AssistTicketInput, 'summary'>, hostname: string): string {
   const summary = input.summary.trim() || 'Help request';
   return `[Assist] ${hostname}: ${summary.length > 120 ? `${summary.slice(0, 117)}...` : summary}`;
 }
@@ -211,6 +211,52 @@ export function createAssistTicket(deviceId: string, input: AssistTicketInput): 
     subject: (row) => assistTicketSubject(input, row.hostname),
     description: (row) => assistTicketDescription(input, row),
   }, null);
+}
+
+/** What the Assist work log puts on its ticket (one ticket per Assist session). */
+export interface AssistWorkLogTicketInput {
+  /** The session title, or the person's first message. */
+  summary: string;
+  /** The person signed in on the device (helperUser); the hostname when unknown. */
+  requesterName: string;
+  sessionId: string;
+}
+
+export function assistWorkLogDescription(
+  input: AssistWorkLogTicketInput,
+  row: { hostname: string; displayName: string | null; orgName: string },
+): string {
+  const deviceLabel = row.displayName && row.displayName !== row.hostname
+    ? `${row.displayName} (${row.hostname})`
+    : row.hostname;
+  return [
+    `HelpPoint Assist made changes on this computer at ${input.requesterName}'s request.`,
+    'Each action, who approved it and its result are recorded below as internal notes.',
+    '',
+    '--- Work log from the HelpPoint Assist chat on this computer ---',
+    `Requested by: ${input.requesterName}`,
+    `Company: ${row.orgName}`,
+    `Computer: ${deviceLabel}`,
+    `Assist session: ${input.sessionId}`,
+  ].join('\n');
+}
+
+export type AssistWorkLogTicketResult = DeviceTicketCreated;
+
+/**
+ * The Assist work-log ticket, created in the CALLER's system-scope transaction
+ * (services/assistWorkLog/sync.ts holds the per-session lock and writes the
+ * ticket id back in the same transaction). Not counted against the hourly
+ * per-device ticket budget: it records work already done, not a request.
+ */
+export function createAssistWorkLogTicket(deviceId: string, input: AssistWorkLogTicketInput): Promise<AssistWorkLogTicketResult> {
+  return createDeviceTicketInContext(deviceId, {
+    actor: ASSIST_ACTOR,
+    submitterName: input.requesterName,
+    submitterEmail: null,
+    subject: (row) => assistTicketSubject(input, row.hostname),
+    description: (row) => assistWorkLogDescription(input, row),
+  });
 }
 
 interface DeviceRow { hostname: string; displayName: string | null; orgName: string }
@@ -232,57 +278,12 @@ async function createDeviceTicket(
   let result: HelpTicketResult;
   try {
     result = await runOutsideDbContext(() => withSystemDbAccessContext(async (): Promise<HelpTicketResult> => {
-      const [row] = await db
-        .select({
-          orgId: devices.orgId,
-          partnerId: organizations.partnerId,
-          orgName: organizations.name,
-          hostname: devices.hostname,
-          displayName: devices.displayName,
-          status: devices.status,
-          orgStatus: organizations.status,
-          partnerStatus: partners.status,
-        })
-        .from(devices)
-        .innerJoin(organizations, and(eq(organizations.id, devices.orgId), isNull(organizations.deletedAt)))
-        .innerJoin(partners, and(eq(partners.id, organizations.partnerId), isNull(partners.deletedAt)))
-        .where(eq(devices.id, deviceId))
-        .limit(1);
-      if (
-        !row ||
-        row.status === 'decommissioned' ||
-        !LIVE_ORG_STATUSES.has(row.orgStatus) ||
-        !LIVE_PARTNER_STATUSES.has(row.partnerStatus)
-      ) {
-        return { ok: false, reason: 'device_unavailable' };
-      }
-
-      let ticket: Awaited<ReturnType<typeof createTicket>>;
-      try {
-        ticket = await createTicket({
-          orgId: row.orgId,
-          deviceId,
-          source: 'api',
-          subject: spec.subject(row),
-          description: spec.description(row),
-          submitterName: spec.submitterName,
-          ...(spec.submitterEmail ? { submitterEmail: spec.submitterEmail } : {}),
-        }, spec.actor);
-      } catch (err) {
-        // Thrown before anything was written (the creation gate runs first).
-        if (err instanceof TicketServiceError && err.code === 'service_management_off') {
-          return { ok: false, reason: 'ticketing_off' };
-        }
-        throw err;
-      }
-
-      // Unless a routing rule already did, hand the ticket to this device's technician.
-      await assignHelpTicket(ticket, row.partnerId, spec.actor);
-
+      const created = await createDeviceTicketInContext(deviceId, spec);
+      if (!created.ok) return created;
       if (stored && shot) {
-        await attachHelpScreenshot({ ticketId: ticket.id, orgId: row.orgId, authorName: spec.submitterName, stored, shot });
+        await attachHelpScreenshot({ ticketId: created.ticketId, orgId: created.orgId, authorName: spec.submitterName, stored, shot });
       }
-      return { ok: true, ticketNumber: ticket.internalNumber ?? null };
+      return { ok: true, ticketNumber: created.ticketNumber };
     }));
   } catch (err) {
     await discard(stored);
@@ -290,4 +291,63 @@ async function createDeviceTicket(
   }
   if (!result.ok) await discard(stored);
   return result;
+}
+
+type DeviceTicketCreated =
+  | { ok: true; ticketId: string; orgId: string; ticketNumber: string | null }
+  | { ok: false; reason: 'device_unavailable' | 'ticketing_off' };
+
+/**
+ * The ticket create itself, in the CALLER's system-scope transaction (so a
+ * caller that holds a lock or writes a back-reference commits with it).
+ */
+async function createDeviceTicketInContext(deviceId: string, spec: DeviceTicketSpec): Promise<DeviceTicketCreated> {
+  const [row] = await db
+    .select({
+      orgId: devices.orgId,
+      partnerId: organizations.partnerId,
+      orgName: organizations.name,
+      hostname: devices.hostname,
+      displayName: devices.displayName,
+      status: devices.status,
+      orgStatus: organizations.status,
+      partnerStatus: partners.status,
+    })
+    .from(devices)
+    .innerJoin(organizations, and(eq(organizations.id, devices.orgId), isNull(organizations.deletedAt)))
+    .innerJoin(partners, and(eq(partners.id, organizations.partnerId), isNull(partners.deletedAt)))
+    .where(eq(devices.id, deviceId))
+    .limit(1);
+  if (
+    !row ||
+    row.status === 'decommissioned' ||
+    !LIVE_ORG_STATUSES.has(row.orgStatus) ||
+    !LIVE_PARTNER_STATUSES.has(row.partnerStatus)
+  ) {
+    return { ok: false, reason: 'device_unavailable' };
+  }
+
+  let ticket: Awaited<ReturnType<typeof createTicket>>;
+  try {
+    ticket = await createTicket({
+      orgId: row.orgId,
+      deviceId,
+      source: 'api',
+      subject: spec.subject(row),
+      description: spec.description(row),
+      submitterName: spec.submitterName,
+      ...(spec.submitterEmail ? { submitterEmail: spec.submitterEmail } : {}),
+    }, spec.actor);
+  } catch (err) {
+    // Thrown before anything was written (the creation gate runs first).
+    if (err instanceof TicketServiceError && err.code === 'service_management_off') {
+      return { ok: false, reason: 'ticketing_off' };
+    }
+    throw err;
+  }
+
+  // Unless a routing rule already did, hand the ticket to this device's technician.
+  await assignHelpTicket(ticket, row.partnerId, spec.actor);
+
+  return { ok: true, ticketId: ticket.id, orgId: row.orgId, ticketNumber: ticket.internalNumber ?? null };
 }

@@ -347,6 +347,10 @@ vi.mock('./sentry', () => ({
   captureException: (...args: unknown[]) => mockCaptureException(...args),
 }));
 
+// fork: the Assist work-log ticket is loaded lazily and fire-and-forget.
+const mockQueueAssistWorkLogSync = vi.hoisted(() => vi.fn(async (_sessionId: string) => undefined));
+vi.mock('./assistWorkLog/sync', () => ({ queueAssistWorkLogSync: mockQueueAssistWorkLogSync }));
+
 // #9854: the pre-tool-use gate validates input against the full tool schema
 // before any approval. Most fixtures in this file use placeholder ids
 // ('d-1', 'device-1') that the real schemas reject, so the validator defaults
@@ -4158,6 +4162,58 @@ describe('createSessionPreToolUse', () => {
       expect(result).toEqual({
         allowed: false,
         error: 'Tool execution was rejected or timed out awaiting administrator approval',
+      });
+    });
+
+    describe('fork: Assist work-log ticket', () => {
+      beforeEach(() => mockQueueAssistWorkLogSync.mockClear());
+
+      function approveAndExecute(session: ReturnType<typeof makeHelperSession>, input: Record<string, unknown>) {
+        vi.mocked(checkGuardrails).mockReturnValue({
+          allowed: true, tier: 3, requiresApproval: true, approvalScope: 'supervised', description: 'Manage files',
+        } as any);
+        mockInsertReturning({ id: 'exec-wl' });
+        mockDecideHelperToolAction.mockResolvedValue('pending');
+        vi.mocked(waitForApproval).mockResolvedValue(true);
+        vi.mocked(db.update).mockReturnValue({ set: vi.fn(() => ({ where: vi.fn().mockResolvedValue(undefined) })) } as any);
+        return createSessionPreToolUse(session)('file_operations', input);
+      }
+
+      it('a helper call PAM let run is synced to the work log once it finishes', async () => {
+        const session = makeHelperSession();
+        const input = { action: 'mkdir', path: 'D:\\test' };
+        expect(await approveAndExecute(session, input)).toEqual({ allowed: true });
+        expect(mockQueueAssistWorkLogSync).not.toHaveBeenCalled();
+
+        await createSessionPostToolUse(session)('file_operations', input, JSON.stringify({ success: true }), false, 12);
+
+        await vi.waitFor(() => expect(mockQueueAssistWorkLogSync).toHaveBeenCalledWith('session-1'));
+      });
+
+      it('a denied or timed-out helper call is synced too (logged as not run)', async () => {
+        vi.mocked(checkGuardrails).mockReturnValue({
+          allowed: true, tier: 3, requiresApproval: true, approvalScope: 'supervised', description: 'Execute command',
+        } as any);
+        mockInsertReturning({ id: 'exec-wl-d' });
+        mockDecideHelperToolAction.mockResolvedValue('denied');
+        await createSessionPreToolUse(makeHelperSession())('execute_command', {});
+        await vi.waitFor(() => expect(mockQueueAssistWorkLogSync).toHaveBeenCalledTimes(1));
+
+        mockInsertReturning({ id: 'exec-wl-t' });
+        mockDecideHelperToolAction.mockResolvedValue('pending');
+        vi.mocked(waitForApproval).mockResolvedValue(false);
+        await createSessionPreToolUse(makeHelperSession())('execute_command', {});
+        await vi.waitFor(() => expect(mockQueueAssistWorkLogSync).toHaveBeenCalledTimes(2));
+      });
+
+      it('a non-helper session never touches the work log', async () => {
+        vi.mocked(checkGuardrails).mockReturnValue({ allowed: true, tier: 1, requiresApproval: false } as any);
+        mockInsertValues();
+        const session = makeActiveSession({ approvalMode: 'per_step' });
+        await createSessionPreToolUse(session)('get_device_details', {});
+        await createSessionPostToolUse(session)('get_device_details', {}, JSON.stringify({ ok: true }), false, 3);
+        await new Promise((r) => setTimeout(r, 10));
+        expect(mockQueueAssistWorkLogSync).not.toHaveBeenCalled();
       });
     });
 

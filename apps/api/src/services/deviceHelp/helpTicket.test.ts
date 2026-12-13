@@ -42,7 +42,7 @@ vi.mock('../ticketRowLock', () => ({ lockTicketForWrite: h.lock }));
 vi.mock('../ticketMerge/errors', () => ({ assertTicketNotMerged: vi.fn() }));
 vi.mock('../ticketAttachmentStorage', () => ({ putBytes: h.putBytes, deleteBytes: h.deleteBytes }));
 
-import { createHelpTicket, helpTicketDescription, helpTicketSubject } from './helpTicket';
+import { createAssistWorkLogTicket, createHelpTicket, helpTicketDescription, helpTicketSubject } from './helpTicket';
 import { TicketServiceError } from '../ticketService';
 
 const DEVICE = '3f2a1c9e-8b7d-4e6f-a5b4-c3d2e1f0a9b8';
@@ -129,5 +129,30 @@ describe('createHelpTicket', () => {
     h.createTicket.mockRejectedValue(new Error('db down'));
     await expect(createHelpTicket(DEVICE, INPUT, SHOT)).rejects.toThrow('db down');
     expect(h.deleteBytes).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('createAssistWorkLogTicket (fork: Assist work log)', () => {
+  const WORK = { summary: 'Create a shared folder D:\\test', requesterName: 'Asha Rao', sessionId: 'sess-1' };
+
+  it('creates an [Assist] ticket for the device with the signed-in person as requester and no email', async () => {
+    const result = await createAssistWorkLogTicket(DEVICE, WORK);
+    expect(result).toEqual({ ok: true, ticketId: 'ticket-1', orgId: 'org-1', ticketNumber: 'T-2026-0001' });
+    const [input, actor] = h.createTicket.mock.calls[0]!;
+    expect(input).toMatchObject({
+      orgId: 'org-1', deviceId: DEVICE, source: 'api', submitterName: 'Asha Rao',
+      subject: '[Assist] ASUS-ROG: Create a shared folder D:\\test',
+    });
+    expect(input).not.toHaveProperty('submitterEmail');
+    expect(String(input.description)).toContain('Assist session: sess-1');
+    expect(actor).toMatchObject({ kind: 'system', name: 'HelpPoint Assist' });
+    expect(h.assignHelpTicket).toHaveBeenCalledWith(expect.objectContaining({ id: 'ticket-1' }), 'partner-1', actor);
+  });
+
+  it('maps "service management off" to ticketing_off and refuses an unavailable device', async () => {
+    h.createTicket.mockRejectedValueOnce(new TicketServiceError('off', 409, 'service_management_off'));
+    expect(await createAssistWorkLogTicket(DEVICE, WORK)).toEqual({ ok: false, reason: 'ticketing_off' });
+    h.deviceRows = [];
+    expect(await createAssistWorkLogTicket(DEVICE, WORK)).toEqual({ ok: false, reason: 'device_unavailable' });
   });
 });

@@ -986,6 +986,8 @@ helperRoutes.delete('/chat/sessions/:id', async (c) => {
   // Unblock and drain any parked client-declared tool calls before teardown.
   failPendingClientDeclaredForSession(sessionId);
   streamingSessionManager.remove(sessionId);
+  // fork: settle the session's Assist work-log ticket (fire-and-forget).
+  void import('../../services/assistWorkLog/sync').then((m) => m.settleAssistWorkLog(sessionId)).catch(() => undefined);
 
   return c.json({ success: true });
 });
